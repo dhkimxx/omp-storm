@@ -580,10 +580,7 @@ function halfStage(input: RasterInput): RasterPicture {
 
 	const drawActor = (item: StageIndividual): void => {
 		const role = item.lane < 0 ? "director" : "worker";
-		const sprite = actorMask(scene.species, role) ?? fallbackMask();
-		const pose = item.seq.slice(item.seq.lastIndexOf("/") + 1);
-		const moving = motion && (pose === "work" || pose === "quiet" || pose === "gather");
-		const bob = moving && Math.sin(item.t / 520 + (item.lane < 0 ? 0 : item.lane * 1.7)) < 0 ? -1 : 0;
+		const sprite = actorMask(scene.species, role, item.terminalBeat) ?? fallbackMask();
 		const blink = motion && scene.species === "owl" && role === "director" && Math.sin((input.liveT / 2400) * Math.PI * 2) > 0.96;
 		let colour = item.lane < 0 ? ice : laneColour(item.lane);
 		if (item.amber === true) colour = mix(ice, stageAmber(tint), 0.62);
@@ -594,7 +591,7 @@ function halfStage(input: RasterInput): RasterPicture {
 		const ax = item.glyph === undefined ? sprite.ax : Math.floor(sprite.w / 2);
 		const ay = item.glyph === undefined ? sprite.ay : Math.floor(sprite.h / 2);
 		const x0 = Math.round(item.x) - (item.flip === true ? sprite.w - ax : ax);
-		const y0 = Math.round(item.y) - ay + bob;
+		const y0 = Math.round(item.y) - ay;
 		const ink = (cls: DotClass): Rgb => {
 			if (cls === "hole") return tint.bg;
 			if (cls === "eye") return item.amber === true ? px.shade(stageAmber(tint), 1.2) : px.shade(white(tint), 1.15);

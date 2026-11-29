@@ -19,10 +19,10 @@ import { stagePalette } from "../src/view/stage/palette.ts";
 import { decodePng, indexedPng } from "../src/view/stage/png.ts";
 import { halfBlockRows, stageCellsFrame, stageLaneColours, stagePhrase, stagePicture } from "../src/view/stage/render-pixels.ts";
 import { paintStage, stageFrame } from "../src/view/stage/render-braille.ts";
-import { ARM_ROOT_RATIO, ARM_TIP_WIDTH_PX, armRadius, changeMask, pixelsPerDot, rasterStage } from "../src/view/stage/raster.ts";
-import { ANT_DIRECTOR_BASE_PX, ANT_FLOOR_PX, ANT_WORKER_FEET_PX, changeStyle, LOW_TIER_GLYPH, requestableSequences, stageScene } from "../src/view/stage/scene.ts";
+import { ARM_ROOT_RATIO, ARM_TIP_WIDTH_PX, armRadius, changeMask, pixelsPerDot, rasterStage, type RasterPicture } from "../src/view/stage/raster.ts";
+import { ANT_DIRECTOR_BASE_PX, ANT_FLOOR_PX, ANT_WORKER_FEET_PX, changeStyle, LOW_TIER_GLYPH, requestableSequences, stageScene, type StageScene } from "../src/view/stage/scene.ts";
 import { stageAt } from "../src/view/stage/sequencer.ts";
-import { actorMask, birdMask, dotClass, type DotClass, type DotMask } from "../src/view/stage/terminal-art.ts";
+import { actorMask, birdMask, dotClass, markAt, stateMark, type DotClass, type DotMask, type TerminalBeat, type TerminalRole } from "../src/view/stage/terminal-art.ts";
 import { FAKE_ART } from "./stage-fake-art.ts";
 import {
 	encodeStageFrame,
@@ -743,11 +743,11 @@ describe("hand-authored terminal art", () => {
 		}
 	}
 
-	const sceneOf = (snap: LaneSnapshot, cols: number, rows: number, tier: "t1" | "t2" | "t3") =>
+	const sceneOf = (snap: LaneSnapshot, cols: number, rows: number, tier: "t1" | "t2" | "t3"): StageScene =>
 		stageScene({ snapshot: snap, moment: stageAt(snap, snap.now, true), cols, rows, t: 1_000, motion: true, tier } as Parameters<typeof stageScene>[0]);
 
 	/** The picture with its actors, results and weather removed: what the species' world alone puts on stage. */
-	const bareOf = (scene: ReturnType<typeof sceneOf>) => {
+	const bareOf = (scene: StageScene): StageScene => {
 		const { rainbow: _rainbow, wipe: _wipe, change: _change, ...rest } = scene;
 		return { ...rest, individuals: [], pieces: [], pieceClusters: [], flock: [], arms: [], bolts: [], bursts: [] };
 	};
@@ -829,6 +829,154 @@ describe("hand-authored terminal art", () => {
 		expect(countDots(birdMask(false), "thin")).toBeGreaterThan(1);
 		// The owl has no worker: null art is honest, not a made-up animal.
 		expect(actorMask("owl", "worker")).toBeUndefined();
+	});
+
+	test("beat poses move a limb in place: same box, boundary, anchor, mark and core", () => {
+		const boxOf = (mask: DotMask): readonly number[] => {
+			let x0 = mask.w;
+			let y0 = mask.h;
+			let x1 = -1;
+			let y1 = -1;
+			for (let y = 0; y < mask.h; y++) {
+				for (let x = 0; x < mask.w; x++) {
+					if (dotClass(mask, x, y) === undefined) continue;
+					x0 = Math.min(x0, x);
+					y0 = Math.min(y0, y);
+					x1 = Math.max(x1, x);
+					y1 = Math.max(y1, y);
+				}
+			}
+			return [x0, y0, x1, y1];
+		};
+		const inkOf = (mask: DotMask): Map<string, DotClass> => {
+			const out = new Map<string, DotClass>();
+			for (let y = 0; y < mask.h; y++) {
+				for (let x = 0; x < mask.w; x++) {
+					const cls = dotClass(mask, x, y);
+					if (cls !== undefined) out.set(`${x},${y}`, cls);
+				}
+			}
+			return out;
+		};
+		// The part of a glyph that carries its identity: body lobes or mantle, stripes and the eye. Limbs move outside it.
+		// Actor masks are doubled to dots, so a designed pixel row r is dot rows 2r and 2r+1.
+		const coreAt = (species: Species, role: TerminalRole, x: number, y: number, cls: DotClass): boolean => {
+			const row = y >> 1;
+			const col = x >> 1;
+			switch (species) {
+				case "ant":
+					return role === "director" ? row >= 2 && row <= 4 : row === 1;
+				case "bee":
+					return role === "director" ? row >= 2 && row <= 5 : row === 1;
+				case "octopus":
+					return role === "director" ? row <= 3 : row === 0;
+				case "orca":
+					return role === "director" ? cls === "shade" || cls === "eye" || (col >= 4 && row >= 2 && row <= 4) : cls === "shade" || row === 1;
+				case "owl":
+				case "starling":
+					return true;
+			}
+		};
+		for (const species of ["ant", "bee", "octopus", "orca"] as const) {
+			for (const role of ["director", "worker"] as const) {
+				const base = actorMask(species, role, 0)!;
+				const baseInk = inkOf(base);
+				const baseMark = markAt(base, 0, 0, stateMark("review")!);
+				for (const beat of [1, 2] as const) {
+					const pose = actorMask(species, role, beat)!;
+					const name = `${species}/${role} beat ${beat}`;
+					expect([pose.w, pose.h, pose.ax, pose.ay], `${name} box`).toEqual([base.w, base.h, base.ax, base.ay]);
+					expect(boxOf(pose), `${name} ink boundary`).toEqual(boxOf(base));
+					expect(markAt(pose, 0, 0, stateMark("review")!), `${name} mark`).toEqual(baseMark);
+					const poseInk = inkOf(pose);
+					for (const [key, cls] of baseInk) {
+						const [x, y] = key.split(",").map(Number) as [number, number];
+						if (coreAt(species, role, x, y, cls)) expect(poseInk.get(key), `${name} core ${key}`).toBe(cls);
+					}
+					if (beat === 1) {
+						let moved = 0;
+						for (const key of new Set([...baseInk.keys(), ...poseInk.keys()])) if (baseInk.get(key) !== poseInk.get(key)) moved++;
+						expect(moved, `${name} moves`).toBeGreaterThan(0);
+					}
+				}
+			}
+		}
+		// Two poses repeat the base at beat 2; the bee has three distinct poses. The owl and the starlings stay as they are.
+		for (const species of ["ant", "octopus", "orca"] as const) {
+			for (const role of ["director", "worker"] as const) {
+				expect(actorMask(species, role, 2)).toBe(actorMask(species, role, 0));
+				expect(actorMask(species, role, 1)).not.toBe(actorMask(species, role, 0));
+			}
+		}
+		for (const role of ["director", "worker"] as const) {
+			expect(actorMask("bee", role, 1)).not.toBe(actorMask("bee", role, 0));
+			expect(actorMask("bee", role, 2)).not.toBe(actorMask("bee", role, 1));
+		}
+		expect(actorMask("owl", "director", 1)).toBe(actorMask("owl", "director", 0));
+		expect(actorMask("owl", "worker", 1)).toBeUndefined();
+		expect(actorMask("starling", "director", 2)).toBe(actorMask("starling", "director", 0));
+	});
+
+	test("a beat changes the drawn body at 28x4 in both text tiers, with the eye and anchor fixed", () => {
+		const withBeat = (scene: StageScene, beat: TerminalBeat): StageScene => ({
+			...scene,
+			individuals: scene.individuals.map(item => ({ ...item, terminalBeat: beat })),
+		});
+		const t2Of = (scene: StageScene, snap: LaneSnapshot, beat: TerminalBeat): RasterPicture =>
+			rasterStage({ scene: withBeat(scene, beat), snapshot: snap, tier: "t2", cols: 28, rows: 4, dark: true, liveT: 1_000, motion: false, assets: NO_ART });
+		const t3Of = (scene: StageScene, snap: LaneSnapshot, beat: TerminalBeat): string[] => {
+			const canvas = new Canvas(28, 5, lookOf(true));
+			paintStage(withBeat(scene, beat), snap, canvas, { dark: true, bg: lookOf(true).background }, 1_000, false, NO_ART);
+			return canvas.rows("256").map(row => row.replace(ANSI, ""));
+		};
+		for (const species of ["ant", "bee", "octopus", "orca"] as const) {
+			const snap = speciesSnapshot(species);
+			const scene = sceneOf(snap, 28, 4, "t2");
+			const base = t2Of(scene, snap, 0);
+			const alt = t2Of(scene, snap, 1);
+			expect(differing(lum(base.rgb), lum(alt.rgb), 8), `${species} T2 beat geometry`).toBeGreaterThan(3);
+
+			// The hero's anchor and eyes stay where they were; only limbs and wings move around them.
+			const director = scene.individuals.find(item => item.lane === -1)!;
+			const mask = actorMask(species, "director", 0)!;
+			const ax = director.glyph === undefined ? mask.ax : Math.floor(mask.w / 2);
+			const ay = director.glyph === undefined ? mask.ay : Math.floor(mask.h / 2);
+			const x0 = Math.round(director.x) - (director.flip === true ? mask.w - ax : ax);
+			const y0 = Math.round(director.y) - ay;
+			const pixelAt = (picture: RasterPicture, dx: number, dy: number): readonly number[] => {
+				const px = Math.floor(x0 / 2) + Math.floor(dx / 2);
+				const py = Math.floor(y0 / 2) + Math.floor(dy / 2);
+				const i = (py * picture.w + px) * 3;
+				return [picture.rgb[i]!, picture.rgb[i + 1]!, picture.rgb[i + 2]!];
+			};
+			let eyes = 0;
+			for (let y = 0; y < mask.h; y++) {
+				for (let x = 0; x < mask.w; x++) {
+					if (dotClass(mask, x, y) !== "eye") continue;
+					eyes++;
+					expect(pixelAt(alt, x, y), `${species} eye ${x},${y}`).toEqual(pixelAt(base, x, y));
+				}
+			}
+			expect(eyes, `${species} eye`).toBeGreaterThan(0);
+
+			expect(differingCells(t3Of(scene, snap, 0), t3Of(scene, snap, 1)), `${species} T3 beat geometry`).toBeGreaterThan(0);
+		}
+	});
+
+	test("art time alone does not move a beat-less individual: the old one-dot bob is gone", () => {
+		const snap = speciesSnapshot("bee");
+		const scene = sceneOf(snap, 28, 4, "t2");
+		// Strip the scene's beat so only the old time-driven bob could move the body here.
+		const at = (t: number) => ({ ...scene, individuals: scene.individuals.map(({ terminalBeat: _beat, ...item }) => ({ ...item, t })) });
+		// 2080 ms is where the removed sine bob was one dot up for the director; art time must not matter now.
+		const t2Of = (t: number) => rasterStage({ scene: at(t), snapshot: snap, tier: "t2", cols: 28, rows: 4, dark: true, liveT: 0, motion: true, assets: NO_ART });
+		expect(t2Of(2080).rgb).toEqual(t2Of(0).rgb);
+		const t3Of = (t: number): string[] => {
+			const canvas = new Canvas(28, 5, lookOf(true));
+			paintStage(at(t), snap, canvas, { dark: true, bg: lookOf(true).background }, 0, true, NO_ART);
+			return canvas.rows("256").map(row => row.replace(ANSI, ""));
+		};
+		expect(t3Of(2080)).toEqual(t3Of(0));
 	});
 
 	test("every species has a separate silhouette at 28x4 and 36x7 in both text tiers", () => {

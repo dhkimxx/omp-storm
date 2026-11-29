@@ -14,6 +14,12 @@
 import type { Species } from "./cast.ts";
 
 export type TerminalRole = "director" | "worker";
+/**
+ * The in-place beat a painter may draw: 0 is the authored base pose, 1 and 2 are alternates that move a limb or a
+ * wing inside the same silhouette. A two-pose species repeats its base at 2. The scene decides when a beat applies;
+ * the art never infers motion from time or state.
+ */
+export type TerminalBeat = 0 | 1 | 2;
 export type DotClass = "body" | "shade" | "eye" | "thin" | "hole";
 
 /** A silhouette in dots, with the dot that sits on the individual's scene position. */
@@ -90,10 +96,43 @@ const ANT_DIRECTOR = pixelMask(16, 7, [
 	" + +   + +  + + ",
 	"+   + +   +  + +",
 ]);
+/**
+ * The ant's step: the same lobes and eye, with the antennae swung forward and the legs exchanged. Every row stays
+ * inside the base's ink box (0..15, 0..6), so the glyph slot and the state mark do not move.
+ */
+const ANT_DIRECTOR_STEP = pixelMask(16, 7, [
+	"         +   +  ",
+	"           ###  ",
+	"  #### ### #o## ",
+	" #####+###+#### ",
+	"  ####  ##  ### ",
+	"+  +  +  +  +  +",
+	" +  +  +  +  +  ",
+]);
 /** A 16x7-pixel bee: broad wings above and a striped abdomen with the head and eye to the right. */
 const BEE_DIRECTOR = pixelMask(16, 7, [
 	"      ++ ++     ",
 	"    ++++++++    ",
+	"   +##==#==##+  ",
+	"  ##==#==## #o# ",
+	"  ##==#==## ### ",
+	"   ##==#==##    ",
+	"     +   +      ",
+]);
+/** Bee, wings raised: the wing strokes narrow and lift over the thorax; body, stripes and eye are untouched. */
+const BEE_DIRECTOR_RAISED = pixelMask(16, 7, [
+	"       +++      ",
+	"     ++++++     ",
+	"   +##==#==##+  ",
+	"  ##==#==## #o# ",
+	"  ##==#==## ### ",
+	"   ##==#==##    ",
+	"     +   +      ",
+]);
+/** Bee, wings tucked: the wing strokes fold into short side lines and only the antennae keep the top row inked. */
+const BEE_DIRECTOR_TUCKED = pixelMask(16, 7, [
+	"      + +       ",
+	"    + +  + +    ",
 	"   +##==#==##+  ",
 	"  ##==#==## #o# ",
 	"  ##==#==## ### ",
@@ -110,6 +149,16 @@ const OCTOPUS_DIRECTOR = pixelMask(16, 7, [
 	"  # #  #  #  #  ",
 	" #   #  #  #   #",
 ]);
+/** Octopus, tips curled: the mantle and both eyes are byte-identical; the outer arms hook up and the inner tips step in. */
+const OCTOPUS_DIRECTOR_CURL = pixelMask(16, 7, [
+	"      ####      ",
+	"    ########    ",
+	"   ##o####o##   ",
+	"   ##########   ",
+	"   # # # # #    ",
+	" # #  #  #  # ##",
+	"  #  # #  #  #  ",
+]);
 /** A 16x7-pixel orca: tail flukes, dorsal fin, eye and the two-tone white flank. */
 const ORCA_DIRECTOR = pixelMask(16, 7, [
 	"      ###       ",
@@ -119,6 +168,16 @@ const ORCA_DIRECTOR = pixelMask(16, 7, [
 	" ##  ##====##   ",
 	"  ##  ======    ",
 	"    ##          ",
+]);
+/** Orca, mid-stroke: the dorsal fin leans, the tail flukes swing, the flank steps down; eye and white band stay put. */
+const ORCA_DIRECTOR_SWIM = pixelMask(16, 7, [
+	"        ##      ",
+	"       ####     ",
+	" ## ##########  ",
+	"#   ########o#  ",
+	"  #  ##====##   ",
+	"   ## ======    ",
+	"     ##         ",
 ]);
 /** A 16x7-pixel owl: ear tufts, a broad body and two blank eye sockets. */
 const OWL_DIRECTOR = pixelMask(16, 7, [
@@ -146,11 +205,29 @@ const ANT_WORKER = pixelMask(5, 3, [
 	"#####",
 	"# # #",
 ]);
+/** Ant marker, walking: antennae wide, feet together. The three lobes are unchanged. */
+const ANT_WORKER_STEP = pixelMask(5, 3, [
+	"+   +",
+	"#####",
+	" # # ",
+]);
 /** A compact 5x3-pixel bee marker: wings above, striped body below. */
 const BEE_WORKER = pixelMask(5, 3, [
 	" ++  ",
 	"##=##",
 	" #   ",
+]);
+/** Bee marker, wings raised: three wing tips across the top row, body and stripe unchanged. */
+const BEE_WORKER_RAISED = pixelMask(5, 3, [
+	"+ + +",
+	"##=##",
+	" #   ",
+]);
+/** Bee marker, wings tucked: one folded wing over the back, the abdomen tip lowered a pixel. */
+const BEE_WORKER_TUCKED = pixelMask(5, 3, [
+	"  +  ",
+	"##=##",
+	"  #  ",
 ]);
 /** A compact 5x3-pixel octopus marker: a curled arm tip. */
 const OCTOPUS_WORKER = pixelMask(5, 3, [
@@ -158,11 +235,23 @@ const OCTOPUS_WORKER = pixelMask(5, 3, [
 	"#  ##",
 	" ## #",
 ]);
+/** Octopus marker, tip curled the other way: the mantle row is unchanged and the arm tip swings inward. */
+const OCTOPUS_WORKER_CURL = pixelMask(5, 3, [
+	" ### ",
+	"##  #",
+	" # ##",
+]);
 /** A compact 5x3-pixel orca marker: dorsal fin, long body, white flank. */
 const ORCA_WORKER = pixelMask(5, 3, [
 	"  ## ",
 	"#####",
 	" #=# ",
+]);
+/** Orca marker, mid-stroke: dorsal fin leans left and the flanks split; body and white band are unchanged. */
+const ORCA_WORKER_SWIM = pixelMask(5, 3, [
+	" ##  ",
+	"#####",
+	"# = #",
 ]);
 /** A tiny 5x2-pixel flock bird: spread wings over a body. */
 const STARLING_BIRD = pixelMask(5, 2, [
@@ -181,18 +270,52 @@ const FALLBACK = mask(2, 2, [
 	" ## ",
 ]);
 
-const ACTORS: Readonly<Record<Species, { director: DotMask; worker?: DotMask }>> = {
-	octopus: { director: OCTOPUS_DIRECTOR, worker: OCTOPUS_WORKER },
-	bee: { director: BEE_DIRECTOR, worker: BEE_WORKER },
-	ant: { director: ANT_DIRECTOR, worker: ANT_WORKER },
-	orca: { director: ORCA_DIRECTOR, worker: ORCA_WORKER },
+interface ActorArt {
+	readonly director: DotMask;
+	readonly worker?: DotMask;
+	/** In-place beats 1 and 2; a missing second entry repeats the base (a two-pose species). */
+	readonly beats?: {
+		readonly director?: readonly DotMask[];
+		readonly worker?: readonly DotMask[];
+	};
+}
+
+const ACTORS: Readonly<Record<Species, ActorArt>> = {
+	octopus: {
+		director: OCTOPUS_DIRECTOR,
+		worker: OCTOPUS_WORKER,
+		beats: { director: [OCTOPUS_DIRECTOR_CURL], worker: [OCTOPUS_WORKER_CURL] },
+	},
+	bee: {
+		director: BEE_DIRECTOR,
+		worker: BEE_WORKER,
+		beats: { director: [BEE_DIRECTOR_RAISED, BEE_DIRECTOR_TUCKED], worker: [BEE_WORKER_RAISED, BEE_WORKER_TUCKED] },
+	},
+	ant: {
+		director: ANT_DIRECTOR,
+		worker: ANT_WORKER,
+		beats: { director: [ANT_DIRECTOR_STEP], worker: [ANT_WORKER_STEP] },
+	},
+	orca: {
+		director: ORCA_DIRECTOR,
+		worker: ORCA_WORKER,
+		beats: { director: [ORCA_DIRECTOR_SWIM], worker: [ORCA_WORKER_SWIM] },
+	},
 	owl: { director: OWL_DIRECTOR },
 	starling: { director: STARLING_DIRECTOR, worker: STARLING_BIRD },
 };
 
-/** The silhouette for a species' actor; the owl has no workers. Undefined is honest: nothing is drawn for it. */
-export function actorMask(species: Species, role: TerminalRole): DotMask | undefined {
-	return ACTORS[species][role];
+/**
+ * The silhouette for a species' actor at `beat`; the owl has no workers. Undefined is honest: nothing is drawn for it.
+ * Beat 0 (the default) is the authored base, and a species with one alternate repeats it at beat 2. Every pose of a
+ * role keeps the base's declared box, ink boundary and anchor, so a glyph slot, piece or state mark never moves.
+ */
+export function actorMask(species: Species, role: TerminalRole, beat: TerminalBeat = 0): DotMask | undefined {
+	const actor = ACTORS[species];
+	const base = role === "director" ? actor.director : actor.worker;
+	if (beat === 0) return base;
+	const beats = beat === 1 ? actor.beats?.[role]?.[0] : actor.beats?.[role]?.[1];
+	return beats ?? base;
 }
 
 /** The neutral mark drawn when a scene asks for a role the species does not have (never a made-up animal). */

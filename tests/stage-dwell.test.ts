@@ -9,7 +9,7 @@ import type { RunPhase } from "../src/view/appearance.ts";
 import type { LaneIntent, LaneJudgment, LaneMilestone, LanePiece, LaneSnapshot, LaneSpan, LaneState, LaneTrack } from "../src/view/lane/model.ts";
 import { CAST_PHRASE, type CastRule, GATHER_MS, stageTracks } from "../src/view/stage/cast.ts";
 import { stagePhrase } from "../src/view/stage/render-pixels.ts";
-import { stageScene } from "../src/view/stage/scene.ts";
+import { stageScene, LOW_TIER_BEAT_MS, type StageScene } from "../src/view/stage/scene.ts";
 import { CAST_DWELL_MS, type StageMoment, stageAt, stageBusy, stagePlan } from "../src/view/stage/sequencer.ts";
 
 type Steps = readonly (readonly [number, LaneState])[];
@@ -241,6 +241,142 @@ describe("a wait cuts what is queued and a stop never returns on resumed work", 
 	});
 });
 
+
+describe("a text tier beats on the record clock and cuts on the caption", () => {
+	/** A text-tier scene at one record time: the same moment drives the beat, the caption and the art. */
+	const lowScene = (snapshot: LaneSnapshot, at: number, tier: "t2" | "t3" = "t2", over: { motion?: boolean; cols?: number } = {}) => {
+		const motion = over.motion ?? true;
+		return stageScene({ snapshot, moment: stageAt(snapshot, at, motion), cols: over.cols ?? 28, rows: 4, t: at, motion, tier });
+	};
+	const beatOf = (scene: StageScene, lane: number): number | undefined => scene.individuals.find(item => item.lane === lane)?.terminalBeat;
+	/** Lanes already working from the run's first moment, with no gathering in the way. */
+	const working = (lanes: readonly (readonly [LaneIntent, LaneState])[]): LaneSnapshot =>
+		snap(lanes.map(([intent, state]) => ({ intent, steps: [[0, state]] })), { now: 60_000, milestones: [] });
+
+	test("minimum and wide stages share the record clock: 480 ms working, 960 ms quiet, three bee phases", () => {
+		const octopus = working([["write", "running"]]);
+		const bee = working([["read", "running"], ["read", "running"]]);
+		for (const cols of [28, 48]) {
+			for (const [snapshot, steps] of [[octopus, [0, 1, 0, 1]], [bee, [0, 1, 2, 0]]] as const) {
+				for (const [i, at] of [0, LOW_TIER_BEAT_MS.work, 2 * LOW_TIER_BEAT_MS.work, 3 * LOW_TIER_BEAT_MS.work].entries()) {
+					const scene = lowScene(snapshot, at, "t2", { cols });
+					expect(beatOf(scene, 0), `${cols} cols at ${at}`).toBe(steps[i]);
+					expect(beatOf(scene, -1), `director ${cols} cols at ${at}`).toBe(steps[i]);
+				}
+			}
+		}
+		// Quiet-only work moves at half the pace: the lane and the director both hold their step on the work tick.
+		const quiet = working([["write", "quiet"], ["write", "quiet"]]);
+		for (const [at, step] of [[0, 0], [LOW_TIER_BEAT_MS.work, 0], [LOW_TIER_BEAT_MS.quiet, 1], [2 * LOW_TIER_BEAT_MS.quiet, 0]] as const) {
+			const scene = lowScene(quiet, at);
+			expect(beatOf(scene, 0), `quiet lane at ${at}`).toBe(step);
+			expect(beatOf(scene, -1), `quiet director at ${at}`).toBe(step);
+		}
+		// A real job receipt is work: the ant's job lane and its director beat.
+		const job = working([["job", "running"]]);
+		expect(beatOf(lowScene(job, LOW_TIER_BEAT_MS.work), 0)).toBe(1);
+		expect(beatOf(lowScene(job, LOW_TIER_BEAT_MS.work), -1)).toBe(1);
+		// T1 keeps its baked loop: no text-tier beat rides along.
+		const t1 = stageScene({ snapshot: octopus, moment: stageAt(octopus, LOW_TIER_BEAT_MS.work), cols: 36, rows: 4, t: LOW_TIER_BEAT_MS.work, motion: true });
+		expect(t1.individuals.every(item => item.terminalBeat === undefined)).toBe(true);
+	});
+
+	test("active work outranks an earlier quiet span and anchors the director's beat clock", () => {
+		// Lane 0 has been quiet since the run began; lane 1 only reaches running at 1000 ms.
+		const mixed = snap([
+			{ intent: "write", steps: [[0, "quiet"]] },
+			{ intent: "write", steps: [[0, "reserved"], [1_000, "running"]] },
+		], { now: 60_000, milestones: [] });
+		// While lane 1 is still reserved, the director follows the quiet lane's half pace.
+		expect(beatOf(lowScene(mixed, LOW_TIER_BEAT_MS.quiet), -1)).toBe(1);
+		// From the active span on, the director is anchored at 1000 ms on the 480 ms cadence: not on the quiet lane's
+		// clock, which would show step 1 at these first two frames.
+		expect(beatOf(lowScene(mixed, 1_000), -1)).toBe(0);
+		expect(beatOf(lowScene(mixed, 1_240), -1)).toBe(0);
+		expect(beatOf(lowScene(mixed, 1_480), -1)).toBe(1);
+		// The quiet lane keeps its own record-derived slow clock, a step ahead of the restarted director.
+		expect(beatOf(lowScene(mixed, 1_000), 0)).toBe(1);
+		expect(beatOf(lowScene(mixed, 1_000), 1)).toBe(0);
+	});
+
+	test("a handoff holds the outgoing silhouette under the outgoing caption, then cuts once in T2 and T3", () => {
+		const full = snap([
+			{ intent: "read", steps: [[0, "running"]] },
+			{ intent: "write", steps: [[0, "reserved"], [10_000, "running"]] },
+		], { now: 60_000, milestones: [] });
+		const handoff = stagePlan(full).transitions.find(item => item.to === "octopus")!;
+		expect(handoff).toMatchObject({ from: "bee", to: "octopus", kind: "handoff" });
+		const mid = handoff.at + handoff.ms / 2;
+		for (const tier of ["t2", "t3"] as const) {
+			const before = stageAt(full, mid - 1);
+			expect(before).toMatchObject({ species: "octopus", caption: { species: "bee" } });
+			const outgoing = lowScene(full, mid - 1, tier);
+			expect(outgoing.species).toBe("bee");
+			expect(outgoing.settled).toBe(true);
+			expect(outgoing.change).toBeUndefined();
+			expect(outgoing.individuals.every(item => item.seq.startsWith("bee/") && item.terminalBeat === undefined)).toBe(true);
+			const incoming = lowScene(full, mid, tier);
+			expect(incoming.species).toBe("octopus");
+			expect(incoming.individuals.every(item => item.seq.startsWith("octopus/"))).toBe(true);
+			expect(incoming.individuals.some(item => item.terminalBeat !== undefined)).toBe(true);
+		}
+	});
+
+	test("live and replay show the same text-tier steps and caption cut", () => {
+		const full = snap([
+			{ intent: "read", steps: [[0, "running"]] },
+			{ intent: "write", steps: [[0, "reserved"], [10_000, "running"]] },
+		], { now: 60_000, milestones: [] });
+		const handoff = stagePlan(full).transitions.find(item => item.to === "octopus")!;
+		const mid = handoff.at + handoff.ms / 2;
+		const view = (scene: StageScene) => ({
+			species: scene.species,
+			settled: scene.settled,
+			change: scene.change,
+			individuals: scene.individuals.map(item => [item.lane, item.seq, item.terminalBeat ?? null]),
+		});
+		for (const tier of ["t2", "t3"] as const) {
+			for (const at of [handoff.at, mid - 1, mid, mid + 1, handoff.at + handoff.ms]) {
+				expect(view(lowScene(prefix(full, at), at, tier)), `${tier} at ${at}`).toEqual(view(lowScene(full, at, tier)));
+			}
+		}
+		// A still picture is the same art at any display time and never beats.
+		const stillA = lowScene(full, mid - 1, "t2", { motion: false });
+		expect(stillA.individuals.every(item => item.terminalBeat === undefined)).toBe(true);
+		const stillB = stageScene({ snapshot: full, moment: stageAt(full, mid - 1, false), cols: 28, rows: 4, t: 9_999, motion: false, tier: "t2" });
+		expect(stillB).toEqual(stillA);
+	});
+
+	test("a verdict lane is frozen, and the first wait frame does no work", () => {
+		const verdicts = snap([
+			{ intent: "write", steps: [[0, "accepted"]] },
+			{ intent: "write", steps: [[0, "running"]] },
+		], { now: 60_000, milestones: [] });
+		for (const at of [0, LOW_TIER_BEAT_MS.work, 2 * LOW_TIER_BEAT_MS.work, 60_000]) {
+			expect(beatOf(lowScene(verdicts, at), 0), `accepted at ${at}`).toBeUndefined();
+		}
+		expect(beatOf(lowScene(verdicts, LOW_TIER_BEAT_MS.work), 1)).toBe(1);
+
+		const waited = snap([{ intent: "write", steps: [[0, "running"]] }], { now: 60_000, milestones: [], phases: [[0, "workers"], [8_000, "waiting-user"]] });
+		for (const at of [8_000, 8_000 + LOW_TIER_BEAT_MS.work]) {
+			const scene = lowScene(waited, at);
+			expect(scene.individuals.every(item => item.terminalBeat === undefined), `wait at ${at}`).toBe(true);
+			expect(scene.individuals.find(item => item.lane === -1)?.seq.endsWith("/waiting-user")).toBe(true);
+		}
+		// The frame just before the wait was real work.
+		expect(beatOf(lowScene(waited, 7_999), 0)).not.toBeUndefined();
+
+		const pending = {
+			...snap([{ intent: "write", steps: [[0, "running"]] }], { now: 10_000, milestones: [], phases: [[0, "workers"], [8_000, "stopping"]] }),
+			closingPending: true as const,
+		};
+		for (const at of [8_000, 8_000 + LOW_TIER_BEAT_MS.work]) {
+			const scene = lowScene(pending, at);
+			expect(scene.individuals.every(item => item.terminalBeat === undefined), `pending closeout at ${at}`).toBe(true);
+			expect(scene.individuals.find(item => item.lane === -1)?.seq.endsWith("/rest")).toBe(true);
+		}
+	});
+});
 
 function rng(seed: number): () => number {
 	let state = seed >>> 0;
