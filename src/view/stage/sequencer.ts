@@ -604,9 +604,11 @@ export function stagePlan(snapshot: LaneSnapshot): StagePlan {
 		if (act.kind !== "finale" && act.kind !== "lights-out") continue;
 		if (closeout === undefined || act.at > closeout.at) closeout = { kind: act.kind, at: act.at, until: act.until };
 	}
+	// Animated callers never need the independent, no-dwell history used for a still frame.
+	let raw: StagePlan["raw"] | undefined;
 	const plan: StagePlan = {
 		segments,
-		raw: rawTimeline(snapshot, points),
+		get raw() { return raw ??= rawTimeline(snapshot, points); },
 		transitions,
 		pending,
 		...scheduled,
@@ -628,8 +630,9 @@ export function stageAt(snapshot: LaneSnapshot, now: number = snapshot.now, moti
 	// A line crossed before the view existed dims the light, but a replay before the first look shows no frame at all.
 	const dim = snapshot.budgetWarnAt !== undefined && snapshot.budgetWarnAt <= now && now >= from;
 	if (!motion) {
-		let raw = plan.raw[0]?.cast ?? castAt(snapshot, now);
-		for (const item of plan.raw) {
+		const history = plan.raw;
+		let raw = history[0]?.cast ?? castAt(snapshot, now);
+		for (const item of history) {
 			if (item.from > now) break;
 			raw = item.cast;
 		}

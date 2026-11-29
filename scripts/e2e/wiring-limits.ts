@@ -42,6 +42,7 @@ async function main(): Promise<void> {
 		setOmpSettings(env, "task:\n  isolation:\n    enabled: true\n    apply: false\n    merge: branch\n  maxConcurrency: 4\n");
 		await sessions.open(() => undefined, async (rpc, files) => {
 			const before = files.runIds();
+			const from = rpc.frames.length;
 			const lane = "br";
 			const steps: Step[] = [lanePlan(lane), { tasks: [{ name: lane, agent: "storm-implementer", task: "Write on a branch", say: `E2E-CHILD-WRITE ${lane}.txt E2E-CHILD-CLAIM branch-done` }] }, { wait: true }];
 			await rpc.turn(`E2E-STEPS ${JSON.stringify(steps)}`, 240_000);
@@ -58,7 +59,9 @@ async function main(): Promise<void> {
 				row?.state === "unmet" && ((row.reason ?? "").includes(ISOLATED_BRANCH_UNREAD) || row.finalized === "unsettled") && spawn !== undefined,
 				JSON.stringify({ row: row ?? null, spawn: spawn?.spawnKey ?? null }),
 			);
-			check("the coalesced closeout does not say the work reached the tree", run.endReason !== "verified" && (await closeoutOf(rpc.frames, run.runId)) !== undefined, `${run.status}/${run.endReason ?? "?"}`);
+			// The finished ledger is persisted before the host delivers the corresponding message frame.
+			const closeout = await until(() => closeoutOf(rpc.frames, run.runId, from), 10_000, "the isolated branch closeout");
+			check("the coalesced closeout does not say the work reached the tree", run.endReason !== "verified" && closeout.text.includes("수용 0/1"), `${run.status}/${run.endReason ?? "?"}: ${closeout.text}`);
 		});
 	}, 300_000);
 

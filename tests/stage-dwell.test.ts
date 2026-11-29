@@ -292,9 +292,12 @@ describe("over seeded random runs", () => {
 			const full = randomRun(seed);
 			const points = new Set<number>(times(0, full.now, 97));
 			for (const lane of stageTracks(full)) for (const span of lane.spans) for (const d of [0, 1, CAST_DWELL_MS - 1, CAST_DWELL_MS]) points.add(span.from + d);
-			for (const t of [...points].filter(t => t <= full.now)) {
+			// Sample one replay before switching between independent live prefixes. Alternating them would needlessly
+			// rebuild the same full-record plan at every point.
+			const replay = [...points].filter(t => t <= full.now).map(t => [t, seen(stageAt(full, t), full, t)] as const);
+			for (const [t, expected] of replay) {
 				const live = prefix(full, t);
-				expect(seen(stageAt(live, t), live, t), `seed ${seed} at ${t}`).toEqual(seen(stageAt(full, t), full, t));
+				expect(seen(stageAt(live, t), live, t), `seed ${seed} at ${t}`).toEqual(expected);
 			}
 		}
 	});
