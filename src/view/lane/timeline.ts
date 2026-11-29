@@ -11,7 +11,8 @@
  */
 import { BUILTIN_AGENT_ROLES, ROLES, roleTitle } from "../../roles.ts";
 import { readOnlyIntent } from "../../policy/capability.ts";
-import type { AgentEntry, PlanLane, RunJob, RunRecord, RunResult, SpawnRecord } from "../../types.ts";
+import { dependencyBlock, type LaneReadinessView } from "../../runtime/lanes.ts";
+import type { AgentEntry, PlanLane, PlanLaneDependency, RunJob, RunRecord, RunResult, SpawnRecord } from "../../types.ts";
 import { resultFacts, type IntegrationFacts } from "../../runtime/result-facts.ts";
 import type { CandidateProjection } from "../../runtime/integration-controller-port.ts";
 import type { RunPhase } from "../appearance.ts";
@@ -46,6 +47,11 @@ function epoch(iso: string | null | undefined): number | undefined {
 	return Number.isFinite(value) ? value : undefined;
 }
 
+/** Run offset of a record's wall-clock time: never negative, never ahead of what the view has already seen. */
+function offsetOf(value: number | undefined, start: number, at: number): number | undefined {
+	return value === undefined ? undefined : Math.min(at, Math.max(0, value - start));
+}
+
 /** What one observation says about one lane, before it is compared with history. */
 interface Derived {
 	readonly name: string;
@@ -56,8 +62,12 @@ interface Derived {
 	readonly progress: { met: number; total: number } | undefined;
 	/** Wall-clock ms of the worker's last activity; set while the lane is running or quiet. */
 	readonly activityAt: number | undefined;
-	/** Wall-clock ms the lane's first worker or job started, when the record still knows it. */
+	/** Wall-clock ms the lane's first admitted worker or job receipt started; never a plan or refused spawn. */
 	readonly startedAt: number | undefined;
+	/** Wall-clock ms of the latest planned spawn refusal this lane still stands on; absent when none is current. */
+	readonly refusedAt: number | undefined;
+	/** Plan lane names whose prerequisite edges do not hold now. */
+	readonly waitingOn: readonly string[];
 	/** Every accepted result is kept outside the target: not applied work (B7). */
 	readonly retained?: true;
 	readonly intent: LaneIntent;
@@ -82,8 +92,6 @@ interface Tally {
 	/** Over every row, scope aside: what a dependent lane needs from this one (the controller's rule). */
 	accepted: number;
 	submitted: number;
-	/** Accepted rows that are retained artifacts kept outside the target. */
-	kept: number;
 }
 
 function tallyResults(run: RunRecord, progress: ResultProgress): ReadonlyMap<string, Tally> {
@@ -98,12 +106,11 @@ function tallyResults(run: RunRecord, progress: ResultProgress): ReadonlyMap<str
 		if (lane === undefined) continue;
 		let tally = byLane.get(lane);
 		if (tally === undefined) {
-			tally = { rows: 0, inScope: 0, met: 0, reviewable: 0, unmet: 0, blocked: false, accepted: 0, submitted: 0, kept: 0 };
+			tally = { rows: 0, inScope: 0, met: 0, reviewable: 0, unmet: 0, blocked: false, accepted: 0, submitted: 0 };
 			byLane.set(lane, tally);
 		}
 		tally.rows++;
 		if (row.state === "accepted") tally.accepted++;
-		if (row.state === "accepted" && row.kept) tally.kept++;
 		if (row.state === "accepted" || row.state === "reviewable") tally.submitted++;
 		if (row.excluded) continue;
 		tally.inScope++;
@@ -116,12 +123,15 @@ function tallyResults(run: RunRecord, progress: ResultProgress): ReadonlyMap<str
 }
 
 /** One row as the stage's acts see it: the identity of its latest judgment and what that judgment says. */
-interface RowJudgment { id: string; key: string; kind: LaneJudgment["kind"] | undefined }
+interface RowJudgment { id: string; key: string; kind: LaneJudgment["kind"] | undefined; retained: boolean }
 
 /**
  * Every lane's required results in ledger order, by the plan's raw lane name, and each row's judgment: its state, its
- * remedy and the attempt, content version and authority behind it. A worker settling changes none of these; a new
- * verdict, delivery or retry does.
+ * remedy and the authoritative evidence behind it. A worker settling changes none of these; a new verdict, delivery or
+ * retry whose evidence really changed does. The key uses the content version when the runtime recorded one, so a rerun
+ * or a retry that produced unchanged content is the same judgment; an attempt with no content version falls back to the
+ * host-bound attempt. `origin` (which authority set the state) and `reviewTree` (a re-read on a reverted tree) are not
+ * new verdicts by themselves. A row finalization closed before any judgment is no verdict at all.
  */
 function piecesByLane(run: RunRecord, progress: ResultProgress): { pieces: ReadonlyMap<string, LanePiece[]>; judgments: ReadonlyMap<string, RowJudgment[]> } {
 	const raw = new Map<string, RunResult>();
@@ -132,22 +142,28 @@ function piecesByLane(run: RunRecord, progress: ResultProgress): { pieces: Reado
 		const result = raw.get(row.id);
 		const lane = (typeof result?.lane === "string" ? result.lane : undefined) ?? row.lane;
 		if (lane === undefined) continue;
-		const piece: LanePiece = row.excluded ? { id: row.id, state: row.state, excluded: true } : { id: row.id, state: row.state };
-		const key = [row.state, row.remedy ?? "", result?.attemptId ?? "", result?.contentVersion ?? "", result?.origin ?? "", result?.reviewTree ?? ""].join("|");
-		const kind = row.excluded ? undefined
+		const retained = row.state === "accepted" && row.kept;
+		const piece: LanePiece = {
+			id: row.id,
+			state: row.state,
+			...(row.excluded ? { excluded: true as const } : {}),
+			...(retained ? { retained: true as const } : {}),
+		};
+		const key = [row.state, row.remedy ?? "", result?.contentVersion ?? result?.attemptId ?? "", result?.finalized ?? ""].join("|");
+		const kind = row.excluded || row.closedUnjudged ? undefined
 			: row.state === "accepted" ? "accept"
 			: row.remedy === "blocked" ? "blocked"
 			: row.state === "unmet" ? "unmet"
 			: row.state === "reviewable" ? "submit"
 			: undefined;
 		(pieces.get(lane) ?? pieces.set(lane, []).get(lane)!).push(piece);
-		(judgments.get(lane) ?? judgments.set(lane, []).get(lane)!).push({ id: row.id, key, kind });
+		(judgments.get(lane) ?? judgments.set(lane, []).get(lane)!).push({ id: row.id, key, kind, retained });
 	}
 	return { pieces, judgments };
 }
 
 function samePieces(a: readonly LanePiece[], b: readonly LanePiece[]): boolean {
-	return a.length === b.length && a.every((piece, i) => piece.id === b[i]!.id && piece.state === b[i]!.state && piece.excluded === b[i]!.excluded);
+	return a.length === b.length && a.every((piece, i) => piece.id === b[i]!.id && piece.state === b[i]!.state && piece.excluded === b[i]!.excluded && piece.retained === b[i]!.retained);
 }
 
 /** A planned lane's intent from its kind, job and declared results (the policy's own read-intent rule). */
@@ -203,31 +219,50 @@ function roleOf(agent: AgentEntry): string | undefined {
 interface Crew {
 	/** Workers bound to a lane, by lane name. */
 	readonly byLane: ReadonlyMap<string, readonly AgentEntry[]>;
-	/** Earliest start of a worker or admitted spawn, by lane name. */
+	/** Earliest proven start of an admitted worker, by lane name (wall-clock ms). */
 	readonly startedAt: ReadonlyMap<string, number>;
+	/** Latest admitted spawn time, by lane name: a retry after a refusal starts the lane again. */
+	readonly admittedAt: ReadonlyMap<string, number>;
+	/** Latest refused planned placement, by lane name (wall-clock ms), before any retry is admitted. */
+	readonly refusedAt: ReadonlyMap<string, number>;
 	/** Lanes whose worker is a reviewer that runs now. */
 	readonly reviewerLanes: ReadonlySet<string>;
 	/** A reviewer runs now that no lane claims (the director's own review task). */
 	readonly looseReviewer: boolean;
 }
 
-function crewOf(run: RunRecord): Crew {
+function crewOf(run: RunRecord, planned: ReadonlySet<string>): Crew {
 	const live = run.status === "running";
 	const agents = new Map<string, AgentEntry>();
 	for (const agent of Array.isArray(run.agents) ? run.agents : []) agents.set(agent.id, agent);
 	const byLane = new Map<string, AgentEntry[]>();
 	const startedAt = new Map<string, number>();
-	const bound = new Set<string>();
+	const admittedAt = new Map<string, number>();
+	const refusedAt = new Map<string, number>();
 	for (const spawn of Array.isArray(run.spawns) ? run.spawns : []) {
-		if (spawn.lane === undefined || spawn.spawnKey === undefined || spawn.outcome === "blocked") continue;
+		const ts = epoch(spawn.ts);
+		if (spawn.outcome === "blocked") {
+			// A refusal names its lane, or the host's spawn key is the plan's own lane name. No other match is guessed:
+			// an unrelated spawn must never make a planned lane look refused.
+			const refusedLane = typeof spawn.lane === "string" && planned.has(spawn.lane)
+				? spawn.lane
+				: spawn.lane === undefined && typeof spawn.spawnKey === "string" && planned.has(spawn.spawnKey)
+					? spawn.spawnKey
+					: undefined;
+			if (refusedLane !== undefined && ts !== undefined) refusedAt.set(refusedLane, Math.max(refusedAt.get(refusedLane) ?? Number.NEGATIVE_INFINITY, ts));
+			continue;
+		}
+		if (spawn.lane === undefined || spawn.spawnKey === undefined) continue;
+		if (!planned.has(spawn.lane)) continue;
+		// An admitted placement already answers a refusal, whether or not the host has started the worker.
+		if (ts !== undefined) admittedAt.set(spawn.lane, Math.max(admittedAt.get(spawn.lane) ?? Number.NEGATIVE_INFINITY, ts));
 		const agent = agents.get(spawn.spawnKey);
 		if (agent === undefined) continue;
-		bound.add(agent.id);
 		const list = byLane.get(spawn.lane);
 		if (list === undefined) byLane.set(spawn.lane, [agent]);
 		else if (!list.includes(agent)) list.push(agent);
-		const at = Math.min(agent.startedAt, epoch(spawn.ts) ?? Number.POSITIVE_INFINITY);
-		if (Number.isFinite(at)) startedAt.set(spawn.lane, Math.min(startedAt.get(spawn.lane) ?? at, at));
+		// A start is the worker's own admitted start, never the placement's or the plan's time.
+		if (Number.isFinite(agent.startedAt)) startedAt.set(spawn.lane, Math.min(startedAt.get(spawn.lane) ?? agent.startedAt, agent.startedAt));
 	}
 	const reviewerLanes = new Set<string>();
 	let looseReviewer = false;
@@ -243,7 +278,7 @@ function crewOf(run: RunRecord): Crew {
 			if (!owned) looseReviewer = true;
 		}
 	}
-	return { byLane, startedAt, reviewerLanes, looseReviewer };
+	return { byLane, startedAt, admittedAt, refusedAt, reviewerLanes, looseReviewer };
 }
 
 function runningWorkers(run: RunRecord, crew: Crew, lane: string): AgentEntry[] {
@@ -251,20 +286,29 @@ function runningWorkers(run: RunRecord, crew: Crew, lane: string): AgentEntry[] 
 	return (crew.byLane.get(lane) ?? []).filter(agent => agent.state === "running");
 }
 
-/** Whether a prerequisite lane currently satisfies the edge, read from the same record the controller reads. */
-function dependencyMet(
+/**
+ * Whether one prerequisite edge currently holds. With the live readiness projection, the runtime's own gate decides
+ * (`dependencyBlock`, unchanged policy). Without it, a legacy direct caller gets only the record facts that never imply
+ * integration: an accepted or kept result is not an integrated tree, so an `integrated` edge keeps waiting.
+ */
+function edgeMet(
 	run: RunRecord,
 	crew: Crew,
 	tallies: ReadonlyMap<string, Tally>,
+	byName: ReadonlyMap<string, PlanLane>,
 	lane: PlanLane,
-	need: "result" | "integrated" | "reviewable",
+	edge: PlanLaneDependency,
+	readiness: LaneReadinessView | undefined,
 ): boolean {
-	if (runningWorkers(run, crew, lane.name).length > 0) return false;
-	const tally = tallies.get(lane.name);
-	if (tally !== undefined && tally.rows > 0) return (need === "reviewable" ? tally.submitted : tally.accepted) === tally.rows;
+	if (readiness !== undefined) return dependencyBlock({ ...lane, dependsOn: [edge] }, readiness) === undefined;
+	if (edge.need === "integrated") return false;
+	if (runningWorkers(run, crew, edge.lane).length > 0) return false;
+	const tally = tallies.get(edge.lane);
+	if (tally !== undefined && tally.rows > 0) return (edge.need === "reviewable" ? tally.submitted : tally.accepted) === tally.rows;
 	// A lane that declared no results: a passed job, or a worker that settled without failing, is the only evidence.
-	if (lane.job !== undefined) return jobOf(run, lane)?.status === "passed";
-	const workers = crew.byLane.get(lane.name) ?? [];
+	const needLane = byName.get(edge.lane);
+	if (needLane?.job !== undefined) return jobOf(run, needLane)?.status === "passed";
+	const workers = crew.byLane.get(edge.lane) ?? [];
 	return workers.length > 0 && workers.every(agent => agent.state !== "running" && agent.lastWorkFailed !== true);
 }
 
@@ -280,81 +324,90 @@ function deriveLane(
 	tallies: ReadonlyMap<string, Tally>,
 	results: { pieces: ReadonlyMap<string, readonly LanePiece[]>; judgments: ReadonlyMap<string, readonly RowJudgment[]> },
 	now: number,
+	readiness: LaneReadinessView | undefined,
 ): Derived {
 	const tally = tallies.get(lane.name);
-	const dependsOn = (lane.dependsOn ?? []).map(edge => edge.lane).filter(name => name !== lane.name && byName.has(name));
+	const edges = (lane.dependsOn ?? []).filter(edge => edge.lane !== lane.name && byName.has(edge.lane));
+	const dependsOn = edges.map(edge => edge.lane);
+	const waitingOn = edges.filter(edge => !edgeMet(run, crew, tallies, byName, lane, edge, readiness)).map(edge => edge.lane);
 	const isJob = lane.job !== undefined;
 	const intent = laneIntent(lane);
+	const receipt = isJob ? jobOf(run, lane) : undefined;
+	const workers = isJob ? [] : crew.byLane.get(lane.name) ?? [];
+	// A refusal stands only until a retry is admitted; an admitted worker or a real result state supersedes it below.
+	const admitted = crew.admittedAt.get(lane.name);
+	const refused = crew.refusedAt.get(lane.name);
+	const refusedAt = refused !== undefined && (admitted === undefined || admitted < refused) ? refused : undefined;
+	const pieces = results.pieces.get(lane.name) ?? [];
 	const base = {
 		name: lane.name,
 		label: isJob ? JOB_LABEL : roleTitle(lane.role),
 		job: isJob,
 		dependsOn,
+		waitingOn,
 		progress: tally !== undefined && tally.inScope > 0 ? { met: tally.met, total: tally.inScope } : undefined,
+		// The job's receipt is a real start; a worker's is its own admitted start. A plan registration is neither.
+		startedAt: isJob
+			? receipt !== undefined && receipt.status !== "unrun" && receipt.status !== "spawn-error" ? epoch(receipt.startedAt) : undefined
+			: crew.startedAt.get(lane.name),
+		refusedAt,
 		intent,
 		unscoped: intent === "write" && !(Array.isArray(lane.files) && lane.files.length > 0) && lane.isolationReason === undefined,
-		agent: isJob ? undefined : hubAgent(crew.byLane.get(lane.name) ?? []),
-		pieces: results.pieces.get(lane.name) ?? [],
+		agent: isJob ? undefined : hubAgent(workers),
+		pieces,
 		judgments: results.judgments.get(lane.name) ?? [],
-		...userCounts(isJob ? [] : crew.byLane.get(lane.name) ?? []),
+		...userCounts(workers),
 	};
-	const done = (state: LaneState, activityAt?: number, startedAt?: number): Derived => ({ ...base, state, activityAt, startedAt });
+	const done = (state: LaneState, activityAt?: number): Derived => ({ ...base, state, activityAt });
 	const allMet = tally !== undefined && tally.inScope > 0 && tally.met === tally.inScope;
 	const allExcluded = tally !== undefined && tally.rows > 0 && tally.inScope === 0;
-	const receipt = isJob ? jobOf(run, lane) : undefined;
-	const workers = isJob ? [] : crew.byLane.get(lane.name) ?? [];
-	const startedAt = isJob ? epoch(receipt?.startedAt) : crew.startedAt.get(lane.name);
 	const started = isJob ? receipt !== undefined && receipt.status !== "unrun" : workers.length > 0;
-	const waiting = (): LaneState =>
-		(lane.dependsOn ?? []).every(edge => {
-			const need = byName.get(edge.lane);
-			return need === undefined || dependencyMet(run, crew, tallies, need, edge.need);
-		})
-			? "reserved"
-			: "waiting";
+	const resting = (): LaneState => (refusedAt !== undefined ? "refused" : waitingOn.length > 0 ? "waiting" : "reserved");
 
 	// The user's scope decision is final for the picture, whatever the lane's worker is doing.
-	if (allExcluded) return done("excluded", undefined, startedAt);
+	if (allExcluded) return done("excluded");
 	if (allMet) {
-		const acceptedRetained = tally !== undefined && tally.met > 0 && tally.kept === tally.met;
-		return { ...done("accepted", undefined, startedAt), ...(acceptedRetained ? { retained: true as const } : {}) };
+		// Only the in-scope pieces decide the lane-wide word: an excluded kept row changes no sum.
+		const inScope = pieces.filter(piece => piece.excluded !== true);
+		const acceptedRetained = inScope.length > 0 && inScope.every(piece => piece.retained === true);
+		return { ...done("accepted"), ...(acceptedRetained ? { retained: true as const } : {}) };
 	}
 
 	if (isJob) {
-		if (receipt === undefined || receipt.status === "unrun") return done(waiting());
+		if (receipt === undefined || receipt.status === "unrun") return done(resting());
 		if (receipt.status === "started") {
 			// A receipt left "started" by a process that is gone is not a job still running.
-			return run.status === "running" ? done("running", undefined, startedAt) : done("idle", undefined, startedAt);
+			return run.status === "running" ? done("running") : done("idle");
 		}
 		if (receipt.status === "passed") {
-			return done(tally === undefined || tally.rows === 0 ? "idle" : tally.blocked ? "blocked" : tally.reviewable > 0 ? "submitted" : "idle", undefined, startedAt);
+			return done(tally === undefined || tally.rows === 0 ? "idle" : tally.blocked ? "blocked" : tally.reviewable > 0 ? "submitted" : "idle");
 		}
-		if (receipt.status === "spawn-error") return done("blocked", undefined, startedAt);
-		if (receipt.status === "unknown") return done("idle", undefined, startedAt);
-		return done("unmet", undefined, startedAt);
+		if (receipt.status === "spawn-error") return done("blocked");
+		if (receipt.status === "unknown") return done("idle");
+		return done("unmet");
 	}
 
 	const active = runningWorkers(run, crew, lane.name);
 	if (active.length > 0) {
 		const last = Math.max(...active.map(agent => agent.lastActivityAt));
 		const quiet = !(last > 0) || now - last >= QUIET_MS;
-		return done(quiet ? "quiet" : "running", Number.isFinite(last) ? last : 0, startedAt);
+		return done(quiet ? "quiet" : "running", Number.isFinite(last) ? last : 0);
 	}
-	if (tally?.blocked === true) return done("blocked", undefined, startedAt);
+	if (tally?.blocked === true) return done("blocked");
 	if (tally !== undefined && tally.reviewable > 0) {
 		// A reviewer's lane names what it judges by its dependencies; a review lane that declares none (or no lane at all)
 		// is the director's batch review, which judges every reviewable answer, so all of them show the scan.
 		const reviewed =
 			crew.looseReviewer ||
 			[...crew.reviewerLanes].some(name => {
-				const edges = byName.get(name)?.dependsOn ?? [];
-				return edges.length === 0 || edges.some(edge => edge.lane === lane.name);
+				const reviewEdges = byName.get(name)?.dependsOn ?? [];
+				return reviewEdges.length === 0 || reviewEdges.some(edge => edge.lane === lane.name);
 			});
-		if (reviewed) return done("reviewing", undefined, startedAt);
+		if (reviewed) return done("reviewing");
 	}
-	if (tally !== undefined && tally.unmet > 0) return done("unmet", undefined, startedAt);
-	if (tally !== undefined && tally.reviewable > 0) return done("submitted", undefined, startedAt);
-	return started ? done("idle", undefined, startedAt) : done(waiting());
+	if (tally !== undefined && tally.unmet > 0) return done("unmet");
+	if (tally !== undefined && tally.reviewable > 0) return done("submitted");
+	return started ? done("idle") : done(resting());
 }
 
 /**
@@ -371,8 +424,11 @@ function deriveUnplanned(spawn: SpawnRecord, name: string, now: number, agents: 
 		label: UNPLANNED_LABEL,
 		job: false,
 		dependsOn: [],
+		waitingOn: [],
 		progress: undefined,
-		startedAt: agent?.startedAt ?? epoch(spawn.ts),
+		// Only an admitted worker's own start counts; a placement that never started has none.
+		startedAt: agent?.startedAt,
+		refusedAt: undefined,
 		intent,
 		unscoped: intent === "write",
 		agent: agent?.id,
@@ -380,7 +436,7 @@ function deriveUnplanned(spawn: SpawnRecord, name: string, now: number, agents: 
 		judgments: [],
 		...userCounts(agent === undefined ? [] : [agent]),
 	};
-	if (spawn.outcome === "blocked") return { ...base, state: "refused", activityAt: undefined, startedAt: epoch(spawn.ts) };
+	if (spawn.outcome === "blocked") return { ...base, state: "refused", activityAt: undefined, startedAt: undefined, refusedAt: epoch(spawn.ts) };
 	if (agent === undefined) return { ...base, state: "reserved", activityAt: undefined };
 	if (agent.state === "running") {
 		const last = agent.lastActivityAt;
@@ -396,6 +452,9 @@ interface History {
 	label: string;
 	job: boolean;
 	dependsOn: readonly string[];
+	waitingOn: readonly string[];
+	/** Proven run-relative start of the lane's first admitted worker or job receipt. */
+	startedAt: number | undefined;
 	progress: { met: number; total: number } | undefined;
 	/** The lane's accepted results are all retained: drawn as kept, never as an integrated acceptance. */
 	retained: boolean;
@@ -461,20 +520,28 @@ export class LaneTimeline {
 	/** The plan this timeline saw last: its submission time and lane names, so a replan is a change of both. */
 	#plan: { submittedAt: string | undefined; names: string } | undefined;
 	#budgetWarnAt: number | undefined;
+	/** Run offset at which the view first saw the run; undefined when that was its start. */
+	#observedFrom: number | undefined;
 	/** View-only evidence from the live controller: the director's own path edit holds the tree now (never stored). */
 	#directorEditing = false;
 
 	/**
 	 * Folds one observation of the run into the history. Called on every live update; cheap when nothing changed.
 	 * `directorEditing` is view-only evidence like `phase`: the director's own path edit holds the write table now.
+	 * `readiness` is the controller's authoritative prerequisite projection; when supplied it alone decides edges (the
+	 * runtime's own gate), and without it the projection falls back to record facts that never imply integration.
 	 */
-	observe(run: RunRecord, phase: RunPhase, now: number, integration?: CandidateProjection, directorEditing = false): void {
+	observe(run: RunRecord, phase: RunPhase, now: number, integration?: CandidateProjection, directorEditing = false, readiness?: LaneReadinessView): void {
 		const first = this.#start === undefined;
 		const start = (this.#start ??= epoch(run.startedAt) ?? now);
 		const at = this.#at(now);
 		this.#latest = at;
 		let changed = first;
-		if (first) this.#milestones.push({ at: 0, kind: typeof run.resumeOf === "string" ? "resume" : "start" });
+		// What the record proves before the first look is history read after the fact; the picture says from where.
+		if (first) {
+			this.#observedFrom = at > 0 ? at : undefined;
+			this.#milestones.push({ at: 0, kind: typeof run.resumeOf === "string" ? "resume" : "start" });
+		}
 
 		if (this.#phases.length === 0) this.#phases.push({ from: 0, phase });
 		else {
@@ -523,7 +590,6 @@ export class LaneTimeline {
 		}
 		const progress = facts.progress;
 		const plan = run.plan?.lanes;
-		const crew = crewOf(run);
 		const tallies = tallyResults(run, progress);
 		const results = piecesByLane(run, progress);
 		// The team is assembled again when the director submits a plan whose lane set differs. The first plan of a run is
@@ -538,6 +604,7 @@ export class LaneTimeline {
 		this.#plan = { submittedAt, names };
 		const byName = new Map<string, PlanLane>();
 		for (const lane of plan ?? []) if (typeof lane?.name === "string" && !byName.has(lane.name)) byName.set(lane.name, lane);
+		const crew = crewOf(run, new Set(byName.keys()));
 		const planned = epoch(run.plan?.submittedAt);
 		const seen = new Set<string>();
 		const order: string[] = [];
@@ -545,7 +612,7 @@ export class LaneTimeline {
 			if (typeof lane?.name !== "string" || seen.has(lane.name)) continue;
 			seen.add(lane.name);
 			order.push(lane.name);
-			const derived = deriveLane(run, byName, lane, crew, tallies, results, now);
+			const derived = deriveLane(run, byName, lane, crew, tallies, results, now, readiness);
 			if (this.#apply(derived, first, start, at, planned)) changed = true;
 		}
 		// One row per unplanned placement, after the plan's rows. The name is the handle the director used; a name the
@@ -623,12 +690,15 @@ export class LaneTimeline {
 	/** The picture's input at wall-clock `now`. Called for every frame: no work beyond advancing `now`. */
 	snapshot(now: number): LaneSnapshot {
 		if (this.#start === undefined) {
-			return { now: 0, phases: [], rounds: [0], lanes: [], complete: false, ...(this.#integration === undefined ? {} : { integration: this.#integration }) };
+			return { now: 0, phases: [], rounds: [0], lanes: [], complete: false, nextQuietAt: Number.POSITIVE_INFINITY, ...(this.#integration === undefined ? {} : { integration: this.#integration }) };
 		}
-		if (now >= this.#quietAt) this.#promoteQuiet(now);
+		this.advanceQuiet(now);
 		const base = this.#base!;
 		const at = this.#at(now);
 		const extra = {
+			...(this.#observedFrom === undefined ? {} : { observedFrom: this.#observedFrom }),
+			// The picture can repaint at the next crossing even with motion off: the parent only needs the deadline.
+			nextQuietAt: this.#quietAt,
 			...(this.#integration === undefined ? {} : { integration: this.#integration }),
 			milestones: base.milestones,
 			...(this.#budgetWarnAt === undefined ? {} : { budgetWarnAt: this.#budgetWarnAt }),
@@ -642,9 +712,24 @@ export class LaneTimeline {
 		return { now: at, phases: base.phases, rounds: base.rounds, lanes, ...(base.gone.length === 0 ? {} : { gone: base.gone }), complete: this.#complete, ...extra };
 	}
 
+	/** Current graph rows (including folded rows), without computing per-frame activity. */
+	get tracks(): readonly LaneTrack[] {
+		return this.#base?.lanes ?? [];
+	}
+
+	/** Advance the quiet deadline without building a frame when animation is off. */
+	advanceQuiet(now: number): void {
+		if (now >= this.#quietAt) this.#promoteQuiet(now);
+	}
+
 	/** Bumped whenever what the picture is drawn from changed (not when only `now` advances). */
 	get revision(): number {
 		return this.#revision;
+	}
+
+	/** Wall-clock ms of the next running lane's quiet crossing; `Infinity` when none is scheduled. */
+	get nextQuietAt(): number {
+		return this.#quietAt;
 	}
 
 	/** Milliseconds from run start, never earlier than anything already recorded. */
@@ -684,17 +769,17 @@ export class LaneTimeline {
 		history.userTurns = derived.userTurns;
 		history.userStops = derived.userStops;
 		// A row whose judgment changed is one moment; a row first seen, or one whose worker merely settled, is none. An
-		// acceptance plays when it completes the lane (every row in scope accepted), as the lane's acceptance.
+		// acceptance of a kept result is no integrated acceptance; a real one plays even while other rows still wait.
 		for (const row of derived.judgments) {
 			const previous = history.judgmentKeys.get(row.id);
-			// A retained acceptance kept its work outside the target: it is no integrated acceptance and is not one moment.
-			const counts = row.kind !== undefined && (row.kind !== "accept" || (derived.state === "accepted" && derived.retained !== true));
+			const counts = row.kind !== undefined && (row.kind !== "accept" || row.retained !== true);
 			if (previous !== undefined && previous !== row.key && counts) {
-				history.judgedAt.push({ at, kind: row.kind! });
+				history.judgedAt.push({ at, kind: row.kind!, resultId: row.id });
 				changed = true;
 			}
 			history.judgmentKeys.set(row.id, row.key);
 		}
+		const startedAt = offsetOf(derived.startedAt, start, at);
 		if (
 			history.label !== derived.label ||
 			history.job !== derived.job ||
@@ -702,8 +787,10 @@ export class LaneTimeline {
 			history.intent !== derived.intent ||
 			history.unscoped !== derived.unscoped ||
 			history.agent !== derived.agent ||
+			history.startedAt !== startedAt ||
 			!samePieces(history.pieces, derived.pieces) ||
 			!sameList(history.dependsOn, derived.dependsOn) ||
+			!sameList(history.waitingOn, derived.waitingOn) ||
 			!sameProgress(history.progress, derived.progress)
 		) {
 			history.label = derived.label;
@@ -712,8 +799,10 @@ export class LaneTimeline {
 			history.intent = derived.intent;
 			history.unscoped = derived.unscoped;
 			history.agent = derived.agent;
+			history.startedAt = startedAt;
 			history.pieces = derived.pieces;
 			history.dependsOn = derived.dependsOn;
+			history.waitingOn = derived.waitingOn;
 			history.progress = derived.progress;
 			changed = true;
 		}
@@ -736,22 +825,19 @@ export class LaneTimeline {
 
 	#create(derived: Derived, first: boolean, start: number, at: number, planned: number | undefined): History {
 		const spans: LaneSpan[] = [];
+		const began = offsetOf(derived.startedAt, start, at);
 		// A lane that appears later is seen when it appears. On the first observation the record's own start times
 		// date the lane: reserved from the plan to its first worker, then one stretch in the state it is in now.
 		if (!first) spans.push({ from: at, state: derived.state });
-		else {
-			const offset = (value: number | undefined): number | undefined => (value === undefined ? undefined : Math.min(at, Math.max(0, value - start)));
-			const began = offset(derived.startedAt);
-			// A refused placement never ran: its row starts at the refusal, with no reserved stretch before it.
-			if (derived.state === "refused") {
-				spans.push({ from: began ?? at, state: "refused" });
-			} else {
-				const appears = Math.min(offset(planned) ?? 0, began ?? Number.POSITIVE_INFINITY);
-				const quietBefore = derived.state === "reserved" || derived.state === "waiting" || derived.state === "excluded";
-				if (began !== undefined && began > appears && !quietBefore) {
-					spans.push({ from: appears, to: began, state: "reserved" }, { from: began, state: derived.state });
-				} else spans.push({ from: appears, state: derived.state });
-			}
+		else if (derived.state === "refused") {
+			// A refused placement never ran: its row starts at the refusal itself, with no reserved stretch before it.
+			spans.push({ from: offsetOf(derived.refusedAt, start, at) ?? began ?? at, state: "refused" });
+		} else {
+			const appears = Math.min(offsetOf(planned, start, at) ?? 0, began ?? Number.POSITIVE_INFINITY);
+			const quietBefore = derived.state === "reserved" || derived.state === "waiting" || derived.state === "excluded";
+			if (began !== undefined && began > appears && !quietBefore) {
+				spans.push({ from: appears, to: began, state: "reserved" }, { from: began, state: derived.state });
+			} else spans.push({ from: appears, state: derived.state });
 		}
 		const activityAt = derived.state === "running" || derived.state === "quiet" ? derived.activityAt : undefined;
 		const history: History = {
@@ -759,6 +845,8 @@ export class LaneTimeline {
 			label: derived.label,
 			job: derived.job,
 			dependsOn: derived.dependsOn,
+			waitingOn: derived.waitingOn,
+			startedAt: began,
 			intent: derived.intent,
 			unscoped: derived.unscoped,
 			agent: derived.agent,
@@ -859,6 +947,8 @@ function trackOf(history: History): LaneTrack {
 		...(history.job ? { job: true as const } : {}),
 		dependsOn: history.dependsOn,
 		spans: history.spans.map(span => ({ ...span })),
+		...(history.startedAt === undefined ? {} : { startedAt: history.startedAt }),
+		...(history.waitingOn.length === 0 ? {} : { waitingOn: history.waitingOn }),
 		...(history.progress === undefined ? {} : { progress: { ...history.progress } }),
 		...(history.retained ? { retained: true as const } : {}),
 		intent: history.intent,

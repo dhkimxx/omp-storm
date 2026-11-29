@@ -78,10 +78,13 @@ export function drawRoute(fx: Fx, route: Route): void {
 		}
 		if (last === "excluded" || last === "refused") { visible = i % 3 === 0; colour = greyOf(fx); energy = 0.34; offs = [0]; }
 		// Stems and joins are the graph's own lines: one clear thin line in the lane's hue, as bright as the lane itself.
+		// A lane that has only been reserved or is still waiting for a prerequisite has not started: its stem is a
+		// dotted prep guide, not a branch that happened.
 		if (p.kind === "stem" || p.kind === "join") {
-			visible = true;
-			colour = last === "excluded" || last === "refused" ? mix(base, greyOf(fx), 0.6) : base;
-			energy = last === "excluded" || last === "refused" ? 0.5 : p.kind === "join" ? 0.8 : 0.9;
+			const prep = p.kind === "stem" && (last === "reserved" || last === "waiting");
+			visible = !prep || i % 4 === 0;
+			colour = prep ? mix(base, greyOf(fx), 0.55) : last === "excluded" || last === "refused" ? mix(base, greyOf(fx), 0.6) : base;
+			energy = prep ? 0.45 : last === "excluded" || last === "refused" ? 0.5 : p.kind === "join" ? 0.8 : 0.9;
 			offs = [0];
 		}
 		if (!visible) return;

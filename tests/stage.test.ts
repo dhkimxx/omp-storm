@@ -76,19 +76,21 @@ describe("choosing the species", () => {
 		["a reader and a writer", snap([lane("read", "running"), lane("write", "running")]), "octopus", CAST_PHRASE.split],
 		["two isolated writers", snap([lane("write", "running"), lane("write", "running")]), "octopus", CAST_PHRASE.split],
 		["a lone writer with nobody waiting", snap([lane("write", "running"), lane("read", "accepted")]), "octopus", CAST_PHRASE.split],
-		["a job runs", snap([lane("job", "running"), lane("read", "running")]), "ant", CAST_PHRASE.serial],
+		["a job runs", snap([lane("job", "running"), lane("read", "running")]), "ant", CAST_PHRASE.job],
 		["one unscoped writer, another write lane waits", snap([lane("write", "running", { unscoped: true }), lane("write", "reserved")]), "ant", CAST_PHRASE.serial],
 		// A scoped writer is not ordered against the waiting one: that is two writers' work, not a queue.
 		["one scoped writer, another write lane waits", snap([lane("write", "running"), lane("write", "waiting")]), "octopus", CAST_PHRASE.split],
 		// A waiting reader is no G1 turn.
 		["one unscoped writer, a reader waits", snap([lane("write", "running", { unscoped: true }), lane("read", "reserved")]), "octopus", CAST_PHRASE.split],
+		// A write lane waiting on its own prerequisite is not queued behind this writer.
+		["one unscoped writer, another write lane waits on a dependency", snap([lane("write", "running", { unscoped: true }), lane("write", "waiting")]), "octopus", CAST_PHRASE.split],
 		["a submission under review", snap([lane("write", "reviewing"), lane("read", "running")]), "orca", CAST_PHRASE.review],
 		["a review lane's worker runs", snap([lane("review", "running"), lane("job", "running")]), "orca", CAST_PHRASE.review],
 		["nobody busy", snap([lane("write", "submitted"), lane("read", "idle"), lane("write", "accepted")]), "owl", CAST_PHRASE.solo],
 		["no lanes at all", snap([]), "owl", CAST_PHRASE.solo],
 		["the start's gathering", snap([lane("read", "running")], { now: 1_000, milestones: [{ at: 0, kind: "start" }] }), "starling", CAST_PHRASE.gather],
 		["a replan's gathering", snap([lane("read", "running")], { now: 20_500, milestones: [{ at: 0, kind: "start" }, { at: 20_000, kind: "replan" }] }), "starling", CAST_PHRASE.gather],
-		["after the gathering", snap([lane("read", "running")], { now: GATHER_MS, milestones: [{ at: 0, kind: "start" }] }), "bee", CAST_PHRASE.survey],
+		["after the gathering, one explorer", snap([lane("read", "running")], { now: GATHER_MS, milestones: [{ at: 0, kind: "start" }] }), "bee", CAST_PHRASE["survey-one"]],
 	];
 	for (const [name, snapshot, species, phrase] of rows) {
 		test(name, () => {
@@ -114,7 +116,7 @@ describe("choosing the species", () => {
 		const gathering = snap([lane("read", "running")], { now: 1_000, milestones: [{ at: 0, kind: "start" }] });
 		expect(stageAt(gathering, 1_000, true).cast.species).toBe("starling");
 		const still = stageAt(gathering, 1_000, false);
-		expect(still.cast).toMatchObject({ species: "bee", pose: "work", phrase: CAST_PHRASE.survey });
+		expect(still.cast).toMatchObject({ species: "bee", pose: "work", phrase: CAST_PHRASE["survey-one"] });
 		expect(still.species).toBe("bee");
 	});
 
@@ -122,6 +124,15 @@ describe("choosing the species", () => {
 		const snapshot = snap([lane("write", "running", { name: "탐색" }), lane("write", "running")]);
 		snapshot.lanes.forEach(track => Object.assign(track, { label: "탐색" }));
 		expect(castAt(snapshot, snapshot.now).species).toBe("octopus");
+	});
+
+	test("a job says what it is, not that everything runs one at a time; between rounds the owl rests", () => {
+		const job = snap([lane("job", "running"), lane("read", "running")]);
+		expect(castAt(job, job.now)).toMatchObject({ rule: "job", species: "ant", phrase: CAST_PHRASE.job });
+		expect(CAST_PHRASE.job).not.toBe(CAST_PHRASE.serial);
+		const rest = snap([lane("write", "idle")], { now: 30_000, phases: [[0, "workers"], [20_000, "between-rounds"]] });
+		expect(castAt(rest, rest.now)).toMatchObject({ rule: "rest", species: "owl", pose: "rest", phrase: CAST_PHRASE.rest });
+		expect(stageAt(rest, rest.now, false).cast.phrase).toBe(CAST_PHRASE.rest);
 	});
 
 	test("the one-line phrase names the species", () => {
@@ -245,7 +256,7 @@ describe("the sequencer", () => {
 		expect(b).toEqual(a);
 		// Motion off: one still moment with the cast and no act or transition.
 		const still = castAt(make(), 9_100);
-		expect(stageAt(make(), 9_100, false)).toEqual({ cast: still, caption: still, species: still.species, acts: [], dim: false, awaiting: [], offStage: [] });
+		expect(stageAt(make(), 9_100, false)).toEqual({ at: 9_100, cast: still, caption: still, species: still.species, acts: [], dim: false, awaiting: [], offStage: [] });
 	});
 });
 

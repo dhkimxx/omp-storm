@@ -33,14 +33,15 @@ import {
 	visibleWidth,
 } from "../tui/kit.ts";
 import type { CandidateProjection } from "../runtime/integration-controller-port.ts";
+import type { LaneReadinessView } from "../runtime/lanes.ts";
 import type { RunRecord } from "../types.ts";
 import { RUN_APPEARANCE, STORM_MARK, type RunPhase } from "./appearance.ts";
 import { LANE_MIN_COLUMNS, type LaneFrameOptions, laneViewFrame, laneViewLiveliness, laneViewParts } from "./lane/frame.ts";
-import type { LaneSnapshot } from "./lane/model.ts";
+import type { LaneSnapshot, LaneTrack } from "./lane/model.ts";
 import { LaneTimeline } from "./lane/timeline.ts";
 import { SPECIES_NAME } from "./stage/cast.ts";
-import { stageAt } from "./stage/sequencer.ts";
-import { phraseRow, stageLaneColours, stagePhrase, stagePicture } from "./stage/render-pixels.ts";
+import { stageAt, stagePlan } from "./stage/sequencer.ts";
+import { phraseRow, stageLaneColours, stagePicture } from "./stage/render-pixels.ts";
 import { joinStageRows, selectStageTier, type StageDrawTier, type StageImage, StageImageChannel, type StageTerminal } from "./stage/t1.ts";
 import {
 	type LiveMetricChip,
@@ -56,12 +57,8 @@ const RADAR_TICK_MS = 85;
 const RADAR_COLUMNS = 52;
 /** The lane view needs this many terminal rows; below it the single line stays. */
 export const LANE_MIN_ROWS = 18;
-/**
- * The end of the lane view's status row when a lane has a worker: the way to omp's agent hub and what it is for here.
- * `/hub` always works; the key omp binds to the hub (`app.agents.hub`, `alt+a` by default) can be remapped and is not
- * given to extensions (only a custom view's factory gets the keymap), so the hint never names a key.
- */
-export const LANE_HUB_HINT = "/hub 워커와 대화";
+/** The command that maps a short lane name to the actual worker, then the command to talk to it. */
+export const LANE_HUB_HINT = "/storm agents > /hub";
 /** Lane frames repaint at the radar's pace, a little slower over SSH where the view's ~70 KB/s is felt. */
 const LANE_TICK_MS = 85;
 const LANE_SSH_TICK_MS = 120;
@@ -112,6 +109,8 @@ function laneTickMs(): number {
 const STAGE_ROLE = "storm.lane-view";
 /** How long the widget stays after its transparent frame was asked for, so the host paints it before removal. */
 const STAGE_CLEAR_MS = 150;
+/** Finishing the picture may hold the view briefly; it must never hold the run or the editor. */
+const STAGE_CLOSE_LIMIT_MS = 6_000;
 
 /**
  * What a lane view node carries for the role painter: its own drawing with the host's images at hand. The key is a
@@ -121,13 +120,12 @@ const STAGE_CLEAR_MS = 150;
 const STAGE_PAINT = Symbol.for("omp-storm.lane-view.paint");
 type StagePaint = (width: number, images: PaintImages | undefined) => readonly string[];
 type StageNode = UiNode & { [STAGE_PAINT]?: StagePaint };
-let stagePainter: "loading" | "ready" | "missing" | undefined;
+let stagePainter: Promise<boolean> | undefined;
+let stagePainterReady = false;
 
-/** Registers the lane view's role painter and loads the terminal's facts, once per load; the result arrives later. */
-function prepareStagePainter(): void {
-	if (stagePainter !== undefined) return;
-	stagePainter = "loading";
-	void Promise.all([
+/** One registration per load. Early mounts are usable before inline images are available. */
+function prepareStagePainter(): Promise<boolean> {
+	return stagePainter ??= Promise.all([
 		registerRolePainters([[
 			"canvas",
 			STAGE_ROLE,
@@ -141,7 +139,7 @@ function prepareStagePainter(): void {
 		]]),
 		loadTerminalFacts(),
 	]).then(([painted, facts]) => {
-		stagePainter = painted && facts ? "ready" : "missing";
+		return stagePainterReady = painted && facts;
 	});
 }
 
@@ -153,6 +151,15 @@ function stageTerminal(): StageTerminal | undefined {
 	if (process.stdout.isTTY !== true) return undefined;
 	const facts = terminalFacts();
 	return facts === undefined ? undefined : { ...facts, ssh: sshSession() };
+}
+
+function plainTerminal(): boolean {
+	return !!process.env.NO_COLOR || process.env.TERM === "dumb";
+}
+
+function drawingForHost(): "native" | "stage" | "rows" {
+	if (nativeRendering()) return "native";
+	return stagePainterReady && stageTerminal()?.images != null ? "stage" : "rows";
 }
 
 /** One stage, one image key (the host replaces a keyed picture in place): the run's id keeps a new run from reusing the last run's picture. */
@@ -244,7 +251,7 @@ export function isLiveTui(ctx: ExtensionContext): boolean {
 
 /** The visible icon prefix; ASCII's cost glyph is itself "$", so the value's own dollar is the whole mark. */
 function chipIcon(chip: LiveMetricChip, theme: Theme): string {
-	const icon = symbolOf(theme, chip.icon);
+	const icon = chip.icon === undefined ? "" : symbolOf(theme, chip.icon);
 	return chip.key === "cost" && icon === "$" ? "" : icon;
 }
 
@@ -257,6 +264,10 @@ function chipWidth(chip: LiveMetricChip, form: LiveMetricForm, theme: Theme): nu
 }
 
 interface ChipFitQuality {
+	urgent: number;
+	hardLimit: number;
+	result: number;
+	hub: number;
 	resultForm: number;
 	primary: number;
 	value: number;
@@ -264,38 +275,43 @@ interface ChipFitQuality {
 }
 
 function chipFitQuality(chips: readonly FittedChip[]): ChipFitQuality {
+	let urgent = 0;
+	let hardLimit = 0;
+	let hub = 0;
 	let resultForm = Number.MAX_SAFE_INTEGER;
 	let primary = 0;
 	let value = 0;
 	let richness = 0;
 	for (const entry of chips) {
+		if (entry.chip.urgent) urgent++;
+		// At the hard limit, keep the action (closing or blocking placement), not merely the amount, if it fits.
+		if (entry.chip.state === "limit" || entry.chip.state === "over") hardLimit = entry.form.suffix ? 2 : 1;
+		if (entry.chip.key === "hub") hub = 1;
 		if (entry.chip.key === "results") resultForm = entry.formIndex;
-		if (entry.chip.key === "round" || entry.chip.key === "workers") primary++;
+		primary += entry.chip.key === "round" ? 2 : Number(entry.chip.key === "workers");
 		if (entry.chip.key !== "time") {
 			value++;
 			richness += entry.formIndex;
 		}
 	}
-	return { resultForm, primary, value, richness };
+	return { urgent, hardLimit, result: Number(resultForm !== Number.MAX_SAFE_INTEGER), hub, resultForm, primary, value, richness };
 }
 
-/** Preserve the fullest result form possible before trading it for telemetry. */
+/** Keep the warnings and available actions, then keep the fullest result that still fits. */
 function comparePrimary(a: ChipFitQuality, b: ChipFitQuality): number {
-	return b.resultForm - a.resultForm || a.primary - b.primary;
+	return a.urgent - b.urgent || a.hardLimit - b.hardLimit || a.result - b.result || a.hub - b.hub ||
+		b.resultForm - a.resultForm || a.primary - b.primary;
 }
 
 function compareDetail(a: ChipFitQuality, b: ChipFitQuality): number {
 	return a.value - b.value || b.richness - a.richness;
 }
 
-/**
- * Pick one whole form per chip for a prefix of the priority order. Result progress wins first, then the phase
- * counters and optional spend; elapsed only breaks an otherwise exact tie. The longer form wins only within the same
- * chip set, so no chip is ever clipped to make room.
- */
+/** Pick whole chips, skipping optional telemetry rather than hiding a later warning or action. */
 function fitChips(chips: readonly LiveMetricChip[], available: number, theme: Theme): FittedChip[] {
 	const sepWidth = visibleWidth(sepOf(theme));
 	let best: FittedChip[] = [];
+	const widths = chips.map(chip => chip.forms.map(form => chipWidth(chip, form, theme)));
 	let bestQuality = chipFitQuality([]);
 	const visit = (index: number, used: number, chosen: FittedChip[]): void => {
 		const quality = chipFitQuality(chosen);
@@ -310,12 +326,13 @@ function fitChips(chips: readonly LiveMetricChip[], available: number, theme: Th
 		const gap = chosen.length === 0 ? 0 : sepWidth;
 		for (let formIndex = 0; formIndex < chip.forms.length; formIndex++) {
 			const form = chip.forms[formIndex]!;
-			const width = chipWidth(chip, form, theme);
+			const width = widths[index]![formIndex]!;
 			if (used + gap + width > available) continue;
 			chosen.push({ chip, form, formIndex });
 			visit(index + 1, used + gap + width, chosen);
 			chosen.pop();
 		}
+		visit(index + 1, used, chosen);
 	};
 	visit(0, 0, []);
 	return best;
@@ -364,9 +381,9 @@ function ansiChip(entry: FittedChip, theme: Theme): string {
 	const { chip, form } = entry;
 	const icon = chipIcon(chip, theme);
 	const prefix = icon === "" ? "" : theme.fg("dim", `${icon} `);
-	if (chip.key === "time") return `${prefix}${theme.fg("dim", form.value)}`;
+	if (chip.key === "time" || chip.key === "hub") return `${prefix}${theme.fg("dim", form.value)}`;
 	const state = chip.state === undefined ? "" : ` ${theme.fg(chip.tone, LIVE_STATE_LABEL[chip.state])}`;
-	return `${prefix}${strong(theme, theme.fg(chip.tone, form.value))}${form.suffix === undefined ? "" : theme.fg("dim", form.suffix)}${state}`;
+	return `${prefix}${strong(theme, theme.fg(chip.tone, form.value))}${state}${form.suffix === undefined ? "" : theme.fg("dim", form.suffix)}`;
 }
 
 /** One whole ANSI row of chips; separators exist only between included chips. */
@@ -396,13 +413,13 @@ function chipSpans(entry: FittedChip, theme: Theme): Span[] {
 	const { chip, form } = entry;
 	const icon = chipIcon(chip, theme);
 	const spans: Span[] = icon === "" ? [] : [span(icon, "dim"), span(" ", "dim")];
-	if (chip.key === "time") {
+	if (chip.key === "time" || chip.key === "hub") {
 		spans.push(span(form.value, "dim"));
 		return spans;
 	}
 	spans.push(span(form.value, `${chip.tone} strong`));
-	if (form.suffix !== undefined) spans.push(span(form.suffix, "dim"));
 	if (chip.state !== undefined) spans.push(span(" ", "dim"), span(LIVE_STATE_LABEL[chip.state], chip.tone));
+	if (form.suffix !== undefined) spans.push(span(form.suffix, "dim"));
 	return spans;
 }
 
@@ -439,7 +456,7 @@ function nativeCompactLine(facts: LiveMetricFacts, columns: number, theme: Theme
 			truncate: "end",
 			shrink: 0,
 			role: "omp.storm.live",
-			aria: facts.phase.label,
+			aria: `${facts.phase.label}: ${facts.chips.map(chip => chip.aria).join(" · ")}`,
 		});
 	}
 	const spans: Span[] = chosen.fullHeader
@@ -447,7 +464,7 @@ function nativeCompactLine(facts: LiveMetricFacts, columns: number, theme: Theme
 		: [span(facts.phase.label, facts.phase.tone)];
 	for (const entry of chosen.chips) spans.push(span(sepOf(theme), "dim"), ...chipSpans(entry, theme));
 	const header = chosen.fullHeader ? `${markFor(theme)}${sepOf(theme)}${facts.phase.label}` : facts.phase.label;
-	const aria = chosen.chips.length === 0 ? header : `${header}: ${chosen.chips.map(entry => entry.chip.aria).join(" · ")}`;
+	const aria = `${header}: ${facts.chips.map(chip => chip.aria).join(" · ")}`;
 	return h("text", { spans, wrap: "none", truncate: "end", shrink: 0, role: "omp.storm.live", aria });
 }
 
@@ -462,9 +479,11 @@ export class LiveStatus {
 	#ui: ExtensionContext["ui"] | undefined;
 	#widget: LiveRunWidget | undefined;
 	/** Whether the host holds a widget built from `#widget`, and in which drawing (terminal rows or native nodes). */
-	#installed: "rows" | "native" | undefined;
+	#installed: "rows" | "native" | "stage" | undefined;
 	#statusCleared = false;
 	#epoch = 0;
+	#closing: NodeJS.Timeout | undefined;
+	#awaitPainter: LiveRunWidget | undefined;
 
 	/** `laneView` is the session's lane view switch, asked on every `show`; it defaults to on. */
 	constructor(options: { now?: () => number; laneView?: (ctx: ExtensionContext) => boolean } = {}) {
@@ -489,6 +508,11 @@ export class LiveStatus {
 		return this.#epoch;
 	}
 
+	/** Resolve graph aliases from the same timeline that assigned them. */
+	laneTracks(runId: string): readonly LaneTrack[] | undefined {
+		return this.#widget?.laneTracks(runId);
+	}
+
 	/**
 	 * Shows `run` in the editor widget when this host can draw one. The phase is view-only evidence from the
 	 * controller and defaults to `working`; so is `evidence.directorEditing` (the director's own path edit holds the
@@ -500,9 +524,10 @@ export class LiveStatus {
 		run: RunRecord,
 		phase: RunPhase = "working",
 		integration?: CandidateProjection,
-		evidence: { directorEditing?: boolean } = {},
+		evidence: { directorEditing?: boolean; readiness?: LaneReadinessView } = {},
 	): boolean {
 		if (!isLiveTui(ctx)) return false;
+		this.#stopClosing();
 		const ui = ctx.ui;
 		if (this.#ui !== undefined && this.#ui !== ui) {
 			// The host was replaced: stop the old widget without asking the new host to clear it.
@@ -520,14 +545,15 @@ export class LiveStatus {
 			settings: scopedSettings(),
 			...(integration === undefined ? {} : { integration }),
 			directorEditing: evidence.directorEditing === true,
+			...(evidence.readiness === undefined ? {} : { readiness: evidence.readiness }),
 			onDropped: () => {
 				// The host removed or replaced the widget underneath us: the next `show` installs it again.
 				this.#installed = undefined;
 				this.#statusCleared = false;
 			},
 		}));
-		if (!fresh) widget.update(run, now, phase, laneView, integration, evidence.directorEditing === true);
-		const drawing = nativeRendering() ? "native" : "rows";
+		if (!fresh) widget.update(run, now, phase, laneView, integration, evidence.directorEditing === true, evidence.readiness);
+		const drawing = drawingForHost();
 		if (this.#installed !== drawing && !this.#install(ui, widget, drawing)) {
 			if (fresh) {
 				widget.stop();
@@ -536,6 +562,16 @@ export class LiveStatus {
 			return false;
 		}
 		this.#ui = ui;
+		if (drawing === "rows" && process.stdout.isTTY === true && !stagePainterReady && this.#awaitPainter !== widget) {
+			this.#awaitPainter = widget;
+			void prepareStagePainter().then(ready => {
+				if (this.#awaitPainter !== widget) return;
+				this.#awaitPainter = undefined;
+				if (ready && this.#widget === widget && this.#ui === ui && this.#installed === "rows" && drawingForHost() === "stage") {
+					this.#install(ui, widget, "stage");
+				}
+			});
+		}
 		// The run's label moved into the widget: the status line must not keep a second live copy.
 		if (!this.#statusCleared) {
 			ui.setStatus("storm", undefined);
@@ -544,8 +580,35 @@ export class LiveStatus {
 		return true;
 	}
 
+	/** Once the durable final record is known, finish the visual close without delaying runtime cleanup. */
+	finish(ctx: ExtensionContext, record: RunRecord, idle: () => void): void {
+		this.#stopClosing();
+		const delay = this.#ui === ctx.ui ? this.#widget?.finish(record, this.#now()) ?? 0 : 0;
+		const settled = () => {
+			this.clear();
+			idle();
+		};
+		if (delay <= 0) return settled();
+		this.#closing = setTimeout(settled, delay);
+		this.#closing.unref?.();
+	}
+
+	/** Ordinary idle refreshes must not tear down the brief final picture. Session switches still use `clear`. */
+	settleIdle(): boolean {
+		if (this.#closing !== undefined) return false;
+		this.clear();
+		return true;
+	}
+
+	#stopClosing(): void {
+		clearTimeout(this.#closing);
+		this.#closing = undefined;
+	}
+
 	/** Removes the widget, stops its animation and forgets the session's host. Safe to call more than once. */
 	clear(): void {
+		this.#stopClosing();
+		this.#awaitPainter = undefined;
 		const widget = this.#widget;
 		const ui = this.#ui;
 		this.#widget = undefined;
@@ -573,7 +636,7 @@ export class LiveStatus {
 	/** Bumped by every `clear`; a delayed removal only runs when nothing came after it. */
 	#removals = 0;
 
-	#install(ui: ExtensionContext["ui"], widget: LiveRunWidget, drawing: "rows" | "native"): boolean {
+	#install(ui: ExtensionContext["ui"], widget: LiveRunWidget, drawing: "rows" | "native" | "stage"): boolean {
 		try {
 			ui.setWidget(LIVE_WIDGET_KEY, (host, theme) => widget.attach(host, theme), { placement: "belowEditor" });
 		} catch {
@@ -596,8 +659,6 @@ interface Mount {
 interface StatusRow {
 	columns: number;
 	theme: Theme;
-	/** Whether the row ends with `LANE_HUB_HINT`'s offer (some lane has a worker). */
-	hub: boolean;
 	row: string;
 }
 
@@ -615,8 +676,9 @@ interface StatusRow {
 class LiveRunWidget {
 	#mount: { mount: Mount; token: object } | undefined;
 	#phase: RunPhase;
-	/** Shaped only when the controller supplies a new snapshot, not during animation ticks. */
+	/** Shaped on a controller update or a minute boundary, never per animation frame. */
 	#facts: LiveMetricFacts;
+	#record: RunRecord;
 	readonly #onDropped: (() => void) | undefined;
 	readonly #clock: () => number;
 	readonly #settings: Settings | undefined;
@@ -626,6 +688,8 @@ class LiveRunWidget {
 	#stopped = false;
 	#timer: NodeJS.Timeout | undefined;
 	#timerPeriod = 0;
+	#semanticTimer: NodeJS.Timeout | undefined;
+	#semanticAt: number | undefined;
 	#columns = 0;
 	#frame = 0;
 	#layout: RadarLayout | undefined;
@@ -634,6 +698,7 @@ class LiveRunWidget {
 	#runId: string;
 	#integration: CandidateProjection | undefined;
 	#timeline = new LaneTimeline();
+	#closedAt: number | undefined;
 	/** Animation time: advances only while the timer runs, so a restart continues the motion instead of jumping. */
 	#animTime = 0;
 	#animAt: number | undefined;
@@ -649,6 +714,9 @@ class LiveRunWidget {
 	#pictured = false;
 	/** Size, look and timeline revision the channel's last picture was drawn from. */
 	#encodedKey: string | undefined;
+	#imagePhrase = "";
+	#missingArt = false;
+	#drawTier: StageDrawTier = "t2";
 	/** The host's image rows measured 0 cells where the terminal's facts promised placeholder cells. */
 	#zeroWidth = false;
 	/** One paint asked for after the pace held back a picture of a changed record. */
@@ -665,18 +733,20 @@ class LiveRunWidget {
 			settings?: Settings | undefined;
 			integration?: CandidateProjection;
 			directorEditing?: boolean;
+			readiness?: LaneReadinessView;
 		} = {},
 	) {
 		this.#phase = phase;
 		this.#integration = options.integration;
-		this.#facts = liveMetricFacts(run, phase, now, options.integration === undefined ? {} : { integration: options.integration });
+		this.#record = run;
 		this.#onDropped = options.onDropped;
 		this.#clock = options.clock ?? Date.now;
 		this.#laneView = options.laneView ?? true;
 		this.#settings = options.settings;
 		this.#runId = run.runId;
 		this.#channel = new StageImageChannel(stageKey(run.runId));
-		this.#timeline.observe(run, phase, now, options.integration, options.directorEditing === true);
+		this.#timeline.observe(run, phase, now, options.integration, options.directorEditing === true, options.readiness);
+		this.#facts = this.#metrics(now);
 		this.#motion = motionEffectsEnabled(this.#settings);
 		this.#offMotion = onMotionChange(this.#settings, () => this.#motionChanged());
 	}
@@ -699,7 +769,7 @@ class LiveRunWidget {
 		}
 		// A terminal that draws images gets a node: its role painter reaches the host's images. The node's own
 		// `paint` is the same drawing without them, for a host that did not take the painter.
-		if (stagePainter === "ready" && stageTerminal()?.images != null) {
+		if (drawingForHost() === "stage") {
 			const node: StageNode = h("canvas", { role: STAGE_ROLE, paint: (width: number) => this.#render(token, mount, width) });
 			node[STAGE_PAINT] = (width, images) => this.#paintRows(token, mount, width, images);
 			node.onDispose(() => this.#detach(token));
@@ -745,6 +815,7 @@ class LiveRunWidget {
 		if (box === undefined) return undefined;
 		this.#imageBox = undefined;
 		this.#encodedKey = undefined;
+		this.#imagePhrase = "";
 		return { source: this.#channel.clear(), ...box };
 	}
 
@@ -753,6 +824,7 @@ class LiveRunWidget {
 		if (this.#mount?.token !== token) return;
 		this.#mount = undefined;
 		this.#stopTimer();
+		this.#stopSemantic();
 		this.#stopTrailing();
 		if (!this.#stopped) this.#onDropped?.();
 	}
@@ -770,6 +842,7 @@ class LiveRunWidget {
 		this.#mount = undefined;
 		drawnRows.delete(this);
 		this.#stopTimer();
+		this.#stopSemantic();
 		this.#stopTrailing();
 		this.#offMotion();
 		this.#invalidate();
@@ -791,6 +864,7 @@ class LiveRunWidget {
 		laneView: boolean = this.#laneView,
 		integration?: CandidateProjection,
 		directorEditing = false,
+		readiness?: LaneReadinessView,
 	): void {
 		if (this.#stopped) return;
 		if (run.runId !== this.#runId) {
@@ -798,17 +872,22 @@ class LiveRunWidget {
 			this.#runId = run.runId;
 			this.#integration = undefined;
 			this.#timeline = new LaneTimeline();
+			this.#closedAt = undefined;
 			// The last run's picture goes with a transparent frame under its key; the new run draws under its own.
 			this.#clearing = this.#takeDown() ?? this.#clearing;
 			this.#channel = new StageImageChannel(stageKey(run.runId));
 			this.#encodedKey = undefined;
+			this.#missingArt = false;
+			this.#drawTier = "t2";
 		}
-		if (integration !== undefined) this.#integration = integration;
-		this.#timeline.observe(run, phase, now, this.#integration, directorEditing);
+		this.#integration = integration;
+		this.#record = run;
+		this.#timeline.observe(run, phase, now, this.#integration, directorEditing, readiness);
 		const switched = laneView !== this.#laneView;
 		this.#laneView = laneView;
-		const facts = liveMetricFacts(run, phase, now, this.#integration === undefined ? {} : { integration: this.#integration });
+		const facts = this.#metrics(now, phase);
 		const unchanged = this.#phase === phase && this.#facts.key === facts.key;
+		this.#scheduleSemantic();
 		if (unchanged && !switched && !this.#laneShown()) return;
 		if (this.#phase !== phase) this.#frame = 0;
 		this.#facts = facts;
@@ -816,6 +895,80 @@ class LiveRunWidget {
 		this.#invalidate();
 		this.#syncTimer();
 		this.#requestRender();
+	}
+
+	finish(record: RunRecord, now: number): number {
+		if (record.runId !== this.#runId || this.#stopped || !this.#motion || !this.#laneShown()) return 0;
+		this.#closedAt = this.#timeline.snapshot(now).now;
+		this.update(record, now, "stopping");
+		const snapshot = this.#snapshot(now);
+		const terminal = stageTerminal();
+		const mount = this.#mount?.mount;
+		if (mount === undefined) return 0;
+		const colour = terminal?.truecolor === true && depthOf(this.#themeOf(mount)) === "truecolor" ? "truecolor" : "256";
+		const parts = laneViewParts(snapshot, this.#columns, this.#animTime, {
+			maxRows: laneHeight(this.#terminalRows(mount.ui) ?? LANE_MIN_ROWS) - 1,
+			motion: true,
+			colour,
+			dark: isDark(this.#themeOf(mount)),
+		}, this.#drawTier);
+		if (parts === undefined) return 0;
+		const until = stagePlan(snapshot).closeout?.until ?? 0;
+		return Math.max(0, Math.min(STAGE_CLOSE_LIMIT_MS, until - snapshot.now));
+	}
+
+	laneTracks(runId: string): readonly LaneTrack[] | undefined {
+		return runId === this.#runId ? this.#timeline.tracks : undefined;
+	}
+
+	#snapshot(now: number): LaneSnapshot {
+		const snapshot = this.#timeline.snapshot(now);
+		if (this.#phase !== "stopping" || snapshot.closedAt !== undefined) return snapshot;
+		return this.#closedAt === undefined ? { ...snapshot, closingPending: true } : { ...snapshot, closedAt: this.#closedAt };
+	}
+
+	#metrics(now: number, phase = this.#phase): LiveMetricFacts {
+		const lanes = this.#timeline.tracks;
+		const lookup = lanes.some(lane => lane.agent !== undefined) ? LANE_HUB_HINT : lanes.length > 0 ? "/storm agents" : undefined;
+		return liveMetricFacts(this.#record, phase, now, {
+			...(this.#integration === undefined ? {} : { integration: this.#integration }),
+			...(lookup === undefined ? {} : { hubHint: lookup }),
+		});
+	}
+
+	/** Elapsed minutes and the quiet threshold advance even when every decorative timer is off. */
+	#scheduleSemantic(): void {
+		if (this.#mount === undefined || this.#columns === 0 || this.#record.status !== "running") return this.#stopSemantic();
+		const now = this.#clock();
+		const start = Date.parse(this.#record.startedAt);
+		const minute = Number.isFinite(start) ? start + (Math.max(0, Math.floor((now - start) / 60_000)) + 1) * 60_000 : Infinity;
+		const quiet = this.#laneView && this.#timeline.nextQuietAt > now ? this.#timeline.nextQuietAt : Infinity;
+		const at = Math.min(minute, quiet);
+		if (this.#semanticAt === at) return;
+		this.#stopSemantic();
+		if (!Number.isFinite(at)) return;
+		this.#semanticAt = at;
+		this.#semanticTimer = setTimeout(() => {
+			this.#semanticAt = undefined;
+			this.#semanticTimer = undefined;
+			const revision = this.#timeline.revision;
+			const now = this.#clock();
+			this.#timeline.advanceQuiet(now);
+			const facts = this.#metrics(now);
+			if (facts.key !== this.#facts.key || revision !== this.#timeline.revision) {
+				this.#facts = facts;
+				this.#invalidate();
+				this.#requestRender();
+			}
+			this.#scheduleSemantic();
+		}, at - now);
+		this.#semanticTimer.unref?.();
+	}
+
+	#stopSemantic(): void {
+		clearTimeout(this.#semanticTimer);
+		this.#semanticTimer = undefined;
+		this.#semanticAt = undefined;
 	}
 
 	/** The theme to draw with: the one the host handed over, unless the user switched themes since. */
@@ -839,6 +992,7 @@ class LiveRunWidget {
 
 	/** The lane view's conditions: terminal drawing, room in both directions, a glyph preset with Braille, switch on. */
 	#laneEligible(columns: number, theme: Theme, rows: number | undefined): boolean {
+		if (plainTerminal() || depthOf(theme) === "16" || stageTerminal()?.colors === 16) return false;
 		if (!this.#laneView || nativeRendering()) return false;
 		if (columns < LANE_MIN_COLUMNS || isAscii(theme)) return false;
 		return rows !== undefined && rows >= LANE_MIN_ROWS;
@@ -848,48 +1002,64 @@ class LiveRunWidget {
 		if (this.#stopped || this.#mount?.token !== token) return [];
 		const columns = Math.max(0, Math.floor(width));
 		this.#columns = columns;
+		if (columns === 0) this.#stopSemantic();
+		else if (this.#semanticTimer === undefined) this.#scheduleSemantic();
 		const theme = this.#themeOf(mount);
 		const terminalRows = this.#terminalRows(mount.ui);
 		const lane = columns > 0 && this.#laneEligible(columns, theme, terminalRows);
 		const rows = lane ? this.#laneRows(columns, theme, laneHeight(terminalRows ?? LANE_MIN_ROWS), images) : this.#singleRows(columns, theme);
 		drawnRows.set(this, rows.length);
+		if (plainTerminal()) return rows.map(row => row.replace(/\x1b\[[0-9;]*m/g, ""));
+		const terminal = stageTerminal();
+		if (terminal?.colors === 16 && depthOf(theme) !== "16") {
+			return rows.map(row => row.replace(/\x1b\[(?:38|48);(?:2;\d+;\d+;\d+|5;\d+)m/g, ""));
+		}
+		if (terminal?.truecolor === false && depthOf(theme) === "truecolor") {
+			return rows.map(row => row.replace(/\x1b\[(?:38|48);2;\d+;\d+;\d+m/g, ""));
+		}
 		return rows;
 	}
 
 	#singleRows(columns: number, theme: Theme): readonly string[] {
 		this.#syncTimer();
 		if (columns === 0) return [];
+		if (plainTerminal()) return singleRow(this.#facts, columns, theme);
 		return this.#lineRows(columns, theme);
 	}
 
 	/** The status row, then the trunk and the lanes: as many rows as the picture needs, at most `height`. */
 	#laneRows(columns: number, theme: Theme, height: number, images?: PaintImages): readonly string[] {
 		const now = this.#clock();
-		const snapshot = this.#timeline.snapshot(now);
+		const snapshot = this.#snapshot(now);
 		this.#syncTimer(snapshot);
 		if (this.#timer !== undefined) {
 			if (this.#animAt !== undefined) this.#animTime += Math.min(LANE_MAX_STEP_MS, Math.max(0, now - this.#animAt));
 			this.#animAt = now;
 		}
+		const terminal = stageTerminal();
 		const options: LaneFrameOptions = {
 			motion: this.#motion,
 			maxRows: height - 1,
-			colour: depthOf(theme) === "truecolor" ? "truecolor" : "256",
+			colour: terminal?.truecolor === true && depthOf(theme) === "truecolor" ? "truecolor" : "256",
 			dark: isDark(theme),
 		};
-		const status = this.#statusRow(columns, theme, snapshot.lanes.some(lane => lane.agent !== undefined));
-		const terminal = stageTerminal();
+		const status = this.#statusRow(columns, theme);
 		const tier = this.#stageTier(terminal, theme, images);
 		const image = tier === "t1" && images !== undefined ? this.#imageRows(snapshot, columns, options, images, now, terminal) : undefined;
+		this.#drawTier = image !== undefined ? "t1" : tier === "t3" ? "t3" : "t2";
 		if (image !== undefined) return [status, ...image];
-		return [status, ...laneViewFrame(snapshot, columns, this.#animTime, options, tier === "t3" ? "t3" : "t2")];
+		return [status, ...laneViewFrame(snapshot, columns, this.#animTime, options, this.#drawTier === "t3" ? "t3" : "t2")];
 	}
 
 	/** The tier the stage draws in now: the terminal's (`selectStageTier`), never T1 without the host's images or past the budget. */
 	#stageTier(terminal: StageTerminal | undefined, theme: Theme, images: PaintImages | undefined): StageDrawTier {
 		if (terminal === undefined) return "t3";
 		const tier = selectStageTier({ ...terminal, truecolor: terminal.truecolor && depthOf(theme) === "truecolor" }, this.#motion);
-		return tier === "t1" && (images === undefined || this.#channel.demoted) ? "t2" : tier;
+		// Inline images use 1:2 logical cells. In a substantially different cell, the host's aspect-preserving fit
+		// leaves a narrow/short tile in a still-reserved box; use text cells instead of a partial picture.
+		const aspect = terminal.cell === undefined ? 0.5 : terminal.cell.w / terminal.cell.h;
+		if (tier === "t1" && (aspect < 0.4 || aspect > 0.625)) return "t2";
+		return tier === "t1" && (images === undefined || this.#channel.demoted || this.#missingArt) ? "t2" : tier;
 	}
 
 	/**
@@ -917,31 +1087,37 @@ class LiveRunWidget {
 		const parts = laneViewParts(snapshot, placeholders ? columns : columns - 1, this.#animTime, options);
 		if (parts === undefined) return undefined;
 		const pictureRows = parts.rows - 1;
-		const want = `${parts.stageCols}x${pictureRows}|${options.dark}|${this.#timeline.revision}`;
+		const want = `${parts.stageCols}x${pictureRows}|${options.dark}|${this.#timeline.revision}|${snapshot.closedAt ?? ""}`;
 		const encoded = this.#channel.frames;
+		let nextPhrase: string | undefined;
 		const source = this.#channel.frame(now, laneTickMs(), () => {
 			const picture = stagePicture(snapshot, parts.stageCols, pictureRows, this.#animTime, options, "t1");
+			if (!picture.artAvailable) {
+				this.#missingArt = true;
+				return undefined;
+			}
+			nextPhrase = picture.phrase;
 			return { w: picture.w, h: picture.h, rgb: picture.rgb, dark: options.dark, laneColours: stageLaneColours(snapshot, options.dark) };
 		}, options.motion ? undefined : want);
 		if (source === undefined) return undefined;
-		if (this.#channel.frames !== encoded) this.#encodedKey = want;
-		else if (want !== this.#encodedKey) this.#trailingPaint();
-		const phrase = stagePhrase(snapshot, parts.stageCols, pictureRows, options.motion);
+		if (this.#channel.frames !== encoded) {
+			this.#encodedKey = want;
+			this.#imagePhrase = nextPhrase!;
+		} else if (want !== this.#encodedKey) this.#trailingPaint();
+		const phrase = this.#imagePhrase;
 		const got = images.rows(source, { maxColumns: parts.stageCols, maxRows: pictureRows, fallback: phrase });
-		if (got.state === "fallback") return undefined;
+		// Pending formats remain subscribed through the painter: show text cells until the host has a picture.
+		if (got.state !== "image") return undefined;
 		const first = got.rows[0];
-		if (placeholders && got.state === "image" && first !== undefined && visibleWidth(first) === 0) {
+		if (placeholders && first !== undefined && visibleWidth(first) === 0) {
 			// The host places directly after all: lay the view out again with the spare column, from now on.
 			this.#zeroWidth = true;
 			return this.#imageRows(snapshot, columns, options, images, now, terminal);
 		}
 		this.#pictured = true;
-		// Rows reserved for a picture the host is not ready to draw measure 0 cells too, with nothing on screen to step
-		// over: beside placeholder cells they are plain blank text.
-		const blank = placeholders && got.state === "pending";
-		if (!blank) this.#imageBox = { columns: parts.stageCols, rows: pictureRows };
+		this.#imageBox = { columns: parts.stageCols, rows: pictureRows };
 		return joinStageRows(
-			blank ? { rows: [], columns: 0 } : got,
+			got,
 			parts.stageCols,
 			pictureRows,
 			phraseRow(phrase, parts.stageCols, options.dark, options.colour),
@@ -970,23 +1146,18 @@ class LiveRunWidget {
 		this.#trailing = undefined;
 	}
 
-	/**
-	 * Row 0 of the lane view: mark, phase and chips, without the radar (the trunk carries the motion). When some lane has
-	 * a worker the hub shows and the row has room, it ends with the way to talk to it.
-	 */
-	#statusRow(columns: number, theme: Theme, hub: boolean): string {
+	/** Row zero: the same prioritised actions and facts as the compact line. */
+	#statusRow(columns: number, theme: Theme): string {
 		const cached = this.#status;
-		if (cached?.columns === columns && cached.theme === theme && cached.hub === hub) return cached.row;
-		let row = singleRow(this.#facts, columns, theme)[0] ?? "";
-		const room = columns - visibleWidth(row) - visibleWidth(LANE_HUB_HINT);
-		if (hub && room >= 2) row += `${" ".repeat(room)}${theme.fg("dim", LANE_HUB_HINT)}`;
-		this.#status = { columns, theme, hub, row };
+		if (cached?.columns === columns && cached.theme === theme) return cached.row;
+		const row = singleRow(this.#facts, columns, theme)[0] ?? "";
+		this.#status = { columns, theme, row };
 		return row;
 	}
 
 	/** The stage's phrase for the one-line drawings (T4): `문어 · 일을 나눠 맡기는 중`. */
 	#phrase(theme: Theme): string {
-		const cast = stageAt(this.#timeline.snapshot(this.#clock()), undefined, false).cast;
+		const cast = stageAt(this.#snapshot(this.#clock()), undefined, false).cast;
 		return `${SPECIES_NAME[cast.species]}${sepOf(theme)}${cast.phrase}`;
 	}
 
@@ -1027,6 +1198,8 @@ class LiveRunWidget {
 		this.#revision();
 		const theme = this.#themeOf(mount);
 		const columns = Math.max(0, Math.floor(mount.ui.size().columns));
+		this.#columns = columns;
+		if (this.#semanticTimer === undefined) this.#scheduleSemantic();
 		const wide = columns >= RADAR_COLUMNS;
 		if (!wide) return nativeCompactLine(this.#facts, columns, theme);
 		const track = isAscii(theme) ? RADAR_ASCII[this.#phase] : RADAR[this.#phase];
@@ -1061,7 +1234,7 @@ class LiveRunWidget {
 	}
 
 	#ticking(): boolean {
-		return this.#columns >= RADAR_COLUMNS && this.#animated() && !nativeRendering();
+		return !plainTerminal() && this.#columns >= RADAR_COLUMNS && this.#animated() && !nativeRendering();
 	}
 
 	/**
@@ -1073,7 +1246,9 @@ class LiveRunWidget {
 		if (this.#laneShown()) {
 			if (!this.#motion) return undefined;
 			const terminalRows = this.#terminalRows(this.#mount.mount.ui);
-			const liveliness = laneViewLiveliness(snapshot ?? this.#timeline.snapshot(this.#clock()), this.#columns, laneHeight(terminalRows ?? LANE_MIN_ROWS) - 1);
+			const liveliness = laneViewLiveliness(
+				snapshot ?? this.#snapshot(this.#clock()), this.#columns, laneHeight(terminalRows ?? LANE_MIN_ROWS) - 1, this.#drawTier,
+			);
 			return liveliness === "still" ? undefined : liveliness === "slow" ? LANE_SLOW_TICK_MS : laneTickMs();
 		}
 		return this.#ticking() ? RADAR_TICK_MS : undefined;

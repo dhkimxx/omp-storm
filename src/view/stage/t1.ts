@@ -7,8 +7,8 @@
  * - Direct placements are rows that measure 0 cells: the host's writer only rewrites a row whose text changed, so a
  *   new picture under the same key would vanish. Such rows get a harmless SGR (`ESC[22m`) on every other frame.
  * - Before the stage leaves, it draws one transparent frame under its key so the last picture is deleted.
- * - Transfer budget: 32 KiB a frame and 400 KiB a second. Over it, the frame interval doubles (up to 4x); still over
- *   at 4x, the stage drops to T2 for the rest of the run.
+ * - Encoded PNG payload budget: at most 32 KiB per frame and 400 KiB in a rolling second. Overlarge frames fall back;
+ *   a burst slows production up to 4x. The host owns protocol framing and retransmissions; this is not a wire cap.
  */
 import type { Rgb } from "../lane/colour.ts";
 import { indexedPng, rgbaPng } from "./png.ts";
@@ -20,8 +20,6 @@ export type StageDrawTier = "t1" | "t2" | "t3";
 export const FRAME_BUDGET_BYTES = 32 * 1024;
 export const RATE_BUDGET_BYTES = 400 * 1024;
 export const MAX_STRETCH = 4;
-/** A frame this far over the frame budget cannot be saved by waiting longer between frames. */
-const HOPELESS_FRAME = 2;
 /** Under half the budgets for this long, the interval halves again. */
 const RELAX_MS = 3000;
 /** The SGR a direct-placement row toggles so the writer redraws it. */
@@ -35,6 +33,8 @@ export interface StageTerminal {
 	/** Kitty draws images as placeholder cells (they move with the text, inside tmux too). */
 	placeholders: boolean;
 	truecolor: boolean;
+	colors?: 16 | 256 | 16_777_216;
+	cell?: { readonly w: number; readonly h: number };
 	/** The session runs over SSH. */
 	ssh: boolean;
 }
@@ -47,7 +47,7 @@ export interface StageTerminal {
 export function selectStageTier(terminal: StageTerminal, motion: boolean): StageDrawTier {
 	if (!terminal.truecolor) return "t3";
 	if (terminal.images === null || terminal.ssh) return "t2";
-	if (terminal.multiplexer !== null && !(terminal.images === "kitty" && terminal.placeholders)) return "t2";
+	if (terminal.multiplexer !== null && !(terminal.multiplexer === "tmux" && terminal.images === "kitty" && terminal.placeholders)) return "t2";
 	if (terminal.images === "sixel" && motion) return "t2";
 	return "t1";
 }
@@ -107,22 +107,23 @@ export class StageImageChannel {
 	/**
 	 * The source to draw at `now`: a new frame when `intervalMs` (stretched) has passed since the last one, else the
 	 * last one again. `still` frames are encoded only when `stillKey` changes (a still picture redraws on events).
-	 * Undefined once demoted.
+	 * Undefined once demoted, or when there is no usable picture for a due frame.
 	 */
-	frame(now: number, intervalMs: number, pixels: () => StageImagePixels, still?: string): StageImage | undefined {
+	frame(now: number, intervalMs: number, pixels: () => StageImagePixels | undefined, still?: string): StageImage | undefined {
 		if (this.#demoted) return undefined;
 		const last = this.#last;
 		if (last !== undefined) {
 			if (still !== undefined ? still === this.#stillKey : now - last.at < intervalMs * this.#stretch) return last.source;
 		}
 		const picture = pixels();
+		if (picture === undefined) return undefined;
 		const data = this.#encode(picture);
+		if (!this.#account(now, data.length)) return this.#demoted ? undefined : last?.source;
 		const source: StageImage = { key: this.key, data, mime: "image/png", widthPx: picture.w, heightPx: picture.h };
 		this.#stillKey = still;
 		this.#last = { at: now, source };
 		this.#frames++;
-		this.#account(now, data.length);
-		return this.#demoted ? undefined : source;
+		return source;
 	}
 
 	#stillKey: string | undefined;
@@ -137,34 +138,30 @@ export class StageImageChannel {
 		return { key: this.key, data, mime: "image/png", widthPx: w, heightPx: h };
 	}
 
-	#account(now: number, bytes: number): void {
-		this.#sent.push({ at: now, bytes });
-		while (this.#sent.length > 0 && now - this.#sent[0]!.at >= 1000) this.#sent.shift();
-		const rate = this.#sent.reduce((sum, item) => sum + item.bytes, 0);
-		const over = bytes > FRAME_BUDGET_BYTES || rate > RATE_BUDGET_BYTES;
-		if (bytes > FRAME_BUDGET_BYTES * HOPELESS_FRAME) {
+	#account(now: number, bytes: number): boolean {
+		if (bytes > FRAME_BUDGET_BYTES) {
 			this.#demoted = true;
-			return;
+			return false;
 		}
-		if (over) {
+		while (this.#sent.length > 0 && now - this.#sent[0]!.at >= 1000) this.#sent.shift();
+		const projected = this.#sent.reduce((sum, item) => sum + item.bytes, bytes);
+		if (projected > RATE_BUDGET_BYTES) {
 			this.#calmSince = undefined;
-			if (this.#stretch < MAX_STRETCH) {
-				this.#stretch *= 2;
-				// The window measured the old pace; the new one starts counting afresh.
-				this.#sent = [];
-			} else if (rate > RATE_BUDGET_BYTES) this.#demoted = true;
-			return;
+			if (this.#stretch < MAX_STRETCH) this.#stretch *= 2;
+			else this.#demoted = true;
+			return false;
 		}
-		const calm = bytes * 2 <= FRAME_BUDGET_BYTES && rate * 2 <= RATE_BUDGET_BYTES;
-		if (!calm || this.#stretch === 1) {
+		this.#sent.push({ at: now, bytes });
+		if (bytes * 2 > FRAME_BUDGET_BYTES || projected * 2 > RATE_BUDGET_BYTES || this.#stretch === 1) {
 			this.#calmSince = undefined;
-			return;
+			return true;
 		}
 		this.#calmSince ??= now;
 		if (now - this.#calmSince >= RELAX_MS) {
 			this.#stretch /= 2;
 			this.#calmSince = undefined;
 		}
+		return true;
 	}
 }
 

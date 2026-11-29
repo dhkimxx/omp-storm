@@ -16,12 +16,21 @@ export interface PhaseSpan { from: number; to?: number; phase: RunPhase }
  * comes from its role. Never from `label`, which is only a display word.
  */
 export type LaneIntent = "read" | "write" | "review" | "job";
-/** One required result of a lane: one piece on the stage. `state` is the ledger's; `excluded` the user's scope decision. */
-export interface LanePiece { id: string; state: RunResultState; excluded?: true }
+/**
+ * One required result of a lane: one piece on the stage. `state` is the ledger's; `excluded` the user's scope decision;
+ * `retained` marks an accepted result whose evidence is kept outside the target (never an integrated change).
+ */
+export interface LanePiece { id: string; state: RunResultState; excluded?: true; retained?: true }
 /** A moment the team was (re)assembled: the run started, continued an earlier run, or the plan's lane set changed. */
 export interface LaneMilestone { at: number; kind: "start" | "resume" | "replan" }
 /** A moment one of a lane's rows got a new judgment while the view watched: a delivery, a verdict, a block. */
-export interface LaneJudgment { at: number; kind: "submit" | "accept" | "unmet" | "blocked" }
+export interface LaneJudgment { at: number; kind: "submit" | "accept" | "unmet" | "blocked"; resultId?: string }
+
+/** A graph slot's compact label, not the host's worker (spawn-order) handle. */
+export function laneAlias(index: number): string {
+	return `#${(index + 1).toString(36)}`;
+}
+
 export interface LaneTrack {
 	name: string;
 	/** Short Korean word for what the lane does, shown next to its name. */
@@ -31,6 +40,11 @@ export interface LaneTrack {
 	dependsOn: readonly string[];
 	/** Ordered, gapless from the lane's first appearance to now. */
 	spans: readonly LaneSpan[];
+	/**
+	 * Proven run-relative start of this lane's first admitted worker, or its job receipt's start: never the plan's
+	 * registration, a dropped placement or a refused spawn. Absent until the record shows a real start.
+	 */
+	startedAt?: number;
 	/** Stable colour slot, assigned when the lane is first seen; a replan that drops or adds lanes does not recolour the others. Absent: the lane's index. */
 	slot?: number;
 	/** 0..1, how busy the worker is right now; drives flow speed. */
@@ -50,6 +64,11 @@ export interface LaneTrack {
 	agent?: string;
 	/** The lane's required results in ledger order. */
 	pieces?: readonly LanePiece[];
+	/**
+	 * Plan lane names whose prerequisite edge does not currently hold, in plan order: every unresolved edge, not just a
+	 * chain's first. Absent when nothing is unresolved. `dependsOn` still lists the lane's whole declared edges.
+	 */
+	waitingOn?: readonly string[];
 	/** Offsets at which the user sent this lane's worker a turn directly from the hub, one per turn, never one already there when the lane was first seen. */
 	steeredAt?: readonly number[];
 	/** Offsets at which the user stopped this lane's worker from the hub, by the same rule. */
@@ -73,6 +92,23 @@ export interface LaneSnapshot {
 	gone?: readonly LaneTrack[];
 	/** Every in-scope result is met: a stopping run ends in the finale instead of lights out. */
 	complete: boolean;
+	/**
+	 * Run offset at which the view first observed this run. Spans and moments before it are the record's history read
+	 * after the fact, not what the view watched; absent when observation began at the run's start.
+	 */
+	observedFrom?: number;
+	/**
+	 * Wall-clock ms at which the earliest running lane turns quiet, so a still picture can be repainted at that crossing
+	 * although no timer runs; `Infinity` when no running lane will cross. Always set by `LaneTimeline`.
+	 */
+	nextQuietAt?: number;
+	/**
+	 * The run's durable record already says it is closing, though the picture has not played the end yet. View-only
+	 * evidence supplied by the live surface; never stored in the run record and never used to decide anything.
+	 */
+	closingPending?: true;
+	/** Run offset at which the durable record showed the run closed; absent while it is still live or not yet observed. */
+	closedAt?: number;
 	/** The run's integration queue, from C's one projection; absent when the caller read no journal. */
 	integration?: IntegrationFacts;
 	/** When the team was assembled: the start (or resume) at 0 and every later change of the plan's lane set. */

@@ -1,91 +1,85 @@
 /**
- * The stage on the braille canvas (T3, and the path every terminal uses until the cell and pixel renderers land): the
- * scene's individuals sampled from their T1 frames at dot resolution and tinted, the pieces, the flock, the weather,
- * and the one-line phrase on the stage's last row so species and state read without colour or motion.
+ * The stage on the braille canvas (T3): hand-authored dot silhouettes at 2 by 4 dots per cell, the pieces, the flock,
+ * the world cue, and the one-line phrase on the stage's last row so species and state read without colour or motion.
+ *
+ * The braille tier does not sample the T1 sheets. At this size a 45-pixel ant becomes a few midpoint samples of its own
+ * outlines; the masks in `terminal-art.ts` are drawn for the terminal, so an ant has antennae, three body beads and
+ * legs, an owl two eyes, and a state has a mark above the head (pause bars, a cross, a ring) as well as a meaning
+ * colour. Rain is absent: it is a full-canvas texture that would hide the smallest actors.
  */
-import { Canvas, textWidth } from "../lane/canvas.ts";
+import { Canvas } from "../lane/canvas.ts";
 import { laneHue, lookOf, mix, type Rgb } from "../lane/colour.ts";
-import { BASE_CHROMA, BASE_HUE, greenOf, greyOf, hot, lineColour, redOf, textGrey, type Tint } from "../lane/effects/colours.ts";
-import { hash, mod } from "../lane/effects/math.ts";
+import { BASE_CHROMA, BASE_HUE, greenOf, greyOf, hot, lineColour, redOf, textGrey, type Tint, white } from "../lane/effects/colours.ts";
+import { hash } from "../lane/effects/math.ts";
 import type { LaneSnapshot } from "../lane/model.ts";
-import { type StageAssets, T1_CELL_PX, type T1Frame } from "./assets.ts";
+import type { StageAssets } from "./assets.ts";
 import { STAGE_ASSETS } from "./baked.ts";
-import { castLine } from "./cast.ts";
 import { lightActorEnergy, stageAmber } from "./palette.ts";
+import { stagePhraseFor } from "./render-pixels.ts";
 import { stageAt } from "./sequencer.ts";
 import { type StageScene, stageScene } from "./scene.ts";
+import {
+	actorMask,
+	backgroundDots,
+	birdMask,
+	clusterLooks,
+	CLUSTER_SPOTS,
+	dotClass,
+	fallbackMask,
+	groundDots,
+	markAt,
+	markOf,
+	pieceLookOf,
+	pieceMask,
+	stateMark,
+	type DotClass,
+	type DotMask,
+} from "./terminal-art.ts";
 
 /** Below this many rows the stage is not drawn; the lane view grows to it while the stage is there. */
 export const STAGE_MIN_ROWS = 5;
 
 export interface StageFrameOptions { motion: boolean; colour: "truecolor" | "256"; dark: boolean }
 
-const PX_PER_DOT_X = T1_CELL_PX.w / 2;
-const PX_PER_DOT_Y = T1_CELL_PX.h / 4;
-/** A pixel this opaque lights its dot. */
-const COVER = 96;
+const CLASS_ENERGY: Readonly<Record<DotClass, number>> = { hole: 1, eye: 1.15, shade: 1.05, body: 1, thin: 0.8 };
 const AMBER_BLINK_MS = 2400;
 
-const preserveEnergy = (energy: number): number => energy;
+/** Each species' world in one dim colour of the director's ice-blue family. */
+const WORLD_HUE: Readonly<Record<StageScene["species"], number>> = { octopus: 225, bee: 205, ant: 238, orca: 212, owl: 255, starling: 218 };
 
-function clip(text: string, width: number): string {
-	if (textWidth(text) <= width) return text;
-	let out = "";
-	let used = 0;
-	for (const char of text) {
-		const w = textWidth(char);
-		if (used + w > width - 1) break;
-		out += char;
-		used += w;
-	}
-	return `${out}…`;
-}
-
-function draw(canvas: Canvas, frame: T1Frame, anchor: { x: number; y: number }, x: number, y: number, colour: Rgb, energy: number, ink: (energy: number) => number, edge: Rgb | undefined, flip = false): void {
-	const dw = Math.ceil(frame.w / PX_PER_DOT_X);
-	const dh = Math.ceil(frame.h / PX_PER_DOT_Y);
-	const x0 = Math.round(x - (flip ? frame.w - anchor.x : anchor.x) / PX_PER_DOT_X);
-	const y0 = Math.round(y - anchor.y / PX_PER_DOT_Y);
-	const covered = (dx: number, dy: number): number => {
-		if (dx < 0 || dy < 0 || dx >= dw || dy >= dh) return 0;
-		const px = Math.min(frame.w - 1, Math.floor((dx + 0.5) * PX_PER_DOT_X));
-		const py = Math.min(frame.h - 1, Math.floor((dy + 0.5) * PX_PER_DOT_Y));
-		return frame.rgba[(py * frame.w + px) * 4 + 3]!;
-	};
-	for (let dy = 0; dy < dh; dy++) {
-		for (let dx = 0; dx < dw; dx++) {
-			const alpha = covered(dx, dy);
-			if (alpha < COVER) continue;
-			const rim = edge !== undefined && (covered(dx - 1, dy) < COVER || covered(dx + 1, dy) < COVER || covered(dx, dy - 1) < COVER || covered(dx, dy + 1) < COVER);
-			canvas.dot(x0 + (flip ? dw - 1 - dx : dx), y0 + dy, rim ? edge! : colour, ink(alpha / 255) * energy * (rim ? 1.2 : 1));
+/** Stamps a dot mask on the canvas, clipped to the picture rows: the phrase row beneath it stays text. */
+function stamp(canvas: Canvas, sprite: DotMask, x0: number, y0: number, colour: (cls: DotClass) => Rgb, energy: number, edge: Rgb | undefined, maxX: number, maxY: number, blink = false): void {
+	const lit = (x: number, y: number): boolean => (dotClass(sprite, x, y, blink) === undefined ? false : true);
+	for (let y = 0; y < sprite.h; y++) {
+		const py = y0 + y;
+		if (py < 0 || py >= maxY) continue;
+		for (let x = 0; x < sprite.w; x++) {
+			const px = x0 + x;
+			if (px < 0 || px >= maxX) continue;
+			const cls = dotClass(sprite, x, y, blink);
+			if (cls === undefined) continue;
+			const rim = edge !== undefined && (!lit(x - 1, y) || !lit(x + 1, y) || !lit(x, y - 1) || !lit(x, y + 1));
+			canvas.dot(px, py, rim ? edge! : colour(cls), energy * CLASS_ENERGY[cls]);
 		}
 	}
 }
 
 /** Paints `scene` onto `canvas`; `liveT` keeps the amber blink going while everything else stands still. */
-export function paintStage(scene: StageScene, snapshot: LaneSnapshot, canvas: Canvas, tint: Tint, liveT: number, motion: boolean, assets: StageAssets): void {
+export function paintStage(scene: StageScene, snapshot: LaneSnapshot, canvas: Canvas, tint: Tint, liveT: number, motion: boolean, _assets: StageAssets): void {
 	const { width: w, height: h, light } = scene;
 	const hueOf = (lane: number): number => laneHue(snapshot.lanes[lane]?.slot ?? lane);
 	const laneColour = (lane: number): Rgb => lineColour(tint, hueOf(lane));
 	const ice = lineColour(tint, BASE_HUE, BASE_CHROMA);
 	const grey = greyOf(tint);
-	const ink = tint.dark ? preserveEnergy : lightActorEnergy;
+	const groundInk = lineColour(tint, WORLD_HUE[scene.species], 0.09);
+	const ink = tint.dark ? (energy: number): number => energy : lightActorEnergy;
+	// At the 28x4 minimum a separate state glyph would land on a marker; the caption carries the state there.
+	const showMarks = scene.width >= 64 && scene.height >= 20;
 
-	// The floor of the species' world, faint: seabed, meadow, soil, water, branch.
-	const floorY = h - 1;
-	for (let x = scene.species === "owl" ? Math.floor(w * 0.3) : 0; x < (scene.species === "owl" ? Math.ceil(w * 0.7) : w); x += scene.species === "orca" ? 2 : 3) {
-		canvas.dot(x, scene.species === "orca" ? 0 : floorY, scene.species === "orca" ? ice : grey, 0.22 * light);
-	}
+	for (const cue of backgroundDots(scene.species, w, h, Math.floor(scene.backgroundT / 300))) canvas.dot(cue.x, cue.y, textGrey(tint), 0.24 * light);
+	for (const cue of groundDots(scene.species, w, h)) canvas.dot(cue.x, cue.y, cue.tone === "rim" ? ice : groundInk, (cue.tone === "dim" ? 0.32 : 0.5) * light);
 
-	// Rain: how much parallel work runs.
-	const drops = Math.round(scene.rain * ((w * h) / 60));
-	for (let k = 0; k < drops; k++) {
-		const x = Math.floor(hash(k * 13 + 1) * w);
-		const y = Math.floor(mod(hash(k * 13 + 2) * h + liveT * 0.012 * (1 + hash(k * 13 + 3)), h));
-		canvas.dot(x, y, textGrey(tint), 0.2);
-	}
-
-	// The finale's rainbow, drawn around the director as it grows.
+	// The events stand behind the actors so a piece or a spark never covers a face.
 	if (scene.rainbow !== undefined) {
 		const director = scene.individuals.find(item => item.lane === -1);
 		const cx = director?.x ?? w / 2;
@@ -93,63 +87,13 @@ export function paintStage(scene: StageScene, snapshot: LaneSnapshot, canvas: Ca
 		const steps = Math.ceil(r * 3);
 		for (let i = 0; i <= steps * scene.rainbow; i++) {
 			const a = Math.PI + (Math.PI * i) / steps;
-			for (let band = 0; band < 3; band++) {
-				canvas.dot(cx + (r - band) * Math.cos(a), h - 1 + (r - band) * 0.55 * Math.sin(a), lineColour(tint, 20 + (i / steps) * 300), 0.7 * light);
-			}
+			for (let band = 0; band < 3; band++) canvas.dot(cx + (r - band) * Math.cos(a), h - 1 + (r - band) * 0.55 * Math.sin(a), lineColour(tint, 20 + (i / steps) * 300), 0.7 * light);
 		}
 	}
-
-	for (const arm of scene.arms) {
-		const steps = 24;
-		const colour = laneColour(arm.lane);
-		for (let s = 0; s <= steps; s++) {
-			const u = s / steps;
-			const v = 1 - u;
-			const x = v * v * arm.from.x + 2 * v * u * arm.control.x + u * u * arm.to.x;
-			const y = v * v * arm.from.y + 2 * v * u * arm.control.y + u * u * arm.to.y;
-			canvas.dot(x, y, colour, ink(0.75 - 0.35 * u) * arm.alpha * light);
-		}
-	}
-
-	for (const item of scene.individuals) {
-		const meta = assets.meta(item.seq);
-		const frame = assets.frame(item.seq, item.t, "t1");
-		if (meta === undefined || frame === undefined || frame.tier !== "t1") continue;
-		let colour = item.lane < 0 ? ice : laneColour(item.lane);
-		if (item.amber === true) {
-			const blink = motion ? 0.5 + 0.5 * Math.sin((liveT / AMBER_BLINK_MS) * Math.PI * 2) : 1;
-			colour = mix(ice, stageAmber(tint), 0.45 + 0.55 * blink);
-		}
-		if (item.lane >= 0 && (item.state === "excluded" || item.state === "idle" || item.state === "refused")) colour = mix(colour, grey, 0.6);
-		const flash = item.flash ?? 0;
-		if (flash > 0) colour = mix(colour, greenOf(tint), flash);
-		draw(canvas, frame, meta.anchor, item.x, item.y, colour, item.alpha * light * (1 + 0.8 * flash), ink, item.blocked === true ? redOf(tint) : undefined, item.flip === true);
-	}
-
-	for (const piece of scene.pieces) {
-		const colour = piece.excluded ? grey : piece.state === "accepted" ? mix(laneColour(piece.lane), greenOf(tint), 0.35) : laneColour(piece.lane);
-		const energy = piece.alpha * light * (piece.state === "accepted" ? 1.05 : 0.8);
-		canvas.dot(piece.x, piece.y, colour, energy);
-		canvas.dot(piece.x + 1, piece.y, colour, energy);
-	}
-
-	if (scene.flock.length > 0) {
-		const energy = ink(0.85) * light;
-		for (const dot of scene.flock) canvas.dot(dot.x, dot.y, dot.lane < 0 ? ice : laneColour(dot.lane), energy);
-	}
-
-	if (scene.swarm !== undefined) {
-		const { x, y, count, lanes } = scene.swarm;
-		const energy = ink(0.6) * light;
-		lanes.slice(0, 12).forEach((lane, k) => canvas.dot(x - 4 + hash(k * 5 + 1) * 6, y - 3 + hash(k * 5 + 2) * 4, laneColour(lane), energy));
-		const label = `+${count}`;
-		canvas.text(Math.max(0, Math.floor(x / 2) - label.length + 2), Math.min(canvas.ch - 2, Math.floor(y / 4)), label, textGrey(tint), 0.9);
-	}
-
 	for (const bolt of scene.bolts) {
 		const fade = 1 - bolt.progress;
 		let x = bolt.x;
-		for (let y = 0; y < bolt.y - 3; y++) {
+		for (let y = Math.max(0, bolt.y - 10); y < bolt.y; y++) {
 			if (y % 2 === 0) x += hash(y * 17 + Math.round(bolt.x)) < 0.5 ? -1 : 1;
 			canvas.dot(x, y, hot(tint, 24), 1.6 * fade);
 		}
@@ -163,6 +107,99 @@ export function paintStage(scene: StageScene, snapshot: LaneSnapshot, canvas: Ca
 		}
 	}
 	if (scene.wipe !== undefined) for (let y = 0; y < h; y++) canvas.dot(scene.wipe, y, textGrey(tint), 0.5);
+
+	for (const arm of scene.arms) {
+		const colour = laneColour(arm.lane);
+		const steps = 24;
+		for (let s = 0; s <= steps; s++) {
+			const u = s / steps;
+			const v = 1 - u;
+			const x = v * v * arm.from.x + 2 * v * u * arm.control.x + u * u * arm.to.x;
+			const y = v * v * arm.from.y + 2 * v * u * arm.control.y + u * u * arm.to.y;
+			canvas.dot(x, y, colour, ink((0.75 - 0.35 * u) * arm.alpha * light));
+		}
+	}
+
+	const pieceEnergy = (look: string): number => (look === "excluded" ? 0.35 : look === "pending" ? 0.55 : look === "accepted" ? 1.2 : 0.95);
+	const pieceColour = (look: string): Rgb => (look === "accepted" ? greenOf(tint) : look === "unmet" ? redOf(tint) : look === "reviewable" ? white(tint) : grey);
+	for (const piece of scene.pieces) {
+		const look = pieceLookOf(piece.state, piece.excluded, snapshot.lanes[piece.lane]?.retained === true);
+		const mask = pieceMask(look);
+		stamp(canvas, mask, Math.round(piece.x) - mask.ax, Math.round(piece.y) - mask.ay, () => pieceColour(look), pieceEnergy(look) * light, undefined, w, h);
+	}
+	for (const cluster of scene.pieceClusters ?? []) {
+		const retained = cluster.lane >= 0 && snapshot.lanes[cluster.lane]?.retained === true;
+		clusterLooks(cluster).forEach((look, i) => {
+			const spot = CLUSTER_SPOTS[i]!;
+			const shown = retained && look === "accepted" ? "retained" : look;
+			const mask = pieceMask(shown);
+			stamp(canvas, mask, Math.round(cluster.x + spot.x) - mask.ax, Math.round(cluster.y + spot.y) - mask.ay, () => pieceColour(shown), pieceEnergy(shown) * light, undefined, w, h);
+		});
+	}
+
+	// Text-tier scenes trade the arm curves for glyph spacing; the octopus still needs arms to read as an octopus.
+	const body = scene.individuals.find(item => item.lane === -1);
+	if (scene.species === "octopus" && scene.arms.length === 0 && body !== undefined) {
+		for (const item of scene.individuals) {
+			if (item.lane < 0) continue;
+			const from = { x: body.x + 2, y: body.y + 2 };
+			const tipX = item.x - (item.glyph === undefined ? 1 : 4);
+			const control = { x: (from.x + tipX) / 2, y: (from.y + item.y) / 2 + (item.y > body.y ? 3 : -3) };
+			for (let s = 0; s <= 12; s++) {
+				const u = s / 12;
+				const v = 1 - u;
+				const x = v * v * from.x + 2 * v * u * control.x + u * u * tipX;
+				const y = v * v * from.y + 2 * v * u * control.y + u * u * item.y;
+				if (y >= 0 && y < h) canvas.dot(x, y, laneColour(item.lane), ink(0.7 * light));
+			}
+		}
+	}
+
+	for (const item of scene.individuals) {
+		const role = item.lane < 0 ? "director" : "worker";
+		const sprite = actorMask(scene.species, role) ?? fallbackMask();
+		const pose = item.seq.slice(item.seq.lastIndexOf("/") + 1);
+		const moving = motion && (pose === "work" || pose === "quiet" || pose === "gather");
+		const bob = moving && Math.sin(item.t / 520 + (item.lane < 0 ? 0 : item.lane * 1.7)) < 0 ? -1 : 0;
+		const blink = motion && scene.species === "owl" && role === "director" && Math.sin((liveT / AMBER_BLINK_MS) * Math.PI * 2) > 0.96;
+		let colour = item.lane < 0 ? ice : laneColour(item.lane);
+		if (item.amber === true) {
+			const pulse = motion ? 0.5 + 0.5 * Math.sin((liveT / AMBER_BLINK_MS) * Math.PI * 2) : 1;
+			colour = mix(ice, stageAmber(tint), 0.45 + 0.55 * pulse);
+		}
+		if (item.lane >= 0 && (item.state === "excluded" || item.state === "idle" || item.state === "refused")) colour = mix(colour, grey, 0.6);
+		if ((item.flash ?? 0) > 0) colour = mix(colour, greenOf(tint), item.flash!);
+		const retained = item.lane >= 0 && snapshot.lanes[item.lane]?.retained === true;
+		// A text-tier slot is the glyph's centre; the image tier's anchor is the art's own (feet, arm tip).
+		const ax = item.glyph === undefined ? sprite.ax : Math.floor(sprite.w / 2);
+		const ay = item.glyph === undefined ? sprite.ay : Math.floor(sprite.h / 2);
+		const x0 = Math.round(item.x) - (item.flip === true ? sprite.w - ax : ax);
+		const y0 = Math.round(item.y) - ay + bob;
+		const colourOf = (cls: DotClass): Rgb => (cls === "hole" ? tint.bg : cls === "eye" ? (item.amber === true ? stageAmber(tint) : white(tint)) : cls === "shade" ? white(tint) : colour);
+		stamp(canvas, sprite, x0, y0, colourOf, item.alpha * light, item.blocked === true ? redOf(tint) : undefined, w, h, blink);
+		const mark = markOf(item.state, retained, item.blocked === true, item.amber === true);
+		const markMask = stateMark(mark);
+		if (markMask !== undefined && showMarks) {
+			const at = markAt(sprite, x0, y0, markMask);
+			const markColour = mark === "blocked" || mark === "unmet" ? redOf(tint) : mark === "accepted" ? greenOf(tint) : mark === "wait" && item.amber === true ? stageAmber(tint) : mark === "retained" || mark === "excluded" ? grey : white(tint);
+			stamp(canvas, markMask, at.x, at.y, () => markColour, item.alpha * light, undefined, w, h);
+		}
+	}
+
+	if (scene.flock.length > 0) {
+		const stride = Math.max(1, Math.ceil(scene.flock.length / 8));
+		scene.flock.forEach((item, i) => {
+			if (i % stride !== 0) return;
+			const bird = birdMask(motion && Math.sin(liveT / 180 + i) > 0);
+			const colour = item.lane < 0 ? ice : laneColour(item.lane);
+			stamp(canvas, bird, Math.round(item.x) - bird.ax, Math.round(item.y) - bird.ay, cls => (cls === "thin" ? mix(colour, grey, 0.3) : colour), 0.95 * light, undefined, w, h);
+		});
+	}
+
+	if (scene.swarm !== undefined) {
+		const { x, y, lanes } = scene.swarm;
+		lanes.slice(0, 6).forEach((lane, k) => canvas.dot(x - 4 + hash(k * 5 + 1) * 6, y - 3 + hash(k * 5 + 2) * 4, laneColour(lane), 0.6 * light));
+	}
 }
 
 interface Memo {
@@ -192,8 +229,8 @@ export function stageFrame(snapshot: LaneSnapshot, cols: number, rows: number, t
 	else canvas.clear();
 	const tint: Tint = { dark: options.dark, bg: look.background };
 	const moment = stageAt(snapshot, snapshot.now, options.motion);
-	canvas.text(0, height - 1, clip(castLine(moment.caption), width), textGrey(tint), 1);
-	const scene = stageScene({ snapshot, moment, cols: width, rows: height - 1, t, motion: options.motion });
+	const scene = stageScene({ snapshot, moment, cols: width, rows: height - 1, t, motion: options.motion, assets, tier: "t3" } as Parameters<typeof stageScene>[0]);
+	canvas.text(0, height - 1, stagePhraseFor(snapshot, moment, scene, width), textGrey(tint), 1);
 	paintStage(scene, snapshot, canvas, tint, t, options.motion, assets);
 	const lines = canvas.rows(options.colour);
 	if (!options.motion) still = { snapshot, cols: width, rows: height, colour: options.colour, dark: options.dark, lines };

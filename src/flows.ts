@@ -17,6 +17,7 @@ import { prepareAnalysis } from "./context.ts";
 import { readQuota } from "./discovery/quota.ts";
 import { readUsage, statsDbPath } from "./history/stats.ts";
 import { STORM_MARK, type RunPhase } from "./view/appearance.ts";
+import type { LaneTrack } from "./view/lane/model.ts";
 import { isoText, renderStatus, renderStatusBrief, renderTrial, resumeRunLine, targetScopeLine, visible } from "./view/render.ts";
 import { runRollback } from "./view/review.ts";
 import { recommendedConfig } from "./view/setup.ts";
@@ -61,6 +62,8 @@ export interface FlowEnv extends ProjectEnv {
 	activeRun?: () => RunRecord | undefined;
 	/** The live phase of that run, for views; undefined when the controller cannot say. Never persisted. */
 	activePhase?: () => RunPhase | undefined;
+	/** The current graph's aliases, from that run's live timeline. */
+	activeLanes?: (runId: string) => readonly LaneTrack[] | undefined;
 	/** The current OMP mode that prevents automatic delegation, for the user's status only. */
 	autoModeProblem?: () => string | undefined;
 	/** Subagents under this session, for status. */
@@ -807,7 +810,13 @@ export async function statusFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 /** The subagents of this session with their context and follow-up state. */
 export async function agentsFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 	const info: InfoLine[] = [];
-	const markdown = renderAgentReport(agentRows(env.agents?.() ?? []), env.now(), info, env.hasHub === true);
+	const now = env.now();
+	const run = env.activeRun?.();
+	const lanes = run === undefined ? undefined : env.activeLanes?.(run.runId);
+	const markdown = renderAgentReport(
+		agentRows(env.agents?.() ?? []), now, info, env.hasHub === true,
+		run && lanes ? { runId: run.runId, lanes } : undefined,
+	);
 	await ui.report("서브에이전트", markdown, info);
 }
 

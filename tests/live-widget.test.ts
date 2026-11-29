@@ -200,7 +200,7 @@ const radar = /\[[⠁-⣿]{18}\]$/;
 const activeWidgets: LiveStatus[] = [];
 const realLaneViewFrame = frameModule.laneViewFrame;
 const SSH_VARIABLES = ["SSH_CONNECTION", "SSH_TTY"] as const;
-const savedEnv = new Map<string, string | undefined>(SSH_VARIABLES.map(name => [name, process.env[name]]));
+const savedEnv = new Map<string, string | undefined>([...SSH_VARIABLES, "NO_COLOR", "TERM"].map(name => [name, process.env[name]]));
 const defaultTheme = currentTheme();
 
 function restoreEnv(): void {
@@ -290,7 +290,7 @@ describe("the live run widget", () => {
 			expect(plain(rows)[0]).toBe(expected);
 			expect(visibleWidth(rows[0]!)).toBeLessThanOrEqual(width);
 			expect(plain(rows)[0]).not.toMatch(radar);
-			expect(vi.getTimerCount()).toBe(0);
+			expect(vi.getTimerCount()).toBe(1); // The minute boundary, not an animation.
 		}
 		// Below the phase word itself only the phase may truncate; no chip or separator is ever clipped.
 		const clipped = component.render(6);
@@ -336,7 +336,7 @@ describe("the live run widget", () => {
 		expect(metricChips(metrics).map(chip => chip.aria)[0]).toBe("라운드 3");
 	});
 
-	test("a still phase stops the one timer immediately and snaps to still; resuming and ending leave no extra", () => {
+	test("a still phase stops the animation clock immediately without losing the semantic clock", () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
@@ -344,7 +344,7 @@ describe("the live run widget", () => {
 		const component = host.widgets.get(LIVE_WIDGET_KEY)!;
 		expect(vi.getTimerCount()).toBe(0);
 		const first = component.render(120);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 		const ticking = host.requestCount();
 		vi.advanceTimersByTime(100);
 		const next = component.render(120);
@@ -355,7 +355,7 @@ describe("the live run widget", () => {
 
 		for (const phase of ["waiting-user", "between-rounds", "stopping"] as const) {
 			live.show(host.ctx, RUN, phase);
-			expect(vi.getTimerCount()).toBe(0);
+			expect(vi.getTimerCount()).toBe(1);
 			const requests = host.requestCount();
 			vi.advanceTimersByTime(1_000);
 			expect(host.requestCount()).toBe(requests);
@@ -363,14 +363,14 @@ describe("the live run widget", () => {
 			expect(title).toStartWith(liveHeader(phase));
 			expect(title).toMatch(radar);
 			expect(metrics).toBe(`› ${COUNTERS}`);
-			expect(vi.getTimerCount()).toBe(0);
+			expect(vi.getTimerCount()).toBe(1);
 		}
 
 		// Resume an active phase: one interval, not one more per pause.
 		live.show(host.ctx, RUN, "verifying");
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 		live.show(host.ctx, RUN, "verifying");
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 		const resumed = host.requestCount();
 		vi.advanceTimersByTime(100);
 		expect(host.requestCount()).toBeGreaterThan(resumed);
@@ -403,7 +403,7 @@ describe("the live run widget", () => {
 
 		const narrow = nativeDrawn(native.host, 38);
 		expect(flatText(narrow)).toBe("≋ STORM · 진행 중 · ↻ 1/4 · 👥 1/2");
-		expect(narrow.aria).toBe("≋ STORM · 진행 중: 라운드 1/4 · 워커 실행 중 1/2");
+		expect(narrow.aria).toBe("≋ STORM · 진행 중: 라운드 1/4 · 워커 실행 중 1/2 · 비용 $0.1200 / 예산 $5.00 · 경과 3분");
 		native.live.clear();
 	});
 
@@ -420,7 +420,7 @@ describe("the live run widget", () => {
 		live.show(host.ctx, { ...RUN, costUsd: 4, budget });
 		expect(plain(component.render(120))[1]).toBe("› ↻ 1/4라운드 · 👥 1/2 · 💲 $4.00/$5.00 경고 · ⏱ 3분");
 		live.show(host.ctx, { ...RUN, costUsd: 5.5, budget });
-		expect(plain(component.render(120))[1]).toBe("› ↻ 1/4라운드 · 👥 1/2 · 💲 $5.50/$5.00 초과 · ⏱ 3분");
+		expect(plain(component.render(120))[1]).toBe("› ↻ 1/4라운드 · 👥 1/2 · 💲 $5.50/$5.00 초과 · 새 배치 차단 · ⏱ 3분");
 		// No approved budget means no warning/overage policy to apply, even at a large spend.
 		live.show(host.ctx, unbudgeted);
 		expect(plain(component.render(120))[1]).toBe("› ↻ 1/4라운드 · 👥 1/2 · 💲 $99.00 · ⏱ 3분");
@@ -447,7 +447,32 @@ describe("the live run widget", () => {
 		expect(styles(costChip()).some(style => style.includes("warning") || style.includes("error"))).toBe(false);
 	});
 
-	test("a terminal radar follows omp's motion setting at once and runs one timer; a still setting leaves none", async () => {
+	test("blocked results and a budget at its exact limit survive a long criterion", () => {
+		const host = widgetHost();
+		const live = liveForTest();
+		const result = { id: "result-id", kind: "answer" as const, criterion: "Long deployment criterion with enough words to consume the full header" };
+		const record: RunRecord = {
+			...RUN,
+			costUsd: 5,
+			spend: { lowerBound: true },
+			budget: { perRunUsd: 5, warnAtUsd: 4, onExceed: "block-spawns" },
+			plan: { submittedAt: RUN.startedAt, workers: {}, lanes: [{ name: "Verify", kind: "review", role: "reviewer", results: [result] }] },
+			results: [{ id: result.id, lane: "Verify", state: "pending", remedy: "blocked" }],
+		};
+		live.show(host.ctx, record, "workers");
+		const widget = host.widgets.get(LIVE_WIDGET_KEY)!;
+		for (const width of [52, 60, 89, 120]) {
+			const summary = plain(widget.render(width))[1]!;
+			for (const word of ["차단 1", "0/1", "하한", "한도 도달"]) expect(summary).toContain(word);
+			expect(summary).not.toContain("초과");
+		}
+		expect(plain(widget.render(120))[1]).toContain("새 배치 차단");
+		live.show(host.ctx, { ...record, budget: { perRunUsd: 5, onExceed: "stop" } }, "stopping");
+		expect(plain(widget.render(120))[1]).toContain("종료 중");
+		expect(plain(widget.render(120))[1]).not.toContain("새 배치 차단");
+	});
+
+	test("a terminal radar follows omp's motion setting without stopping the elapsed clock", async () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
@@ -455,31 +480,31 @@ describe("the live run widget", () => {
 			live.show(host.ctx, RUN);
 			const component = host.widgets.get(LIVE_WIDGET_KEY)!;
 			component.render(120);
-			expect(vi.getTimerCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(2);
 
 			setSetting(settings, "display.shimmer", "disabled");
 			await settled();
-			expect(vi.getTimerCount()).toBe(0);
+			expect(vi.getTimerCount()).toBe(1);
 			const disabled = component.render(120);
 			vi.advanceTimersByTime(500);
 			expect(component.render(120)).toEqual(disabled);
-			expect(vi.getTimerCount()).toBe(0);
+			expect(vi.getTimerCount()).toBe(1);
 
 			setSetting(settings, "display.shimmer", "classic");
 			await settled();
-			expect(vi.getTimerCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(2);
 			setSetting(settings, "tui.motion", "reduced");
 			await settled();
-			expect(vi.getTimerCount()).toBe(0);
+			expect(vi.getTimerCount()).toBe(1);
 			component.render(120);
-			expect(vi.getTimerCount()).toBe(0);
+			expect(vi.getTimerCount()).toBe(1);
 			setSetting(settings, "tui.motion", "none");
 			await settled();
-			expect(vi.getTimerCount()).toBe(0);
+			expect(vi.getTimerCount()).toBe(1);
 
 			setSetting(settings, "tui.motion", "full");
 			await settled();
-			expect(vi.getTimerCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(2);
 			live.clear();
 			expect(vi.getTimerCount()).toBe(0);
 			// The listener went with the widget: a later change starts nothing.
@@ -490,14 +515,14 @@ describe("the live run widget", () => {
 		});
 	});
 
-	test("a run that starts under reduced motion draws its radar still and starts no timer", () => {
+	test("a run that starts under reduced motion draws its radar still and runs only the semantic clock", () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
 		inMotion({ "tui.motion": "reduced" }, () => live.show(host.ctx, RUN));
 		const rows = host.widgets.get(LIVE_WIDGET_KEY)!.render(120);
 		expect(plain(rows)[0]).toMatch(radar);
-		expect(vi.getTimerCount()).toBe(0);
+		expect(vi.getTimerCount()).toBe(1);
 		live.clear();
 	});
 
@@ -516,8 +541,8 @@ describe("the live run widget", () => {
 		expect(flatText(metrics)).toBe(`› ${COUNTERS}`);
 		// The palette names theme colours the host knows.
 		expect(Object.values(field.palette ?? {}).every(key => currentTheme().has(key))).toBe(true);
-		// The host owns this animation: no Storm timer, and the widget asks for no repaint on a clock.
-		expect(vi.getTimerCount()).toBe(0);
+		// The host owns the animation; Storm only wakes at semantic boundaries.
+		expect(vi.getTimerCount()).toBe(1);
 		const requests = native.host.requestCount();
 		vi.advanceTimersByTime(500);
 		expect(native.host.requestCount()).toBe(requests);
@@ -562,29 +587,29 @@ describe("the live run widget", () => {
 		const live = liveForTest();
 		live.show(host.ctx, RUN);
 		host.widgets.get(LIVE_WIDGET_KEY)!.render(120);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 		expect(host.nodes.size).toBe(0);
 
-		// The process turns native: the next show installs the node tree and no Storm timer remains.
+		// The process turns native: the next show installs the node tree, without a Storm animation timer.
 		setNativeRenderingForTest(true);
 		live.show(host.ctx, RUN);
 		expect(host.installs).toHaveLength(2);
 		expect(host.nodes.size).toBe(1);
-		expect(vi.getTimerCount()).toBe(0);
+		expect(vi.getTimerCount()).toBe(1);
 		expect(nativeDrawn(host, 100).kids).toHaveLength(2);
 		expect(nativeDrawn(host, 40).kind).toBe("text");
 		expect(nativeDrawn(host, 100).kind).toBe("col");
 		expect(flatText(nativeDrawn(host, 100))).toContain("≋ STORM");
 		useAscii();
 		expect(flatText(nativeDrawn(host, 100))).toContain(ASCII_MARK);
-		expect(vi.getTimerCount()).toBe(0);
+		expect(vi.getTimerCount()).toBe(1);
 
 		// And back to the terminal: rows again, the timer returns with the first render.
 		setNativeRenderingForTest(false);
 		live.show(host.ctx, RUN);
 		expect(host.installs).toHaveLength(3);
 		host.widgets.get(LIVE_WIDGET_KEY)!.render(120);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 		live.clear();
 	});
 
@@ -668,12 +693,12 @@ describe("the live run widget", () => {
 		const component = host.widgets.get(LIVE_WIDGET_KEY)!;
 		component.render(120);
 		const installs = host.installs.length;
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 
 		const next = { ...RUN, turns: 1, costUsd: 0.2 };
 		expect(live.show(host.ctx, next, "verifying")).toBe(true);
 		expect(host.installs).toHaveLength(installs);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 		const [heading, metrics] = plain(component.render(220));
 		expect(heading).toStartWith(liveHeader("verifying"));
 		expect(metrics).toContain("2/4라운드");
@@ -749,7 +774,7 @@ describe("the live run widget", () => {
 
 	});
 
-	test("a long result criterion leads at 60 and leaves whole lower-priority chips to roomier rows", () => {
+	test("a long criterion yields to the lane lookup on narrow hosts and remains readable with room", () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
@@ -775,41 +800,43 @@ describe("the live run widget", () => {
 		live.show(host.ctx, run, "workers");
 		const component = host.widgets.get(LIVE_WIDGET_KEY)!;
 
-		// Result-first is the whole row here: a shorter result form would fit more chips, but the criterion wins.
+		// A long title must not hide the only route from a shortened lane name to its actual name.
 		const compact = plain(component.render(60));
 		expect(compact).toHaveLength(2);
 		expect(compact[0]).toStartWith(`${STORM_MARK} · ${RUN_APPEARANCE.workers.label}`);
-		expect(compact[1]).toBe(`› 🎯 ${criterion} 대기 · 이행 0/1`);
+		expect(compact[1]).toContain("0/1");
+		expect(compact[1]).toContain("대기");
+		expect(compact[1]).toContain("/storm agents");
+		expect(compact[1]).not.toContain("/hub");
 		expect(visibleWidth(component.render(60)[1]!)).toBeLessThanOrEqual(60);
 
-		// With room, the same result still leads; the round, active worker, spend and elapsed chips follow whole.
+		// A roomier row keeps both the full criterion and the lane lookup.
 		const wide = plain(component.render(120))[1]!;
-		expect(wide).toBe(`› 🎯 ${criterion} 대기 · 이행 0/1 · ↻ 1/4라운드 · 👥 1/1 · 💲 $0.1200/$5.00 · ⏱ 3분`);
+		expect(wide).toStartWith(`› 🎯 ${criterion} 대기 · 이행 0/1`);
+		expect(wide).toContain("/storm agents");
 		expect(visibleWidth(component.render(120)[1]!)).toBeLessThanOrEqual(120);
 
 		// The ASCII preset keeps the same result-first row and readable ASCII cost; no Unicode fallback returns.
 		useAscii();
-		expect(plain(component.render(60))[1]).toBe(`> ${criterion} 대기 · 이행 0/1`);
+		expect(plain(component.render(60))[1]).toContain("/storm agents");
 		const asciiWide = plain(component.render(120))[1]!;
-		expect(asciiWide).toBe(`> ${criterion} 대기 · 이행 0/1 - loop 1/4라운드 - AG 1/1 - $0.1200/$5.00 - t: 3분`);
+		expect(asciiWide).toStartWith(`> ${criterion} 대기 · 이행 0/1`);
+		expect(asciiWide).toContain("/storm agents");
 		expect(asciiWide).not.toMatch(/[\u2801-\u28ff≋↻👥💲⏱›]/u);
 		expect(asciiWide).not.toContain("$ $");
 		live.clear();
 		useDefaultTheme();
 
-		// The same row as native chips, whole and in the same order.
+		// Native keeps the same lookup alongside the current state and carries the full title to accessibility.
 		const native = nativeShow(run, "workers");
 		const compactChips = metricChips(nativeDrawn(native.host, 60).kids[1]!);
-		expect(compactChips.map(chip => chip.role)).toEqual(["omp.storm.live.results"]);
+		expect(compactChips[0]!.role).toBe("omp.storm.live.results");
+		expect(compactChips.some(chip => chip.role === "omp.storm.live.hub")).toBe(true);
 		expect(compactChips[0]!.aria).toBe(`결과 ${criterion} (impl-answer) · 이행 0/1 · 대기 1`);
 		const wideChips = metricChips(nativeDrawn(native.host, 120).kids[1]!);
-		expect(wideChips.map(chip => chip.role)).toEqual([
-			"omp.storm.live.results",
-			"omp.storm.live.round",
-			"omp.storm.live.workers",
-			"omp.storm.live.cost",
-			"omp.storm.live.time",
-		]);
+		expect(wideChips[0]!.role).toBe("omp.storm.live.results");
+		expect(nodeText(wideChips[0]!)).toContain(criterion);
+		expect(wideChips.some(chip => chip.role === "omp.storm.live.hub")).toBe(true);
 	});
 
 	test("an operator-excluded result is visibly listed but never counted in scope", () => {
@@ -842,7 +869,7 @@ describe("the live run widget", () => {
 		live.show(host.ctx, RUN);
 		const first = host.widgets.get(LIVE_WIDGET_KEY)!;
 		first.render(120);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 
 		first.dispose?.();
 		expect(vi.getTimerCount()).toBe(0);
@@ -853,7 +880,7 @@ describe("the live run widget", () => {
 		const second = host.widgets.get(LIVE_WIDGET_KEY)!;
 		expect(second).not.toBe(first);
 		second.render(120);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 
 		// A new host object replaces the widget in place of the old session's component.
 		const replacement = widgetHost();
@@ -1065,11 +1092,11 @@ describe("the live run widget in lane mode", () => {
 		const wide = plain(lane.component().render(120));
 		expect(wide[0]).toStartWith(STORM_MARK);
 		expect(wide[0]).toEndWith(LANE_HUB_HINT);
-		expect(visibleWidth(wide[0]!)).toBe(120);
+		expect(visibleWidth(wide[0]!)).toBeLessThanOrEqual(120);
 		// Three writers at work: the stage's last row says so.
 		expect(wide.at(-1)).toStartWith("문어 · 일을 나눠 맡기는 중");
-		// No room: the chips keep the row, the offer goes.
-		expect(plain(lane.component().render(60))[0]).not.toContain(LANE_HUB_HINT);
+		// Use the detail route even on a crowded header rather than asking users to guess the worker handle.
+		expect(plain(lane.component().render(60))[0]).toContain("/storm agents");
 		lane.live.clear();
 		// A run without lane workers offers nothing to talk to.
 		const idle = laneSetup();
@@ -1138,7 +1165,7 @@ describe("the live run widget in lane mode", () => {
 		expect(plain(laneOf(widgetHost(40), 120))[0]).toStartWith(ASCII_MARK);
 	});
 
-	test("native rendering draws the line as nodes, no lane view and no timer, whatever the switch and terminal height", () => {
+	test("native rendering draws the line as nodes, with no lane view or animation timer", () => {
 		vi.useFakeTimers();
 		setNativeRenderingForTest(true);
 		const lane = laneSetup();
@@ -1147,10 +1174,10 @@ describe("the live run widget in lane mode", () => {
 		expect(lane.host.widgets.size).toBe(0);
 		expect(lane.host.nodes.size).toBe(1);
 		expect(flatText(nativeDrawn(lane.host, 120))).toContain(RUN_APPEARANCE.working.label);
-		expect(vi.getTimerCount()).toBe(0);
+		expect(vi.getTimerCount()).toBe(1);
 		lane.show(laneRun({ turns: 2 }), "verifying");
 		expect(flatText(nativeDrawn(lane.host, 120))).toContain(RUN_APPEARANCE.verifying.label);
-		expect(vi.getTimerCount()).toBe(0);
+		expect(vi.getTimerCount()).toBe(1);
 	});
 
 	test("the row count follows the drawing: resizing, narrowing, the preset or the switch change it, and it is never padded", () => {
@@ -1269,7 +1296,7 @@ describe("the live run widget in lane mode", () => {
 			lane.show(laneRun(), phase);
 			if (phase === "waiting-user") lane.clock.now += SETTLE_MS;
 			lane.component().render(120);
-			expect(vi.getTimerCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(2);
 			const before = lane.host.requestCount();
 			vi.advanceTimersByTime(ms);
 			const seen = lane.host.requestCount() - before;
@@ -1286,30 +1313,30 @@ describe("the live run widget in lane mode", () => {
 		expect(slow).toBeLessThanOrEqual(5);
 	});
 
-	test("a picture that does not move has no timer; an update that makes it lively starts one, and never a second", () => {
+	test("a still picture does not repaint for motion; activity adds only one animation timer", () => {
 		vi.useFakeTimers();
 		const lane = laneSetup();
 		lane.show(settledRun(), "between-rounds");
 		lane.component().render(120);
-		expect(vi.getTimerCount()).toBe(0);
+		expect(vi.getTimerCount()).toBe(1);
 		const quiet = lane.host.requestCount();
 		vi.advanceTimersByTime(5_000);
 		expect(lane.host.requestCount()).toBe(quiet);
 
 		lane.show(laneRun(), "working");
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 		lane.component().render(120);
 		lane.show(laneRun({ turns: 2 }), "working");
 		lane.component().render(120);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 
 		// Waiting for the user slows it down but keeps the one timer.
 		lane.show(laneRun(), "waiting-user");
 		// The events of the moment before the wait play out at full pace first.
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 		lane.clock.now += SETTLE_MS;
 		lane.component().render(120);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 		const slowFrom = lane.host.requestCount();
 		vi.advanceTimersByTime(1_000);
 		expect(lane.host.requestCount() - slowFrom).toBeLessThanOrEqual(6);
@@ -1322,42 +1349,99 @@ describe("the live run widget in lane mode", () => {
 		expect(lane.host.requestCount() - fullFrom).toBeGreaterThanOrEqual(10);
 
 		lane.show(settledRun(), "between-rounds");
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 		lane.clock.now += SETTLE_MS;
 		lane.component().render(120);
-		expect(vi.getTimerCount()).toBe(0);
+		expect(vi.getTimerCount()).toBe(1);
 		const stopped = lane.host.requestCount();
 		vi.advanceTimersByTime(5_000);
 		expect(lane.host.requestCount()).toBe(stopped);
 	});
 
-	test("with motion off there is no timer and the picture is still, with its colours; turning it on starts the timer", async () => {
+	test("with motion off the picture is still, with its colours; turning it on starts only the animation timer", async () => {
 		vi.useFakeTimers();
 		const settings = Settings.isolated({ "tui.motion": "none" });
 		const lane = laneSetup({ settings });
 		lane.show(laneRun());
 		const first = lane.component().render(120);
-		expect(vi.getTimerCount()).toBe(0);
+		expect(vi.getTimerCount()).toBe(1);
 		const requests = lane.host.requestCount();
 		vi.advanceTimersByTime(5_000);
 		expect(lane.host.requestCount()).toBe(requests);
 		expect(lane.component().render(120)).toEqual(first);
 		expect(first.some(row => row.includes("\x1b["))).toBe(true);
-		expect(vi.getTimerCount()).toBe(0);
+		expect(vi.getTimerCount()).toBe(1);
 
 		// Motion back on: the timer comes back without another update, and the widget asks for a repaint.
 		setSetting(settings, "tui.motion", "full");
 		await settled();
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 		expect(lane.host.requestCount()).toBeGreaterThan(requests);
 		setSetting(settings, "tui.motion", "reduced");
 		await settled();
-		expect(vi.getTimerCount()).toBe(0);
+		expect(vi.getTimerCount()).toBe(1);
 		// A disabled shimmer is the same switch for the lane view.
 		setSetting(settings, "tui.motion", "full");
 		setSetting(settings, "display.shimmer", "disabled");
 		await settled();
-		expect(vi.getTimerCount()).toBe(0);
+		expect(vi.getTimerCount()).toBe(1);
+	});
+
+	test("a static terminal repaints for a quiet worker and a new elapsed minute without a record update", () => {
+		vi.useFakeTimers();
+		const lane = laneSetup({ settings: Settings.isolated({ "tui.motion": "none" }) });
+		lane.show(laneRun(), "workers");
+		const component = lane.component();
+		expect(plain(component.render(160))[0]).toContain("3분");
+		expect(plain(component.render(160)).join("\n")).not.toContain("조용");
+		const before = lane.host.requestCount();
+		lane.clock.now += 59_000;
+		vi.advanceTimersByTime(59_000);
+		expect(lane.host.requestCount()).toBe(before + 1);
+		expect(plain(component.render(160)).join("\n")).toContain("조용");
+		lane.clock.now += 1_000;
+		vi.advanceTimersByTime(1_000);
+		expect(lane.host.requestCount()).toBe(before + 2);
+		expect(plain(component.render(160))[0]).toContain("4분");
+	});
+
+	test("no colour emits no escapes, and 16 colours keep actionable text instead of 256-colour graphics", () => {
+		vi.useFakeTimers();
+		const lane = laneSetup();
+		lane.show(laneRun({ costUsd: 5, budget: { perRunUsd: 5, onExceed: "block-spawns" } }), "workers");
+		process.env.NO_COLOR = "1";
+		const mono = lane.component().render(120).join("\n");
+		expect(mono).toContain("한도 도달");
+		expect(mono).not.toMatch(/\x1b|[▀\u2800-\u28ff]/u);
+		delete process.env.NO_COLOR;
+		setCurrentTheme(loadThemeSync("dark", { depth: "16" }));
+		const low = lane.component().render(120).join("\n");
+		expect(low).toContain("한도 도달");
+		expect(low).not.toMatch(/\x1b\[(?:38|48);[25];|▀/u);
+	});
+
+	test("the durable close plays briefly without leaving a widget after a session switch", () => {
+		vi.useFakeTimers();
+		const lane = laneSetup();
+		const run = settledRun();
+		lane.show(run, "stopping");
+		lane.component().render(120);
+		const idle = vi.fn();
+		lane.live.finish(lane.host.ctx, { ...run, status: "stopped", endedAt: iso(lane.clock.now) }, idle);
+		expect(idle).not.toHaveBeenCalled();
+		expect(lane.live.settleIdle()).toBe(false);
+		lane.clock.now += 4_000;
+		vi.advanceTimersByTime(4_000);
+		expect(idle).toHaveBeenCalledTimes(1);
+		expect(lane.host.widgets.size).toBe(0);
+
+		lane.show(run, "working");
+		lane.component().render(120);
+		lane.live.finish(lane.host.ctx, { ...run, status: "stopped", endedAt: iso(lane.clock.now) }, idle);
+		lane.live.beginSession();
+		vi.advanceTimersByTime(6_000);
+		expect(idle).toHaveBeenCalledTimes(1);
+		expect(lane.host.widgets.size).toBe(0);
 	});
 
 	test("no timer survives dispose, a replaced host, the end of the run or a switch to the single line's still phases", () => {
@@ -1366,7 +1450,7 @@ describe("the live run widget in lane mode", () => {
 		lane.show(laneRun());
 		const first = lane.component();
 		first.render(120);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 		first.dispose?.();
 		expect(vi.getTimerCount()).toBe(0);
 		expect(first.render(120)).toEqual([]);
@@ -1379,14 +1463,14 @@ describe("the live run widget in lane mode", () => {
 		const second = lane.component();
 		expect(second).not.toBe(first);
 		second.render(120);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 
 		const replacement = widgetHost();
 		lane.live.show(replacement.ctx, laneRun(), "working");
 		expect(vi.getTimerCount()).toBe(0);
 		const third = replacement.widgets.get(LIVE_WIDGET_KEY)!;
 		third.render(120);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 		const before = lane.host.requestCount() + replacement.requestCount();
 		lane.live.clear();
 		expect(vi.getTimerCount()).toBe(0);
@@ -1416,16 +1500,16 @@ describe("the live run widget in lane mode", () => {
 			expect(times[0]).toBe(0);
 			expect(reached).toBe(255);
 
-			// Everything settles: a still picture, no timer, the clock runs on for ten minutes.
+			// Everything settles: no animation timer, but wall time can advance ten minutes.
 			lane.show(settledRun(), "between-rounds");
 			lane.clock.now += SETTLE_MS;
 			component.render(120);
-			expect(vi.getTimerCount()).toBe(0);
+			expect(vi.getTimerCount()).toBe(1);
 			expect(times.at(-1)).toBe(reached);
 			lane.clock.now += 600_000;
 			component.render(120);
 			lane.show(laneRun({}, lane.clock.now), "working");
-			expect(vi.getTimerCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(2);
 			times.length = 0;
 			component.render(120);
 			expect(times.at(-1)).toBe(reached);
@@ -1472,14 +1556,14 @@ describe("the live run widget in lane mode", () => {
 		expect(plain(line)[0]).toStartWith(liveHeader("working"));
 		expect(plain(line)[0]).toMatch(RADAR_ROW);
 		expect(line).toHaveLength(2);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 
 		on = true;
 		lane.show(laneRun());
 		const again = lane.component().render(120);
 		expect(plain(again)[0]).not.toMatch(RADAR_ROW);
 		expect(plain(again)[1]!.trim()).not.toBe("");
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(2);
 	});
 
 	test("turning the view on mid-run draws the lanes from what the timeline recorded, as if it had been on all along", () => {

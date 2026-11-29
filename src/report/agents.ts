@@ -4,6 +4,7 @@
  */
 import { roleTitle } from "../roles.ts";
 import type { AgentEntry, AgentLiveState, InfoLine, InfoSpan } from "../types.ts";
+import { laneAlias, type LaneTrack } from "../view/lane/model.ts";
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
@@ -55,12 +56,12 @@ export function renderAgentRows(rows: readonly AgentRow[], now: number): string 
 }
 
 /** Stacked rows for the interactive status report; long IDs and model names wrap independently. */
-export function agentStatusSpans({ entry, followUp }: AgentRow, now: number): readonly (readonly InfoSpan[])[] {
+export function agentStatusSpans({ entry, followUp }: AgentRow, now: number, graphLane?: string): readonly (readonly InfoSpan[])[] {
 	const role = entry.role === undefined ? entry.name : roleTitle(entry.role);
 	const state = entry.state === "running" ? STATE_LABEL[entry.state]
 		: entry.state === "idle" ? `유휴 ${duration(now - entry.lastActivityAt)}`
 		: `보관 · 유휴 ${duration(now - entry.lastActivityAt)}`;
-	const lane = laneWord(entry);
+	const lane = graphLane ?? laneWord(entry);
 	return [
 		[
 			{ text: `- ${entry.id}`, tone: "accent" },
@@ -131,7 +132,10 @@ function agentEvidenceSpans(entry: AgentEntry): readonly InfoSpan[] {
  * The model-facing table stays {@link renderAgentRows}. `withHub`: this session has omp's hub (the TUI); without it (RPC,
  * print) no row offers one.
  */
-export function renderAgentReport(rows: readonly AgentRow[], now: number, info: InfoLine[], withHub = false): string {
+export function renderAgentReport(
+	rows: readonly AgentRow[], now: number, info: InfoLine[], withHub = false,
+	active?: { runId: string; lanes: readonly LaneTrack[] },
+): string {
 	const out: string[] = [];
 	const styled = (spans: readonly InfoSpan[]): void => {
 		const safe = spans.map(span => (span.tone ? { text: oneLine(span.text), tone: span.tone } : { text: oneLine(span.text) }));
@@ -140,15 +144,25 @@ export function renderAgentReport(rows: readonly AgentRow[], now: number, info: 
 	};
 	if (!rows.length) {
 		styled([{ text: NO_AGENTS, tone: "muted" }]);
-		return out.join("\n");
 	}
+	const lanesByWorker = new Map<string, { index: number; lane: LaneTrack }>();
+	active?.lanes.forEach((lane, index) => { if (lane.agent !== undefined) lanesByWorker.set(lane.agent, { index, lane }); });
+	const matched = new Set<number>();
 	for (const row of rows) {
-		const spans = agentStatusSpans(row, now);
+		const graph = row.entry.runId === active?.runId ? lanesByWorker.get(row.entry.id) : undefined;
+		if (graph !== undefined) matched.add(graph.index);
+		const spans = agentStatusSpans(row, now, graph === undefined ? undefined : `${laneAlias(graph.lane.slot ?? graph.index)} 레인 ${graph.lane.name}`);
 		// A cleaned worker has no omp records left to focus; every other row points to the hub, where there is one.
 		const hint = withHub && row.followUp !== "cleaned";
-		spans.forEach((line, index) => styled(index === spans.length - 1 && hint ? [...line, { text: ` · ${HUB_HINT}`, tone: "muted" }] : line));
+		spans.forEach((line, at) => styled(at === spans.length - 1 && hint ? [...line, { text: ` · ${HUB_HINT}`, tone: "muted" }] : line));
 		const evidence = agentEvidenceSpans(row.entry);
 		if (evidence.length) styled(evidence);
 	}
+	active?.lanes.forEach((lane, index) => {
+		if (!matched.has(index)) {
+			const kind = lane.job === true ? "정형 작업" : lane.agent === undefined ? "배치된 워커 없음" : "목록에서 워커 확인 불가";
+			styled([{ text: `- ${laneAlias(lane.slot ?? index)} 레인 ${lane.name}`, tone: "accent" }, { text: ` · ${kind}`, tone: "muted" }]);
+		}
+	});
 	return out.join("\n");
 }

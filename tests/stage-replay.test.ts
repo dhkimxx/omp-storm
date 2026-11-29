@@ -240,8 +240,8 @@ interface ReplayResult {
 	violations: string[];
 	counts: ActCount[];
 	species: Species[];
-	/** Distinct acts seen playing: kind, start, lane names. */
-	acts: { kind: ActKind; at: number; lanes: string[] }[];
+	/** Distinct acts seen playing: kind, start, lane names, and the exact rows when the act has row identity. */
+	acts: { kind: ActKind; at: number; lanes: string[]; results: string[] }[];
 	frames: number;
 }
 
@@ -296,7 +296,7 @@ function replay(steps: readonly Step[], options: { open?: number; end: number; r
 	const fail = (t: number, what: string): void => {
 		if (violations.length < 40) violations.push(`${(t / 1000).toFixed(3)}s: ${what}`);
 	};
-	const seen = new Map<string, { kind: ActKind; at: number; lanes: Set<string> }>();
+	const seen = new Map<string, { kind: ActKind; at: number; lanes: Set<string>; results: Set<string> }>();
 	const starts = new Map<string, Set<number>>();
 	const species: Species[] = [];
 	let next = 0;
@@ -312,10 +312,10 @@ function replay(steps: readonly Step[], options: { open?: number; end: number; r
 		const name = (lane: number): string => snapshot.lanes[lane]?.name ?? `#${lane}`;
 		if (species[species.length - 1] !== moment.species) species.push(moment.species);
 
-		for (const { act, lanes } of moment.acts) {
+		for (const { act, lanes, results } of moment.acts) {
 			const key = `${act.kind}@${act.cause}`;
 			let entry = seen.get(key);
-			if (entry === undefined) seen.set(key, (entry = { kind: act.kind, at: act.at, lanes: new Set() }));
+			if (entry === undefined) seen.set(key, (entry = { kind: act.kind, at: act.at, lanes: new Set(), results: new Set() }));
 			const lanesArrivals = lanes.map(lane => [name(lane), act.arrivals[act.lanes.indexOf(lane)]!] as const);
 			const ids = lanesArrivals.length === 0 ? [`${act.kind}@${act.cause}`] : lanesArrivals.map(([lane, arrival]) => `${act.kind}/${lane}@${arrival}`);
 			for (const id of ids) {
@@ -324,15 +324,28 @@ function replay(steps: readonly Step[], options: { open?: number; end: number; r
 				starts.set(id, at);
 				if (at.size > 1) fail(t, `${id} was seen playing from ${[...at].join(" and ")}: the act jumped`);
 			}
+			for (const row of results) entry.results.add(`${name(row.lane)}/${row.resultId}`);
 			for (const [lane, arrival] of lanesArrivals) {
 				entry.lanes.add(lane);
 				const then = truthAt(arrival);
 				const lateFor = (holds: (truth: Truth) => boolean): boolean => since(arrival, holds) < open;
 				switch (act.kind) {
-					case "accept":
-						if (!allAccepted(then, lane)) fail(t, `accept for ${lane} at ${arrival} but its rows were not all accepted`);
-						else if (lateFor(truth => allAccepted(truth, lane))) fail(t, `accept for ${lane}, accepted before the view opened`);
+					case "accept": {
+						// A row's own approval may play while its sibling rows are still unmet; only a lane-level act (no
+						// row identity) still means every in-scope row.
+						const rows = results.filter(row => name(row.lane) === lane);
+						if (rows.length === 0) {
+							if (!allAccepted(then, lane)) fail(t, `accept for ${lane} at ${arrival} but its rows were not all accepted`);
+							else if (lateFor(truth => allAccepted(truth, lane))) fail(t, `accept for ${lane}, accepted before the view opened`);
+							break;
+						}
+						for (const row of rows) {
+							const acceptedNow = (truth: Truth): boolean => (truth.record.results ?? []).find(candidate => candidate.id === row.resultId)?.state === "accepted";
+							if (!acceptedNow(then)) fail(t, `accept for ${lane}/${row.resultId} at ${arrival} but that row was not accepted`);
+							else if (lateFor(acceptedNow)) fail(t, `accept for ${lane}/${row.resultId}, accepted before the view opened`);
+						}
 						break;
+					}
 					case "unmet":
 						if (!hasRow(then, lane, "unmet")) fail(t, `unmet for ${lane} at ${arrival} without an unmet row`);
 						else if (lateFor(truth => hasRow(truth, lane, "unmet"))) fail(t, `unmet for ${lane}, unmet before the view opened`);
@@ -405,7 +418,7 @@ function replay(steps: readonly Step[], options: { open?: number; end: number; r
 		if (moment.dim && !warned(truth)) fail(t, "light dimmed before spend reached the warning line");
 	}
 
-	const acts = [...seen.values()].map(item => ({ kind: item.kind, at: item.at, lanes: [...item.lanes] }));
+	const acts = [...seen.values()].map(item => ({ kind: item.kind, at: item.at, lanes: [...item.lanes], results: [...item.results] }));
 	const kinds = new Set<LedgerKind>([...ledger.events.map(event => event.kind), ...acts.map(act => act.kind)]);
 	const counts = [...kinds].sort().map(kind => ({
 		kind,
@@ -600,9 +613,10 @@ describe("record consistency: every act the stage plays has its ledger event", (
 		for (const kind of ["start", "submit", "accept", "unmet", "blocked", "waiting", "round", "budget", "user-steer", "user-stop", "finale"] as const) expect(kinds).toContain(kind);
 		expect(kinds).not.toContain("lights-out");
 		for (const item of ["starling", "bee", "octopus", "ant", "orca", "owl"] as const) expect(result.species).toContain(item);
-		// The refusal and the block both play; each lane's acceptance plays once at most.
+		// The refusal and the block both play; each *result* is accepted once at most (two rows of Api are two approvals).
 		expect(result.acts.filter(act => act.kind === "blocked").flatMap(act => act.lanes).sort()).toEqual(["Infra", "Rogue"]);
-		const accepted = result.acts.filter(act => act.kind === "accept").flatMap(act => act.lanes);
+		const accepted = result.acts.filter(act => act.kind === "accept").flatMap(act => act.results);
+		expect(accepted).toContain("Api/r-api1");
 		expect(new Set(accepted).size).toBe(accepted.length);
 	});
 

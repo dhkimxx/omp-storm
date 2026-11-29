@@ -75,6 +75,13 @@ export function laneLiveliness(snapshot: LaneSnapshot): "full" | "slow" | "still
 const STAGE_SHARE = 0.3;
 export const STAGE_MIN_COLUMNS = 28;
 export const STAGE_MAX_COLUMNS = 48;
+/** A crowded lane set will fold, so the graph must keep this many columns before the stage may take any: the semantic
+ * picture (distinct names, state words, the time axis) comes before the decoration. The image tier keeps one more for a
+ * direct placement's spare cell. */
+const STAGE_GRAPH_CROWDED = 76;
+const STAGE_GRAPH_CROWDED_T1 = 80;
+
+export type LaneTier = "t1" | "t2" | "t3";
 
 /** The stage's columns on a lane view `cols` wide; 0 when the graph beside it would be narrower than the lane view's minimum. */
 export function stageColumns(cols: number): number {
@@ -92,12 +99,27 @@ export interface LaneViewParts {
 	graph: readonly string[];
 }
 
+/**
+ * The stage's columns when it is actually placed at `cols`: 0 when the graph would lose semantic information. A crowded
+ * lane set (more lanes than rows, so it folds) keeps `STAGE_GRAPH_CROWDED` columns for the graph; sparse pictures keep
+ * the earlier breakpoint, where the full director phase already fits beside the stage.
+ */
+function stageFit(snapshot: LaneSnapshot, cols: number, maxRows: number, tier: LaneTier): number {
+	const width = Math.floor(cols);
+	const rows = Math.floor(maxRows);
+	const stage = stageColumns(width);
+	if (stage === 0 || !(rows >= STAGE_MIN_ROWS)) return 0;
+	const crowded = snapshot.lanes.length > rows - 1;
+	const need = crowded ? (tier === "t1" ? STAGE_GRAPH_CROWDED_T1 : STAGE_GRAPH_CROWDED) : LANE_MIN_COLUMNS;
+	return width - stage - 1 >= need ? stage : 0;
+}
+
 /** The lane view's parts when it has a stage: the graph rendered at its width, and the rows the stage takes. */
-export function laneViewParts(snapshot: LaneSnapshot, cols: number, t: number, options: LaneFrameOptions): LaneViewParts | undefined {
+export function laneViewParts(snapshot: LaneSnapshot, cols: number, t: number, options: LaneFrameOptions, tier: LaneTier = "t1"): LaneViewParts | undefined {
 	const width = Math.floor(cols);
 	const maxRows = Math.floor(options.maxRows);
-	const stageCols = stageColumns(width);
-	if (stageCols === 0 || !(maxRows >= STAGE_MIN_ROWS)) return undefined;
+	const stageCols = stageFit(snapshot, cols, maxRows, tier);
+	if (stageCols === 0) return undefined;
 	const graphCols = width - stageCols - 1;
 	const graph = laneFrame(snapshot, graphCols, t, options);
 	if (graph.length === 0) return undefined;
@@ -111,7 +133,7 @@ export function laneViewParts(snapshot: LaneSnapshot, cols: number, t: number, o
  * `stage` is the text tier: half blocks (T2) or braille (T3); the image tier (T1) composes `laneViewParts` itself.
  */
 export function laneViewFrame(snapshot: LaneSnapshot, cols: number, t: number, options: LaneFrameOptions, stage: "t2" | "t3" = "t3"): readonly string[] {
-	const parts = laneViewParts(snapshot, cols, t, options);
+	const parts = laneViewParts(snapshot, cols, t, options, stage);
 	if (parts === undefined) return laneFrame(snapshot, Math.floor(cols), t, options);
 	const { stageCols, graphCols, rows, graph } = parts;
 	const lines = stage === "t2"
@@ -122,8 +144,8 @@ export function laneViewFrame(snapshot: LaneSnapshot, cols: number, t: number, o
 }
 
 /** `laneLiveliness`, kept at full pace while the stage plays a transition, an act or a gathering. */
-export function laneViewLiveliness(snapshot: LaneSnapshot, cols: number, maxRows: number): "full" | "slow" | "still" {
+export function laneViewLiveliness(snapshot: LaneSnapshot, cols: number, maxRows: number, tier: LaneTier = "t2"): "full" | "slow" | "still" {
 	const lane = liveliness(snapshot);
-	if (lane === "full" || stageColumns(cols) === 0 || !(Math.floor(maxRows) >= STAGE_MIN_ROWS)) return lane;
+	if (lane === "full" || stageFit(snapshot, cols, maxRows, tier) === 0) return lane;
 	return stageBusy(snapshot) ? "full" : lane;
 }

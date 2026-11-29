@@ -93,7 +93,7 @@ import {
 	revalidateCheckpointProof,
 } from "./checkpoint-import.ts";
 import { hostJobRows } from "./host-jobs.ts";
-import { dependencyBlock, forgetRunLanes, laneRouteFingerprint, ledgerNotice, type LedgerNoticeRow, replanConflict, RunLanes, writerFreedNotice, type LaneReadiness, type LaneResultReadiness } from "./lanes.ts";
+import { dependencyBlock, forgetRunLanes, laneRouteFingerprint, ledgerNotice, type LedgerNoticeRow, replanConflict, RunLanes, writerFreedNotice, type LaneReadiness, type LaneReadinessView, type LaneResultReadiness } from "./lanes.ts";
 import { reviewLane, type LanePolicy } from "../policy/capability.ts";
 import {
 	attemptInputsCurrent,
@@ -1181,11 +1181,11 @@ export interface RunControllerDeps {
 		deps?: Parameters<typeof acquireRunLease>[1],
 	): Promise<AcquireRunLeaseResult>;
 	/**
-	 * The live status record: the run after it was first written, on every live rewrite and when a round is sent;
-	 * `undefined` when the run ends. `integration` is C's last exact candidate projection for that run, never a
-	 * fresh journal/fs read from the view side. A failing hook never breaks the run.
+	 * The live status record: after its first write, every live rewrite and when a round is sent. When it goes away,
+	 * `finished` is the optional durable final record, never a provisional victory. `integration` is the cached
+	 * projection for the live record. A failing hook never breaks the run.
 	 */
-	live?(ctx: ExtensionContext, run: RunRecord | undefined, integration?: CandidateProjection): void;
+	live?(ctx: ExtensionContext, run: RunRecord | undefined, integration?: CandidateProjection, finished?: RunRecord): void;
 	/**
 	 * The approved write authority of each lane of `plan` (`lanePolicy` over the effective agent tools), for the one line
 	 * that says which writing lanes the write order now lets start. Absent, or `undefined` when the team cannot be read:
@@ -2031,14 +2031,27 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		return this.#readLaneReadiness(own, plan, needed);
 	}
 
+	/** Read evidence for the picture without waiting for settlements or mutating/revoking the ledger. */
+	async liveLaneReadiness(plan: RunPlan): Promise<LaneReadinessView | undefined> {
+		const own = this.#own;
+		if (own === undefined || own.record.plan !== plan) return undefined;
+		const needed = new Set<string>();
+		for (const lane of plan.lanes) for (const dependency of lane.dependsOn ?? []) needed.add(dependency.lane);
+		return needed.size === 0 ? undefined : this.#projectLaneReadiness(own, plan, needed);
+	}
+
 	/** The same read as `laneReadiness` without waiting for settlements: what the ledger holds at this moment. */
 	async #readLaneReadiness(own: OwnRun, plan: RunPlan, needed: ReadonlySet<string>): Promise<Map<string, LaneReadiness>> {
-		const view = new Map<string, LaneReadiness>();
 		this.#syncResults(own);
 		// A consumer reads answers only at their recorded cited bytes: an edited or deleted source reopens that answer
 		// (and, transitively, what already consumed it) in the record before any readiness is reported.
 		await this.#revokeUnlocatedAccepted(own, true);
-		if (this.#own !== own) return view;
+		if (this.#own !== own) return new Map();
+		return this.#projectLaneReadiness(own, plan, needed);
+	}
+
+	async #projectLaneReadiness(own: OwnRun, plan: RunPlan, needed: ReadonlySet<string>): Promise<Map<string, LaneReadiness>> {
+		const view = new Map<string, LaneReadiness>();
 		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
 		const coverage = new Map((this.#planLanes(own, agents) ?? []).map(lane => [lane.name, lane.state === "done"]));
 		const sharedTeam = own.config.isolation !== "isolated";
@@ -2112,17 +2125,18 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				own.settling.has(name) ||
 				[...own.attempts.values()].some(prepared => prepared.lane === name) ||
 				(handle !== undefined && agents.some(agent => agent.id === handle && agent.state === "running"));
-			const resultlessIntegrated = sharedTeam && lane.isolationReason === undefined
-				? settled
-				: this.deps.integration?.(own.sessionDir) !== undefined && isolated
-					? (await this.#currentFootprint(own, name, this.#readWindow())) !== undefined
-					: false;
+			const integrated = results.length > 0
+				? results.every(result => result.integrated)
+				: sharedTeam && lane.isolationReason === undefined
+					? settled
+					: this.deps.integration?.(own.sessionDir) !== undefined && isolated &&
+						(await this.#currentFootprint(own, name, this.#readWindow())) !== undefined;
 			view.set(name, {
 				results,
 				settled,
 				running,
 				// A legacy/resultless lane is integrated by the shared tree, or by a current receipt of its whole footprint.
-				integrated: results.length === 0 ? resultlessIntegrated : results.every(result => result.integrated),
+				integrated,
 				...(handle === undefined ? {} : { handle }),
 			});
 		}
@@ -5996,7 +6010,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			await writeRun(own.sessionDir, record);
 			await appendRunIndex(own.sessionDir, summarizeForIndex(record)).catch(() => undefined);
 			// The idle status line reads the last run from disk: report only once the final record is there.
-			if (ctx) this.#liveStatus(ctx, undefined);
+			if (ctx) this.#liveStatus(ctx, undefined, record);
 			const protect = await protectedResumeRunIds(own.sessionDir).catch(() => []);
 			await pruneRuns(own.sessionDir, RUN_KEEP, protect);
 			if (cleaned.length) markAgentsCleaned(cleaned, this.deps.now(), own.sessionDir);
@@ -6120,12 +6134,12 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/** The status line's live record; a hook that throws must not keep the run from ending. */
-	#liveStatus(ctx: ExtensionContext, run: RunRecord | undefined): void {
+	#liveStatus(ctx: ExtensionContext, run: RunRecord | undefined, finished?: RunRecord): void {
 		try {
 			const integration = run === undefined || this.#lastProjection?.runId !== run.runId
 				? undefined
 				: this.#lastProjection.projection;
-			this.deps.live?.(ctx, run, integration);
+			this.deps.live?.(ctx, run, integration, finished);
 		} catch {
 			// A convenience of the screen: no run decision reads what it shows.
 		}

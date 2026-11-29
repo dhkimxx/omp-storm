@@ -95,8 +95,11 @@ function expectSound(scene: Scene, cols: number, maxRows: number): void {
 		expect(label.cx + label.width).toBeLessThanOrEqual(cols);
 		expect(label.cy).toBeGreaterThanOrEqual(0);
 		expect(label.cy).toBeLessThan(scene.rows);
-		// Labels never run into the graph from either side.
-		if (label.side === "left") expect(label.cx + label.width).toBeLessThanOrEqual(scene.graph.cx0);
+		// Labels never run into the graph from either side; the folded summary is the exception, because its row has
+		// no lane lines in the graph area and its action counts may use that space.
+		const summaryRow = scene.rows - 1;
+		const summary = label.cy === summaryRow && label.cy > 0 && label.lane === -1;
+		if (label.side === "left" && !summary) expect(label.cx + label.width).toBeLessThanOrEqual(scene.graph.cx0);
 		if (label.side === "right") expect(label.cx).toBeGreaterThanOrEqual(scene.graph.cx1);
 	}
 	// A lane has a row of its own, or none; the rows are 1..n without holes.
@@ -199,7 +202,7 @@ describe("folding", () => {
 		return left === undefined || right === undefined ? undefined : { left: left.text, right: right.text };
 	}
 
-	test("40 lanes on 11 rows: the working lanes stay, finished ones fold first, then those not started", () => {
+	test("40 lanes on 11 rows: unresolved waits stay over work, finished and reserved fold first", () => {
 		const lanes = [
 			...Array.from({ length: 10 }, (_, i) => lane(`done-${i}`, [[i, "running"], [20 + i * 10, "accepted"]])),
 			...Array.from({ length: 6 }, (_, i) => lane(`work-${i}`, [[5 + i, i % 3 === 0 ? "running" : i % 3 === 1 ? "quiet" : "reviewing"]])),
@@ -211,15 +214,13 @@ describe("folding", () => {
 		expect(scene.rows).toBe(11);
 		const shown = names(scene);
 		expect(shown).toHaveLength(9);
-		for (let i = 0; i < 6; i++) expect(shown).toContain(`work-${i}`);
-		expect(shown.some((n) => n.startsWith("done-"))).toBe(false);
-		// The three free rows go to lanes that have not started, early in the plan (the latest-planned folds first).
-		const rest = shown.filter((n) => n.startsWith("later-"));
-		expect(rest).toHaveLength(3);
-		for (const n of rest) expect(Number(n.slice("later-".length))).toBeLessThan(12);
-		// The summary row names how many are folded: 10 + 21.
+		// An explicit dependency wait is an unresolved action state: it outranks work, however busy that work is.
+		expect(shown.every((n) => n.startsWith("later-") && n.endsWith("1") || n.endsWith("3") || n.endsWith("5") || n.endsWith("7") || n.endsWith("9"))).toBe(true);
+		expect(shown.some((n) => n.startsWith("work-") || n.startsWith("done-"))).toBe(false);
+		// The summary row names the folded total and keeps the waiting counts above finished work.
 		const summary = summaryOf(scene)!;
 		expect(summary.left).toContain("31");
+		expect(summary.left).toContain("대기");
 		// Folded lanes have no row and no lane strands.
 		scene.rowOf.forEach((row, i) => {
 			if (row > 0) return;
@@ -512,14 +513,17 @@ describe("labels", () => {
 		}
 	});
 
-	test("a lane without a label gets its whole column for the name; with a label the name is cut with an ellipsis", () => {
-		const name = "an-exceptionally-long-lane-name";
-		const scene = layout(snapshot(100, [lane(name, [[0, "running"]], { label: "" }), lane(name, [[0, "running"]], { label: "구현" })]), 100, 12);
+	test("a lane without a label gets its whole column for the name; with a label the name keeps a marked tail", () => {
+		const scene = layout(snapshot(100, [
+			lane("an-exceptionally-long-lane-name-aaa", [[0, "running"]], { label: "" }),
+			lane("another-exceptionally-long-lane-name-bbb", [[0, "running"]], { label: "구현" }),
+		]), 100, 12);
 		const bare = leftOf(scene, 0);
 		const labelled = leftOf(scene, 1);
-		expect(bare.text.trim().length).toBeGreaterThan(labelled.text.indexOf(" ") - 1);
+		expect(bare.split!).toBeGreaterThan(labelled.split!);
 		expect(labelled.text).toContain("…");
 		expect(labelled.text).toContain("구현");
+		expect(labelled.text.slice(0, labelled.split!)).not.toBe(bare.text.slice(0, bare.split!));
 	});
 
 	test("an escape sequence in a lane name cannot reach a label", () => {
@@ -552,6 +556,7 @@ describe("labels", () => {
 		const scene = layout(snapshot(100, [lane1]), 60, 12);
 		const right = rightOf(scene, 0);
 		expect(right.text).toContain("12/40");
+		expect(right.text).toBe("대기 12/40");
 		expect(right.cx + right.width).toBeLessThanOrEqual(60);
 	});
 
@@ -590,5 +595,203 @@ describe("labels", () => {
 				expect(wdOf(scene)).toBeGreaterThanOrEqual(60);
 			}
 		}
+	});
+});
+
+
+describe("identifiable names", () => {
+	function shownName(scene: Scene, laneIndex: number): string {
+		const label = scene.labels.find((l) => l.side === "left" && l.lane === laneIndex)!;
+		return label.text.slice(0, label.split).trimEnd();
+	}
+
+	test("14 long names that share a prefix render as 14 different strings, at every width", () => {
+		const lanes = Array.from({ length: 14 }, (_, i) =>
+			lane(`worker-run-shared-prefix-lane-${String(i).padStart(2, "0")}`, [[i, "running"]]),
+		);
+		for (const cols of [60, 80, 100, 200]) {
+			const scene = layout(snapshot(100, lanes), cols, 20);
+			const rendered = lanes.map((_, i) => { expect(scene.rowOf[i]).toBeGreaterThan(0); return shownName(scene, i); });
+			expect(new Set(rendered).size).toBe(14);
+			expect(rendered.some((name) => name.includes("…"))).toBe(true);
+			// A cut name keeps its tail: the digit that tells these workers apart survives every width.
+			for (const name of rendered) expect(name).toMatch(/[0-9]$/);
+		}
+	});
+
+	test("compact aliases keep their slots across reordering and cannot be claimed by a lane name", () => {
+		const first = lane("FirstBuild-LargeCommonVeryLongTail", [[0, "running"]], { slot: 25 });
+		const second = lane("SecondBuild-LargeCommonVeryLongTail", [[1, "running"]], { slot: 8 });
+		const literal = lane("#q", [[2, "running"]], { slot: 5 });
+		for (const lanes of [[first, second, literal], [literal, second, first]]) {
+			const scene = layout(snapshot(100, lanes), 60, 12);
+			expect(shownName(scene, lanes.indexOf(first))).toEndWith("#q");
+			expect(shownName(scene, lanes.indexOf(second))).toEndWith("#9");
+			expect(shownName(scene, lanes.indexOf(literal))).toBe("#6");
+		}
+	});
+
+	test("two combined graphemes are never split, and their rows keep their width", () => {
+		const combining = "e\u0301";
+		const lanes = [
+			lane(`${combining}alpha-long-shared-name`, [[0, "running"]], { label: "" }),
+			lane(`${combining}beta-long-shared-name`, [[1, "running"]], { label: "" }),
+		];
+		for (const cols of [60, 80, 100]) {
+			const scene = layout(snapshot(100, lanes), cols, 12);
+			for (let i = 0; i < lanes.length; i++) {
+				const label = scene.labels.find((l) => l.side === "left" && l.lane === i)!;
+				expect(label.width).toBe(textWidth(label.text));
+				// A cut never leaves a combining mark dangling at the cut.
+				expect(label.text.endsWith("\u0301")).toBe(false);
+				expect(label.cx + label.width).toBeLessThanOrEqual(scene.graph.cx0);
+			}
+			expect(shownName(scene, 0)).not.toBe(shownName(scene, 1));
+		}
+	});
+});
+
+describe("retained work", () => {
+	function rightOf(scene: Scene, laneIndex: number) {
+		return scene.labels.find((l) => l.side === "right" && l.lane === laneIndex)!;
+	}
+	function summaryOf(scene: Scene) {
+		const row = scene.rows - 1;
+		return scene.labels.find((l) => l.side === "left" && l.lane === -1 && l.cy === row && row > 0)!;
+	}
+
+	test("a folded lane whose acceptances were all kept draws no merge and counts as kept, not approved", () => {
+		const lanes = [
+			lane("kept", [[0, "running"], [50, "accepted"]], { retained: true }),
+			lane("busy", [[1, "running"]]),
+			lane("more", [[2, "running"]]),
+		];
+		const scene = layout(snapshot(100, lanes), 100, 3); // trunk + 1 lane + summary
+		expect(scene.rowOf[0]).toBe(-1);
+		expect(scene.marks.some((m) => m.kind === "accept" && m.lane === 0)).toBe(false);
+		expect(scene.strands.some((s) => s.kind === "join" && s.lane === 0)).toBe(false);
+		const summary = summaryOf(scene);
+		expect(summary.text).toContain("보존");
+		expect(summary.text).not.toContain("승인");
+	});
+
+	test("a mixed lane keeps a applied acceptance's merge and marks the retained part distinctly", () => {
+		const lanes = [
+			lane("mixed", [[0, "running"], [50, "accepted"]], {
+				pieces: [
+					{ id: "a", state: "accepted" },
+					{ id: "b", state: "accepted", retained: true },
+				],
+			}),
+		];
+		const scene = layout(snapshot(100, lanes), 100, 12);
+		expect(scene.marks.some((m) => m.kind === "accept" && m.lane === 0)).toBe(true);
+		expect(scene.strands.some((s) => s.kind === "join" && s.lane === 0)).toBe(true);
+		expect(rightOf(scene, 0).text).toContain("보존");
+	});
+
+	test("a kept lane's trunk band is not drawn either (no aurora entry without a merge)", () => {
+		const lanes = [lane("kept", [[0, "running"], [50, "accepted"]], { retained: true })];
+		const scene = layout(snapshot(100, lanes), 100, 12);
+		expect(scene.marks.some((m) => m.kind === "accept")).toBe(false);
+		expect(scene.strands.some((s) => s.kind === "join")).toBe(false);
+		expect(rightOf(scene, 0).text).toContain("보존");
+	});
+});
+
+describe("a genuine start", () => {
+	test("a reserved lane draws its prep stem but no start flash; a proven start flashes at its own moment", () => {
+		const lanes = [
+			lane("pending", [[0, "reserved"]]),
+			lane("proven", [[0, "reserved"], [30, "running"]], { startedAt: 30 * SECOND }),
+			lane("inferred", [[0, "reserved"], [40, "running"]]),
+		];
+		const scene = layout(snapshot(100, lanes), 100, 12);
+		const starts = scene.marks.filter((m) => m.kind === "start");
+		expect(starts.some((m) => m.lane === 0)).toBe(false);
+		expect(starts.find((m) => m.lane === 1)!.at).toBe(30 * SECOND);
+		expect(starts.find((m) => m.lane === 2)!.at).toBe(40 * SECOND);
+		// The reserved lane still has a stem: the slot is visible before the work starts.
+		expect(strandsOf(scene, 0, "stem")).toHaveLength(1);
+	});
+
+	test("a headless scripted lane that starts already running still flashes as before", () => {
+		const scene = layout(snapshot(100, [lane("fresh", [[5, "running"]])]), 100, 12);
+		expect(scene.marks.find((m) => m.kind === "start")!.at).toBe(5 * SECOND);
+	});
+});
+
+describe("a folded prerequisite", () => {
+	test("the waiting row names the folded producer in its role column", () => {
+		const lanes = [
+			lane("base", [[0, "running"]]),
+			lane("wait", [[0, "running"], [10, "waiting"]], { dependsOn: ["base"], waitingOn: ["base"] }),
+			lane("later", [[20, "running"]]),
+		];
+		const scene = layout(snapshot(100, lanes), 100, 3); // trunk + 1 lane + summary
+		expect(scene.rowOf[0]).toBe(-1);
+		expect(scene.rowOf[1]).toBeGreaterThan(0);
+		const label = scene.labels.find((l) => l.side === "left" && l.lane === 1)!;
+		expect(label.text).toContain("↳base");
+	});
+});
+
+describe("observation started late", () => {
+	const late = (extra: Partial<LaneSnapshot> = {}) =>
+		snapshot(100, [lane("reattached", [[0, "running"], [60, "unmet"], [80, "running"]])], { observedFrom: 70 * SECOND, ...extra });
+
+	test("history before observation is drawn as approximate, and its events are not shown", () => {
+		const scene = layout(late(), 100, 12);
+		expect(scene.marks.some((m) => m.kind === "unmet")).toBe(false);
+		const pre = strandsOf(scene, 0, "lane").find((s) => s.from === 0)!;
+		expect(pre.state).toBe("idle");
+		const right = scene.labels.find((l) => l.side === "right" && l.lane === 0)!;
+		expect(right.text.startsWith("≈")).toBe(true);
+	});
+
+	test("round ticks before observation are not drawn as if seen", () => {
+		const scene = layout(snapshot(100, [lane("a", [[80, "running"]])], { observedFrom: 70 * SECOND, rounds: [0, 50 * SECOND, 90 * SECOND] }), 100, 12);
+		expect(scene.marks.filter((m) => m.kind === "round").map((m) => m.at)).toEqual([90 * SECOND]);
+	});
+});
+
+describe("event collisions", () => {
+	test("many events that land on one cell keep the newest and count themselves on the row", () => {
+		const steps: (readonly [number, LaneState])[] = [[0, "running"]];
+		for (let i = 0; i < 30; i++) {
+			steps.push([100 + i * 0.05, "unmet"], [100 + i * 0.05 + 0.02, "running"]);
+		}
+		steps.push([140, "running"]);
+		const scene = layout(snapshot(200, [lane("noisy", steps)]), 60, 12);
+		const right = scene.labels.find((l) => l.side === "right" && l.lane === 0)!;
+		expect(right.text).toMatch(/×[0-9]+/);
+		const shown = Number(/×([0-9]+)/.exec(right.text)![1]);
+		expect(shown).toBeGreaterThan(1);
+		expect(scene.marks.filter((m) => m.kind === "unmet").length).toBeLessThan(30);
+	});
+});
+
+describe("the folded summary's counters", () => {
+	test("action states and their numbers survive folding, above the decorative counts", () => {
+		const lanes = [
+			lane("b1", [[0, "running"], [10, "blocked"]]),
+			lane("b2", [[0, "running"], [10, "blocked"]]),
+			lane("b3", [[0, "running"], [10, "blocked"]]),
+			lane("b4", [[0, "running"], [10, "blocked"]]),
+			lane("r1", [[0, "running"], [10, "refused"]]),
+			lane("u1", [[0, "running"], [10, "unmet"]]),
+			lane("w1", [[0, "waiting"]]),
+			lane("k1", [[0, "running"], [10, "accepted"]], { retained: true }),
+			lane("ok1", [[0, "running"], [10, "accepted"]]),
+			...Array.from({ length: 8 }, (_, i) => lane(`run-${i}`, [[20 + i, "running"]])),
+		];
+		const scene = layout(snapshot(100, lanes), 100, 4);
+		const summary = scene.labels.find((l) => l.side === "left" && l.lane === -1 && l.cy === scene.rows - 1)!;
+		for (const word of ["막힘", "거부", "미충족", "대기", "보존"]) expect(summary.text).toContain(word);
+		expect(summary.text).toMatch(/막힘\s*2/);
+		expect(summary.text).toMatch(/거부\s*1/);
+		expect(summary.text).toMatch(/미충족\s*1/);
+		expect(summary.text).toMatch(/보존\s*1/);
+		expect(summary.cx + summary.width).toBeLessThanOrEqual(scene.cols);
 	});
 });

@@ -24,11 +24,18 @@ export function rain(fx: Fx, routes: readonly Route[]): void {
 	// Most of the drops go where there is room: ahead of the heads. The rest try their luck among the lines.
 	const spray = Math.min(170, Math.round(running.length * (ahead / 4)));
 	const shower = Math.min(40, Math.round(running.length * (Math.max(0, headX - x0) / 24)));
-	for (let j = 0; j < spray; j++) drop(fx, running, j, headX, headX + ahead);
-	for (let j = 0; j < shower; j++) drop(fx, running, 1000 + j, x0, headX);
+	// A row that belongs to a lane which is not running is status, not weather: no drop may fall there. A streak
+	// tinted by a distant lane would otherwise read as that stopped lane's output.
+	const held = new Set<number>();
+	for (const route of routes) {
+		const row = fx.scene.rowOf[route.lane] ?? -1;
+		if (row > 0 && route.last !== "running") held.add(row);
+	}
+	for (let j = 0; j < spray; j++) drop(fx, running, j, headX, headX + ahead, held);
+	for (let j = 0; j < shower; j++) drop(fx, running, 1000 + j, x0, headX, held);
 }
 
-function drop(fx: Fx, running: readonly Route[], j: number, xa: number, xb: number): void {
+function drop(fx: Fx, running: readonly Route[], j: number, xa: number, xb: number, held: ReadonlySet<number>): void {
 	const height = fx.height;
 	const range = Math.max(1, xb - xa);
 	const fall = 14 + 22 * hash(j + 40);
@@ -38,6 +45,7 @@ function drop(fx: Fx, running: readonly Route[], j: number, xa: number, xb: numb
 		const dx = Math.round(slantX - k * 0.5);
 		const dy = Math.round(along - k);
 		if (dx < 0 || dy < 4 || dx >= fx.width || dy >= height) continue;
+		if (held.has(dy >> 2)) continue;
 		if (fx.busy[(dy >> 2) * fx.canvas.cw + (dx >> 1)] === 1) continue;
 		const spent = dx > fx.scene.headX ? clamp(1.6 * (1 - (dx - fx.scene.headX) / REACH)) : 1;
 		// The leading dot is white-hot, the tail the lane's own hue.

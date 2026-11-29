@@ -100,12 +100,20 @@ export interface TerminalFacts {
 	images: "kitty" | "sixel" | "iterm" | null;
 	multiplexer: "tmux" | "zellij" | "screen" | null;
 	truecolor: boolean;
+	colors?: 16 | 256 | 16_777_216;
+	cell?: { readonly w: number; readonly h: number };
 	/** Kitty draws images as placeholder cells. */
 	placeholders: boolean;
 }
 
 type SessionModule = {
-	terminalCapabilities(): { images: TerminalFacts["images"]; multiplexer: TerminalFacts["multiplexer"]; truecolor: boolean };
+	terminalCapabilities(): {
+		images: TerminalFacts["images"];
+		multiplexer: TerminalFacts["multiplexer"];
+		truecolor: boolean;
+		colors?: TerminalFacts["colors"];
+		cell?: TerminalFacts["cell"] | null;
+	};
 	terminalIdentity(): { id: string };
 };
 type KittyModule = { kittyPlaceholdersSupported(terminal: string, env: Readonly<Record<string, string | undefined>>): boolean };
@@ -138,6 +146,8 @@ export function terminalFacts(): TerminalFacts | undefined {
 			images: caps.images,
 			multiplexer: caps.multiplexer,
 			truecolor: caps.truecolor,
+			...(caps.colors === undefined ? {} : { colors: caps.colors }),
+			...(caps.cell == null ? {} : { cell: caps.cell }),
 			placeholders: caps.images === "kitty" && terminalModules.kitty.kittyPlaceholdersSupported(id, process.env),
 		};
 	} catch {

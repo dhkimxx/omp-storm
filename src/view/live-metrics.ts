@@ -8,11 +8,11 @@ import type { InfoTone, RunRecord } from "../types.ts";
 import { RUN_APPEARANCE, type RunPhase } from "./appearance.ts";
 import { RETAINED_ACCEPTED, RETAINED_LABEL } from "./results.ts";
 
-export type LiveMetricKey = "results" | "round" | "workers" | "cost" | "time";
+export type LiveMetricKey = "results" | "round" | "workers" | "cost" | "time" | "hub";
 export type LiveMetricIcon = "icon.goal" | "icon.loop" | "icon.agents" | "icon.cost" | "icon.time";
 export type LiveMetricTone = InfoTone | "dim";
 /** Spend only: the run crossed the approved warning line, or the approved hard limit. */
-export type LiveSpendState = "warn" | "over";
+export type LiveSpendState = "warn" | "limit" | "over";
 
 /** One whole way to show a chip's value; the layout may pick a shorter form, never a clipped fragment. */
 export interface LiveMetricForm {
@@ -23,30 +23,33 @@ export interface LiveMetricForm {
 
 export interface LiveMetricChip {
 	readonly key: LiveMetricKey;
-	readonly icon: LiveMetricIcon;
+	readonly icon?: LiveMetricIcon;
 	/** Longest first. */
 	readonly forms: readonly LiveMetricForm[];
 	/** One accessible sentence for native aria, independent of the form the layout chose. */
 	readonly aria: string;
 	readonly tone: LiveMetricTone;
+	/** Keep an actionable state before optional telemetry and long titles. */
+	readonly urgent?: true;
 	readonly state?: LiveSpendState;
 }
 
 export interface LiveMetricFacts {
 	readonly phase: { readonly label: string; readonly tone: LiveMetricTone };
-	/** In priority order: result progress first, then phase counters, optional spend, and elapsed last. */
+	/** Display order; the layout may skip optional chips to preserve actionable ones. */
 	readonly chips: readonly LiveMetricChip[];
 	/** The values the widget dedupes updates on; animation ticks never rebuild it. */
 	readonly key: string;
 }
 
-export const LIVE_STATE_LABEL: Record<LiveSpendState, string> = { warn: "경고", over: "초과" };
+export const LIVE_STATE_LABEL: Record<LiveSpendState, string> = { warn: "경고", limit: "한도 도달", over: "초과" };
 
-/** At or past the warning threshold, or over the hard run budget: mirrors render.ts `spendTone`, adds no policy. */
+/** The ledger closes spending at equality, not on the next billed request. */
 function spendState(run: RunRecord): LiveSpendState | undefined {
 	const budget = run.budget;
 	if (!budget || !Number.isFinite(run.costUsd) || !Number.isFinite(budget.perRunUsd) || budget.perRunUsd <= 0) return undefined;
 	if (run.costUsd > budget.perRunUsd) return "over";
+	if (run.costUsd === budget.perRunUsd) return "limit";
 	const warnAt = budget.warnAtUsd;
 	if (warnAt != null && Number.isFinite(warnAt) && warnAt > 0 && run.costUsd >= warnAt) return "warn";
 	return undefined;
@@ -97,7 +100,9 @@ function resultChip(facts: ResultFacts): LiveMetricChip | undefined {
 	const counts = progress.counts;
 	const label = progress.focus?.label ?? "결과";
 	const focusState = progress.focus?.state;
-	const state = progress.focus?.excluded === true ? "사용자 제외" : (progress.focus?.stateLabel ?? "결과");
+	const action = counts.blocked > 0 ? `차단 ${counts.blocked}` : counts.exhausted > 0 ? `재시도 소진 ${counts.exhausted}` :
+		counts.unmet > 0 ? (counts.unmet > 1 ? `미충족 ${counts.unmet}` : "미충족") : "";
+	const state = action || (progress.focus?.excluded === true ? "사용자 제외" : (progress.focus?.stateLabel ?? "결과"));
 	const excluded = counts.excluded === 0 ? "" : ` · 제외 ${counts.excluded}`;
 	const mixed = facts.outOfPlan === 0 ? "" : ` · ${OUT_OF_PLAN_LABEL} ${facts.outOfPlan}`;
 	// Row 1: retained artifact acceptance is not tree work; the count carries that word instead of a bare `이행`.
@@ -112,27 +117,22 @@ function resultChip(facts: ResultFacts): LiveMetricChip | undefined {
 			? ` · ${INTEGRATION_CANDIDATES} ${Math.max(0, Math.floor(facts.integration.candidates ?? 0))}`
 			: "";
 	const full = (focusState === "accepted" ? ` ${progressText}${excluded}` : ` ${state} · ${progressText}${excluded}`) + mixed + integrationPart;
+	const compactCount = retainedOnly ? retainedCount : plainCount;
+	const compactState = state === "수용" || focusState === "accepted" ? "" : ` ${state}`;
 	const forms: LiveMetricForm[] =
 		counts.inScope > 0
-			? retainedOnly
-				? [
-						{ value: label, suffix: full },
-						{ value: retainedCount, suffix: `${excluded}${mixed}` },
-						{ value: retainedCount },
-					]
-				: [
-						{ value: label, suffix: full },
-						{ value: plainCount, suffix: ` ${state}${retainedPart}${excluded}${mixed}` },
-						facts.retained.count > 0
-							? { value: plainCount, suffix: `${RETAINED_LABEL} ${facts.retained.count}` }
-							: { value: plainCount },
-					]
+			? [
+					{ value: label, suffix: full },
+					{ value: compactCount, suffix: `${compactState}${retainedPart}${excluded}${mixed}` },
+					// Do not make a blocked or retained result look like an ordinary progress fraction.
+					{ value: compactCount, suffix: `${action === "" ? "" : ` ${action}`}${retainedPart}` },
+				]
 			: [
 					{ value: label, suffix: ` 사용자 제외 ${counts.excluded}${mixed}` },
 					{ value: `제외 ${counts.excluded}` },
 				];
 	const tone: LiveMetricTone = progress.tone === "muted" ? "dim" : progress.tone;
-	return { key: "results", icon: "icon.goal", forms, aria: progress.aria, tone };
+	return { key: "results", icon: "icon.goal", forms, aria: progress.aria, tone, ...(action === "" ? {} : { urgent: true }) };
 }
 
 function roundChip(run: RunRecord): LiveMetricChip {
@@ -167,19 +167,26 @@ function costChip(run: RunRecord): LiveMetricChip {
 	const budget = run.budget;
 	const limit = budget && Number.isFinite(budget.perRunUsd) && budget.perRunUsd > 0 ? formatUsd(budget.perRunUsd) : undefined;
 	const spent = Number.isFinite(run.costUsd) ? formatUsd(run.costUsd) : "$?";
-	const full = `${spent}${limit ? `/${limit}` : ""}`;
-	const compact = limit ? `${money(run.costUsd, 2)}/${limit}` : money(run.costUsd, 2);
-	const minimal = money(run.costUsd, 2);
-	const forms = limit ? [{ value: full }, { value: compact }, { value: minimal }] : [{ value: full }, { value: minimal }];
-	const tone: LiveMetricTone = state === "over" ? "error" : state === "warn" ? "warning" : "accent";
-	const stateText = state === undefined ? "" : `, 예산 ${LIVE_STATE_LABEL[state]}`;
+	const floor = run.spend?.lowerBound === true ? " (하한)" : "";
+	const action = state === "limit" || state === "over" ? (budget?.onExceed === "stop" ? " · 종료 중" : " · 새 배치 차단") : "";
+	const full = `${spent}${floor}${limit ? `/${limit}` : ""}`;
+	const minimal = `${money(run.costUsd, 2)}${floor}`;
+	const compact = limit ? `${minimal}/${limit}` : minimal;
+	const forms: LiveMetricForm[] = [
+		{ value: full, suffix: action },
+		{ value: compact, suffix: action },
+		{ value: minimal, suffix: action },
+		...(action === "" ? [] : [{ value: minimal }]),
+	];
+	const tone: LiveMetricTone = state === "limit" || state === "over" ? "error" : state === "warn" ? "warning" : "accent";
+	const stateText = state === undefined ? "" : `, 예산 ${LIVE_STATE_LABEL[state]}${action}`;
 	return {
 		key: "cost",
 		icon: "icon.cost",
 		forms,
-		aria: `비용 ${spent}${limit ? ` / 예산 ${limit}` : ""}${stateText}`,
+		aria: `비용 ${spent}${floor}${limit ? ` / 예산 ${limit}` : ""}${stateText}`,
 		tone,
-		...(state === undefined ? {} : { state }),
+		...(state === undefined ? {} : { state, urgent: true }),
 	};
 }
 
@@ -197,13 +204,26 @@ function timeChip(run: RunRecord, now: number): LiveMetricChip {
 }
 
 /** Shape the snapshot once per controller update; the same facts feed ANSI and native output. */
-export function liveMetricFacts(run: RunRecord, phase: RunPhase, now: number, options: ResultFactOptions = {}): LiveMetricFacts {
+export function liveMetricFacts(
+	run: RunRecord,
+	phase: RunPhase,
+	now: number,
+	options: ResultFactOptions & { hubHint?: string } = {},
+): LiveMetricFacts {
 	const look = RUN_APPEARANCE[phase];
 	const facts = resultFacts(run, options);
 	const results = resultChip(facts);
 	const chips = [results, roundChip(run), workersChip(run), costChip(run), timeChip(run, now)].filter(
 		(chip): chip is LiveMetricChip => chip !== undefined,
 	);
+	if (options.hubHint !== undefined) {
+		chips.push({
+			key: "hub",
+			forms: options.hubHint === "/storm agents" ? [{ value: options.hubHint }] : [{ value: options.hubHint }, { value: "/storm agents" }],
+			aria: options.hubHint === "/storm agents" ? "전체 레인 이름은 /storm agents" : "전체 레인 이름과 워커는 /storm agents, 워커와 대화는 /hub",
+			tone: "dim",
+		});
+	}
 	return {
 		phase: { label: look.label, tone: look.tone },
 		chips,

@@ -231,7 +231,7 @@ import {
 
 import type { AdmissionKey, FrozenIntegrationAdmission, FrozenScope, IntegrationAdmissionPort, IntegrationCandidateId, IntegrationTarget, NativeSlotLease, ObservationIdentity, SpaceIdentity } from "./runtime/integration-admission.ts";
 import type { ByteWindow, IntegrationDeltaPort } from "./runtime/integration-delta.ts";
-import type { CandidateQuery, IntegrationAttemptPort, IntegrationControllerPort, IntegrationSelectionReply, IntegrationViewPort } from "./runtime/integration-controller-port.ts";
+import type { CandidateProjection, CandidateQuery, IntegrationAttemptPort, IntegrationControllerPort, IntegrationSelectionReply, IntegrationViewPort } from "./runtime/integration-controller-port.ts";
 import type { IntegrationCapturePort, ManagedCaptureEnd } from "./runtime/integration-capture.ts";
 import { IntegrationAdmissionStore, integrationCandidateId } from "./runtime/integration-artifacts.ts";
 import { GitDelta, spawnGit } from "./runtime/integration-git.ts";
@@ -983,13 +983,61 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	const openWaits = new Map<string, { runId: string; key: string }>();
 	/** The decisions this conversation's current user request already asked; keys only, never answers. */
 	const decisions = new DecisionRequests();
+	interface LiveProof {
+		readonly key: string;
+		readonly epoch: number;
+		ctx: ExtensionContext;
+		run: RunRecord;
+		phase: RunPhase;
+		integration: CandidateProjection | undefined;
+		started: boolean;
+		view?: LaneReadinessView;
+	}
+	let desiredProof: LiveProof | undefined;
+	let readingProof = false;
+	const readLiveProof = (): void => {
+		const request = desiredProof;
+		if (readingProof || request === undefined || request.started || request.run.plan === undefined) return;
+		request.started = true;
+		readingProof = true;
+		void runs.liveLaneReadiness(request.run.plan).then(view => {
+			if (view === undefined || desiredProof !== request || !liveStatus.isCurrent(request.epoch) || runs.runId() !== request.run.runId) return;
+			request.view = view;
+			liveStatus.show(request.ctx, request.run, request.phase, request.integration, { readiness: view });
+		}).catch(() => {
+			// No prerequisite proof: the view stays conservative; worker admission still checks it independently.
+		}).finally(() => {
+			readingProof = false;
+			if (desiredProof !== request) readLiveProof();
+		});
+	};
+
 	/**
 	 * One live run: the editor widget in a true TUI, the plain status line everywhere else. The phase is view-only
 	 * evidence from the controller; `working` is the safe default for a host that cannot say.
 	 */
-	const showRunStatus = (ctx: ExtensionContext, run: RunRecord, phase: RunPhase = "working"): void => {
-		// The director's own path edit is view-only evidence like the phase (the lane view's owl re-grips its piece).
-		if (liveStatus.show(ctx, run, phase, undefined, { directorEditing: runs.directorEditing() })) return;
+	const showRunStatus = (ctx: ExtensionContext, run: RunRecord, phase: RunPhase = "working", integration?: CandidateProjection): void => {
+		const directorEditing = runs.directorEditing();
+		const epoch = liveStatus.epoch();
+		if (isLiveTui(ctx) && phase !== "stopping" && !directorEditing && !laneViewOff.has(mainSessionId(ctx) ?? "") &&
+			run.plan?.lanes.some(lane => (lane.dependsOn?.length ?? 0) > 0)) {
+			// Status flushes also report cost and activity; only changes to prerequisite evidence need a location read.
+			const key = JSON.stringify([
+				run.runId,
+				run.results?.map(row => [row.id, row.state, row.contentVersion, row.attemptId, row.identity, row.origin, row.scope]),
+				run.agents?.map(agent => [agent.id, agent.state, agent.lastWorkFailed]),
+				run.spawns?.map(spawn => [spawn.spawnKey, spawn.lane, spawn.outcome]),
+				run.jobs?.map(job => [job.lane, job.status, job.finishedAt]),
+			]);
+			if (desiredProof?.key === key && desiredProof.epoch === epoch && desiredProof.run.plan === run.plan) {
+				Object.assign(desiredProof, { ctx, run, phase, integration });
+			} else desiredProof = { key, epoch, ctx, run, phase, integration, started: false };
+		} else desiredProof = undefined;
+		const readiness = desiredProof?.view;
+		if (liveStatus.show(ctx, run, phase, integration, { directorEditing, ...(readiness === undefined ? {} : { readiness }) })) {
+			readLiveProof();
+			return;
+		}
 		if (!ctx.hasUI) return;
 		const look = RUN_APPEARANCE[phase];
 		const label = isLiveTui(ctx) ? ctx.ui.theme.fg(look.tone, look.label) : look.label;
@@ -1746,10 +1794,10 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			const view = await policiesForPlan(plan, state.config.config, state.shadows, ledger.root, false);
 			return view.ok ? view : undefined;
 		},
-		live: (ctx, run) => {
+		live: (ctx, run, integration, finished) => {
 			if (run) {
 				liveRunId = run.runId;
-				showRunStatus(ctx, run, runs.phase());
+				showRunStatus(ctx, run, runs.phase(), integration);
 				if (announcedResultPlan !== run.runId && run.plan !== undefined) {
 					const labels = plannedResultLabels(run);
 					if (labels.length > 0) {
@@ -1763,6 +1811,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			}
 			const ended = liveRunId;
 			liveRunId = undefined;
+			desiredProof = undefined;
 			announcedResultPlan = undefined;
 			if (ended !== undefined) {
 				managedGrants.delete(ended);
@@ -1777,10 +1826,13 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				dropUserTurns(ended);
 			}
 			if (integrationClosing) disposeIntegration();
-			liveStatus.clear();
 			// Finalization already dropped the controller's keys; the session's records only existed to close them.
 			openWaits.clear();
-			void syncSession(ctx).catch(() => undefined);
+			const idle = () => { void syncSession(ctx).catch(() => undefined); };
+			if (finished === undefined) {
+				liveStatus.clear();
+				idle();
+			} else liveStatus.finish(ctx, finished, idle);
 		},
 	});
 
@@ -2047,6 +2099,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			now: Date.now,
 			activeRun: () => runs.active(),
 			activePhase: () => runs.phase(),
+			activeLanes: runId => liveStatus.laneTracks(runId),
 			autoModeProblem: () => modeProblem(ctx),
 			autoEnabled: () => autoSnapshot(env.sessionId).enabled,
 			agents: () => {
@@ -2416,6 +2469,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		const lanesAtEntry = runs.runLanes();
 		const capturedLanes = lanesAtEntry !== undefined && lanesAtEntry.runId === capturedRunId ? lanesAtEntry : undefined;
 		const placement = event.spawnKey === undefined ? undefined : capturedLanes?.placementOf(event.spawnKey);
+		const placed = ctx.agent.kind === "main" && event.spawnKey !== undefined ? capturedLanes?.deliveryPlacement(event.spawnKey) : undefined;
+		const refusedLane = placed?.admitted === false ? placed.lane : undefined;
 		const decisionToken = Symbol("spawn-decision");
 		let ownAuthority: AgentAuthority | undefined;
 		let preparedNative: {
@@ -2482,9 +2537,11 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		const stillOwn = (): boolean =>
 			ctx.agent.kind !== "main" || (generation === sessionGeneration && mainSessionId(ctx) === mainId);
 		const autoOn = auto?.enabled === true;
+		const refusalRecord = (record: SpawnRecord): SpawnRecord =>
+			refusedLane === undefined || record.lane !== undefined ? record : { ...record, lane: refusedLane };
 		const ledgerBlock = (reason: string, run: LedgerRun, now: number, code: SpawnBlockCode = "internal"): SpawnDecision => {
 			const block = { code, reason };
-			if (getLedgerRun(run.runId) === run) noteRunSpawn(run.runId, blockedSpawn(event, block, now));
+			if (getLedgerRun(run.runId) === run) noteRunSpawn(run.runId, refusalRecord(blockedSpawn(event, block, now)));
 			return { block: true, reason: blockText(block) };
 		};
 		// A controller run whose ledger disappeared is a scope we cannot admit into.
@@ -2521,7 +2578,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			if (capturedRunId !== undefined && (run === undefined || run.closing)) return closed();
 			if (capturedRunId === runs.runId()) {
 				const gate = runs.jobGate();
-				if (gate !== undefined) return { block: true, reason: gate };
+				if (gate !== undefined) return run === undefined ? { block: true, reason: gate } : ledgerBlock(gate, run, Date.now());
 			}
 			if (ctx.agent.kind === "main" && auto?.enabled === true && runs.runId() === undefined) {
 				return { block: true, reason: autoRefusal(auto?.problem, AUTO_SPAWN_REASON) };
@@ -2598,7 +2655,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				if (timedOut) return closed();
 				if (!allowed) {
 					await noteTrialDecision(state, record, now);
-					if (record && current) noteRunSpawn(current.runId, record);
+					if (record && current) noteRunSpawn(current.runId, refusalRecord(record));
 					return outcome.decision;
 				}
 				if (timedOut) return closed();
@@ -2926,7 +2983,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			onBlock: block => {
 				// Only the run captured at entry may receive the blocked record: never a fresh run in the same tree.
 				const run = getLedgerRun(capturedRunId);
-				if (run) noteRunSpawn(run.runId, blockedSpawn(event, block, Date.now()));
+				if (run) noteRunSpawn(run.runId, refusalRecord(blockedSpawn(event, block, Date.now())));
 			},
 		}).finally(limit.cancel).then(async routed => {
 			let decision = routed;
@@ -6170,7 +6227,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			showRunStatus(ctx, started, runs.phase());
 			return;
 		}
-		liveStatus.clear();
+		if (!liveStatus.settleIdle()) return;
 		const consent = auto ?? { enabled: false, problem: undefined };
 		ctx.ui.setStatus("storm", idleStatusText(ctx, state, resumable, consent));
 	};

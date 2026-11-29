@@ -128,6 +128,44 @@ describe("labels in the picture", () => {
 		}
 	});
 
+	test("a crowded run keeps the graph at 89/90/100 columns instead of letting the stage shrink it", () => {
+		const lanes = Array.from({ length: 14 }, (_, i) =>
+			lane(`worker-shared-prefix-${String(i).padStart(2, "0")}`, [[i, "running"]]));
+		const snap = snapshot(300, lanes);
+		const still = options({ motion: false });
+		for (const cols of [89, 90, 100]) {
+			// No stage: the graph has the whole width, and its rows are exactly that wide.
+			expect(laneViewParts(copy(snap), cols, 0, still)).toBeUndefined();
+			expect(laneViewFrame(copy(snap), cols, 0, still)).toEqual(laneFrame(copy(snap), cols, 0, still));
+			for (const row of laneFrame(copy(snap), cols, 0, still)) expect(visibleWidth(row)).toBe(cols);
+		}
+		// Wide enough for the stage, the graph keeps a full semantic width; the image tier needs one more column.
+		const wide = laneViewParts(copy(snap), 112, 0, still, "t2")!;
+		expect(wide.stageCols).toBeGreaterThanOrEqual(28);
+		expect(wide.graphCols).toBeGreaterThanOrEqual(76);
+		expect(laneViewParts(copy(snap), 112, 0, still, "t1")).toBeUndefined();
+	});
+
+	test("14 shared-prefix names stay different in the actual rows", () => {
+		const lanes = Array.from({ length: 14 }, (_, i) =>
+			lane(`worker-shared-prefix-${String(i).padStart(2, "0")}`, [[i, "running"]]));
+		for (const cols of [60, 89]) {
+			const rows = laneFrame(snapshot(300, lanes), cols, 0, options({ motion: false })).map(plain);
+			const shown = rows.slice(1, 11).map((row) => row.slice(0, 10));
+			expect(new Set(shown).size).toBe(shown.length);
+			expect(shown.some((text) => text.includes("…"))).toBe(true);
+		}
+	});
+
+	test("the stage needs the dock's rows: 17 rows stays graph-only, 18 can stage", () => {
+		const snap = mixed(6);
+		expect(laneViewParts(copy(snap), 120, 0, options({ maxRows: 4 }))).toBeUndefined();
+		const parts = laneViewParts(copy(snap), 120, 0, options({ maxRows: 5 }), "t2")!;
+		expect(parts.rows).toBe(5);
+		expect(parts.stageCols).toBeGreaterThanOrEqual(28);
+		for (const row of parts.graph) expect(visibleWidth(row)).toBe(parts.graphCols);
+	});
+
 	test("Korean names and role words keep every column in place", () => {
 		const lanes = [
 			lane("첫번째 레인", [[0, "running"]], { label: "탐색" }),

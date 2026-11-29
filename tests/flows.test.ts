@@ -1303,12 +1303,20 @@ describe("status and agents", () => {
 		expect(text.indexOf("- 다음:")).toBeLessThan(text.indexOf("### 팀 설정"));
 	});
 
-	test("agentsFlow gives the user compact agent details without opening a choice", async () => {
+	test("agentsFlow shows the active graph lane beside its worker without opening a choice", async () => {
 		await approve(TEAM);
 		const f = scriptedUi();
-		await agentsFlow({ ...env, agents: () => [agent] }, f.ui);
+		const active = runRecord({ runId: "run-20261120-093000-bcde", status: "running" });
+		await agentsFlow({
+			...env,
+			activeRun: () => active,
+			agents: () => [{ ...agent, runId: active.runId }],
+			activeLanes: runId => runId !== active.runId ? undefined : [
+				{ name: "FullLaneName", label: "조사", slot: 8, agent: agent.id, dependsOn: [], spans: [{ from: 0, state: "running" }] },
+			],
+		}, f.ui);
 		expect(f.reports).toHaveLength(1);
-		expect(f.reports[0]?.markdown).toContain("agent-one");
+		expect(f.reports[0]?.markdown).toContain("agent-one · #9 레인 FullLaneName");
 		expect(f.reports[0]?.markdown).not.toContain("|");
 		expect(f.selects).toEqual([]);
 	});

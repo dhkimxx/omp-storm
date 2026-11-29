@@ -372,6 +372,20 @@ describe("renderAgentReport", () => {
 		expect(lines.join("\n")).not.toContain("\u001b");
 	});
 
+	test("the current graph alias finds its actual worker, and a lane that never got a worker is still named", () => {
+		const rows = agentRows([entry({ id: "old-Lane-1", runId: "old", lane: "old lane" }), entry({ id: "run-Lane-9", runId: "run" })]);
+		const md = renderAgentReport(rows, NOW, [], true, {
+			runId: "run",
+			lanes: [
+				{ name: "BuildLongPrefixFirstModel", slot: 35, agent: "run-Lane-9", label: "구현", dependsOn: [], spans: [{ from: 0, state: "running" }] },
+				{ name: "BuildLongPrefixSecondModel", slot: 18, label: "구현", dependsOn: [], spans: [{ from: 0, state: "refused" }] },
+			],
+		});
+		expect(md).toContain("- run-Lane-9 · #10 레인 BuildLongPrefixFirstModel");
+		expect(md).toContain("- #j 레인 BuildLongPrefixSecondModel · 배치된 워커 없음");
+		expect(md).not.toContain("old-Lane-1 · #");
+	});
+
 	test("no agents: the same single line as the table, quietly", () => {
 		const { md, info } = report([]);
 		expect(md).toBe(renderAgentRows([], NOW));

@@ -1,7 +1,8 @@
 /**
- * The stage as pixels, for the T1 image and the T2 half-block cells: one opaque frame composited from the scene (the image spike, `docs/spikes.md` S0:
- * one image per frame), in the stage's own night (or day) colour. Scene coordinates are braille dots (2 by 4 per cell);
- * T1 has 9x18 pixels per cell (4.5 per dot), T2 one pixel per half cell (0.5 per dot).
+ * The stage as pixels. T1 is one opaque frame composited from the scene's baked art (the image spike, `docs/spikes.md`
+ * S0: one image per frame), in the stage's own night (or day) colour. T2 is the terminal's own hand-authored art:
+ * `terminal-art.ts` silhouettes sampled onto half-block pixels, not a filter of the T1 sheets. Scene coordinates are
+ * braille dots (2 by 4 per cell); T1 has 9x18 pixels per cell (4.5 per dot), T2 one pixel per half cell (0.5 per dot).
  *
  * Colour follows the lane view's energy rule: the art is grey plus alpha, its brightness is energy, and energy takes
  * the individual's colour from the background up to the full colour and on toward the flash. An `accent` layer is
@@ -15,6 +16,23 @@ import { sequenceId, type StageAssets, type StageFrame, T1_CELL_PX } from "./ass
 import type { Species } from "./cast.ts";
 import { lightActorEnergy, stageAmber } from "./palette.ts";
 import type { StageChange, StageIndividual, StageScene } from "./scene.ts";
+import {
+	actorMask,
+	backgroundDots,
+	birdMask,
+	clusterLooks,
+	CLUSTER_SPOTS,
+	dotClass,
+	fallbackMask,
+	groundDots,
+	markAt,
+	markOf,
+	pieceLookOf,
+	pieceMask,
+	stateMark,
+	type DotClass,
+	type DotMask,
+} from "./terminal-art.ts";
 
 /** Each species' world is drawn in one dim colour of the director's ice-blue family. */
 const BACKGROUND_HUE: Readonly<Record<Species, number>> = { octopus: 225, bee: 205, ant: 238, orca: 212, owl: 255, starling: 218 };
@@ -240,14 +258,11 @@ class Pixels {
 }
 
 const COVERAGE = Float64Array.from({ length: 256 }, (_, i) => i / 255);
-/** At half-cell resolution the baked box filter averages thin ink with empty space. Recover some of that coverage. */
-const LIGHT_HALF_COVERAGE = COVERAGE.map(a => a * (2 - a));
 
 /** Draws one sprite frame tinted by `colour`; `rim` paints the edge (blocked); `flip` mirrors it left to right. */
 function sprite(px: Pixels, frame: StageFrame, x0: number, y0: number, colour: Rgb, energy: number, alpha: number, rim: Rgb | undefined, flip = false): void {
 	const { w, h, rgba } = frame;
 	const table = px.table(colour, true);
-	const coverage = !px.tint.dark && frame.tier === "t2" ? LIGHT_HALF_COVERAGE : COVERAGE;
 	const scale = energy / 255;
 	const at = (x: number, y: number): number => (x < 0 || y < 0 || x >= w || y >= h ? 0 : rgba[(y * w + x) * 4 + 3]!);
 	for (let y = 0; y < h; y++) {
@@ -257,7 +272,7 @@ function sprite(px: Pixels, frame: StageFrame, x0: number, y0: number, colour: R
 			if (a === 0) continue;
 			const edge = rim !== undefined && (at(x - 1, y) < 64 || at(x + 1, y) < 64 || at(x, y - 1) < 64 || at(x, y + 1) < 64);
 			const rgb = edge ? rim! : shadeIn(table, rgba[i]! * scale);
-			px.put(x0 + (flip ? w - 1 - x : x), y0 + y, rgb, coverage[a]! * alpha);
+			px.put(x0 + (flip ? w - 1 - x : x), y0 + y, rgb, COVERAGE[a]! * alpha);
 		}
 	}
 }
@@ -284,8 +299,17 @@ export interface RasterInput {
 	assets: StageAssets;
 }
 
+export interface RasterPicture {
+	w: number;
+	h: number;
+	rgb: Uint8Array;
+	/** T2 always draws its terminal art; T1 says whether the scene had a director sprite to draw at all. */
+	artAvailable: boolean;
+}
+
 /** The stage picture as opaque RGB pixels. */
-export function rasterStage(input: RasterInput): { w: number; h: number; rgb: Uint8Array } {
+export function rasterStage(input: RasterInput): RasterPicture {
+	if (input.tier === "t2") return halfStage(input);
 	const { scene, snapshot, tier, motion, assets } = input;
 	const { w, h } = stagePixels(tier, input.cols, input.rows);
 	const tint: Tint = { dark: input.dark, bg: lookOf(input.dark).background };
@@ -310,15 +334,33 @@ export function rasterStage(input: RasterInput): { w: number; h: number; rgb: Ui
 		const layer = world(scene.species);
 		if (layer !== undefined) px.rgb.set(layer);
 	} else {
-		const empty = px.rgb.slice();
-		const was = world(change.from) ?? empty;
-		const next = world(change.to) ?? empty;
+		const oldLayer = world(change.from);
+		const newLayer = world(change.to);
+		const empty = oldLayer === undefined || newLayer === undefined ? px.rgb.slice() : undefined;
+		const was = oldLayer ?? empty!;
+		const next = newLayer ?? empty!;
 		const soft = Math.max(1, k * 0.5);
-		for (let y = 0; y < h; y++) {
-			for (let x = 0; x < w; x++) {
-				const m = changeMask(change, x, y, w, h, soft);
-				const i = (y * w + x) * 3;
-				for (let c = 0; c < 3; c++) px.rgb[i + c] = was[i + c]! + (next[i + c]! - was[i + c]!) * m;
+		if (change.style === "sink") {
+			// A straight soil line mixes only across its edge. Copy the opaque spans once, without evaluating
+			// the identical mask or blending three channels for every pixel above and below it.
+			const stride = w * 3;
+			let firstBlend = 0;
+			while (firstBlend < h && changeMask(change, 0, firstBlend, w, h, soft) === 1) firstBlend++;
+			let firstOld = firstBlend;
+			while (firstOld < h && changeMask(change, 0, firstOld, w, h, soft) !== 0) firstOld++;
+			if (firstBlend > 0) px.rgb.set(next.subarray(0, firstBlend * stride));
+			if (firstOld < h) px.rgb.set(was.subarray(firstOld * stride), firstOld * stride);
+			for (let y = firstBlend; y < firstOld; y++) {
+				const m = changeMask(change, 0, y, w, h, soft);
+				const end = (y + 1) * stride;
+				for (let i = y * stride; i < end; i++) px.rgb[i] = was[i]! + (next[i]! - was[i]!) * m;
+			}
+		} else {
+			for (let y = 0, i = 0; y < h; y++) {
+				for (let x = 0; x < w; x++, i += 3) {
+					const m = changeMask(change, x, y, w, h, soft);
+					for (let c = 0; c < 3; c++) px.rgb[i + c] = was[i + c]! + (next[i + c]! - was[i + c]!) * m;
+				}
 			}
 		}
 	}
@@ -366,11 +408,12 @@ export function rasterStage(input: RasterInput): { w: number; h: number; rgb: Ui
 		px.stroke(stamps, px.shade(laneColour(arm.lane), 0.7 * light, true), arm.alpha * 0.9);
 	}
 
-	const tierScale = tier === "t1" ? 1 : 1 / T1_CELL_PX.w;
+	let artAvailable = false;
 	for (const item of scene.individuals) {
 		const meta = assets.meta(item.seq);
 		const frame = assets.frame(item.seq, item.t, tier);
-		if (meta === undefined || frame === undefined) continue;
+		if (meta === undefined || frame === undefined || frame.tier !== tier) continue;
+		if (item.lane < 0) artAvailable = true;
 		let colour = item.lane < 0 ? ice : laneColour(item.lane);
 		if (item.amber === true) {
 			// Colours that change every frame are stepped, so the shade tables stay few.
@@ -382,8 +425,8 @@ export function rasterStage(input: RasterInput): { w: number; h: number; rgb: Ui
 		if (flash > 0) colour = mix(colour, greenOf(tint), Math.round(flash * 8) / 8);
 		// A mirrored sprite keeps its anchor on the same body point.
 		const anchorX = item.flip === true ? meta.size.w - meta.anchor.x : meta.anchor.x;
-		const left = Math.round(item.x * k - anchorX * tierScale);
-		const top = Math.round(item.y * k - meta.anchor.y * tierScale);
+		const left = Math.round(item.x * k - anchorX);
+		const top = Math.round(item.y * k - meta.anchor.y);
 		const energy = light * (1 + 0.8 * flash);
 		sprite(px, frame, left, top, colour, energy, item.alpha, item.blocked === true ? redOf(tint) : undefined, item.flip === true);
 		const accent = assets.accent?.(item.seq, item.t, tier);
@@ -400,11 +443,10 @@ export function rasterStage(input: RasterInput): { w: number; h: number; rgb: Ui
 	const bird = assets.meta(fly);
 	scene.flock.forEach((item, i) => {
 		const colour = item.lane < 0 ? ice : laneColour(item.lane);
-		// At T2 a bird is a pixel or two: its sprite averages to a faint dot, so the flock draws its own bright dots there.
 		// A still picture holds every bird at one wing beat; only a moving one flaps.
-		const frame = bird === undefined || tier === "t2" ? undefined : assets.frame(fly, (motion ? input.liveT : 0) + i * 37, tier);
+		const frame = bird === undefined ? undefined : assets.frame(fly, (motion ? input.liveT : 0) + i * 37, tier);
 		if (bird === undefined || frame === undefined) return dot(item.x, item.y, colour, 0.9 * light, 0.45, true);
-		sprite(px, frame, Math.round(item.x * k - bird.anchor.x * tierScale), Math.round(item.y * k - bird.anchor.y * tierScale), colour, light, 1, undefined);
+		sprite(px, frame, Math.round(item.x * k - bird.anchor.x), Math.round(item.y * k - bird.anchor.y), colour, light, 1, undefined);
 	});
 	if (scene.swarm !== undefined) {
 		const { x, y, lanes } = scene.swarm;
@@ -427,5 +469,193 @@ export function rasterStage(input: RasterInput): { w: number; h: number; rgb: Ui
 		}
 	}
 	if (scene.wipe !== undefined) for (let y = 0; y < scene.height; y++) dot(scene.wipe, y, textGrey(tint), 0.5, 0.3);
-	return { w, h, rgb: px.rgb };
+	return { w, h, rgb: px.rgb, artAvailable };
+}
+
+const CLASS_RANK: Readonly<Record<DotClass, number>> = { hole: 5, eye: 4, shade: 3, body: 2, thin: 1 };
+
+/**
+ * T2: the terminal's own silhouette art on half-block pixels. Each hand-authored dot mask is sampled 2x2 dots to one
+ * pixel; a pixel with two or more inked dots is solid, a lone dot keeps half its coverage so a leg or antenna still
+ * shows. Nothing here reads the T1 sheets: at this size their 9x9 blocks average into unreadable grey.
+ */
+function halfStage(input: RasterInput): RasterPicture {
+	const { scene, snapshot, motion } = input;
+	const { w, h } = stagePixels("t2", input.cols, input.rows);
+	const tint: Tint = { dark: input.dark, bg: lookOf(input.dark).background };
+	const px = new Pixels(w, h, tint);
+	const light = scene.light;
+	const hueOf = (lane: number): number => laneHue(snapshot.lanes[lane]?.slot ?? lane);
+	const laneColour = (lane: number): Rgb => lineColour(tint, hueOf(lane));
+	const ice = lineColour(tint, BASE_HUE, BASE_CHROMA);
+	const grey = greyOf(tint);
+	const groundInk = lineColour(tint, BACKGROUND_HUE[scene.species], BACKGROUND_CHROMA);
+	// At the 28x4 minimum a separate state glyph would land on a marker; the caption carries the state there.
+	const showMarks = scene.width >= 64 && scene.height >= 20;
+
+	for (const cue of backgroundDots(scene.species, scene.width, scene.height, Math.floor(scene.backgroundT / 300))) {
+		px.put(cue.x >> 1, cue.y >> 1, textGrey(tint), 0.32 * light);
+	}
+	for (const cue of groundDots(scene.species, scene.width, scene.height)) {
+		const colour = cue.tone === "rim" ? ice : groundInk;
+		px.put(cue.x >> 1, cue.y >> 1, px.shade(colour, (cue.tone === "dim" ? 0.38 : 0.62) * light), 1);
+	}
+
+	const at = (x: number, y: number, colour: Rgb, energy: number, alpha = 1): void => {
+		px.put(Math.floor(x / 2), Math.floor(y / 2), px.shade(colour, energy), alpha);
+	};
+	if (scene.rainbow !== undefined) {
+		const director = scene.individuals.find(item => item.lane === -1);
+		const cx = director?.x ?? scene.width / 2;
+		const r = Math.min(scene.width * 0.45, scene.height * 1.1);
+		const steps = Math.ceil(r * 3);
+		for (let i = 0; i <= steps * scene.rainbow; i++) {
+			const a = Math.PI + (Math.PI * i) / steps;
+			for (let band = 0; band < 3; band++) at(cx + (r - band) * Math.cos(a), scene.height - 1 + (r - band) * 0.55 * Math.sin(a), lineColour(tint, 20 + (i / steps) * 300), 0.8 * light, 0.8);
+		}
+	}
+	for (const bolt of scene.bolts) {
+		const fade = 1 - bolt.progress;
+		let x = bolt.x;
+		for (let y = Math.max(0, bolt.y - 9); y < bolt.y; y++) {
+			if (y % 2 === 0) x += hash(y * 17 + Math.round(bolt.x)) < 0.5 ? -1 : 1;
+			at(x, y, hot(tint, 24), 1.6, fade);
+		}
+	}
+	for (const burst of scene.bursts) {
+		const r = 2 + burst.progress * 8;
+		const colour = burst.kind === "accept" ? greenOf(tint) : laneColour(burst.lane);
+		for (let i = 0; i < 12; i++) {
+			const a = (Math.PI * 2 * i) / 12;
+			at(burst.x + r * Math.cos(a), burst.y + r * 0.6 * Math.sin(a), colour, 1.2 * (1 - burst.progress), 0.9);
+		}
+	}
+	if (scene.wipe !== undefined) for (let y = 0; y < scene.height; y++) at(scene.wipe, y, textGrey(tint), 0.6, 0.7);
+
+	for (const arm of scene.arms) {
+		const colour = laneColour(arm.lane);
+		const steps = 18;
+		for (let s = 0; s <= steps; s++) {
+			const u = s / steps;
+			const v = 1 - u;
+			const x = v * v * arm.from.x + 2 * v * u * arm.control.x + u * u * arm.to.x;
+			const y = v * v * arm.from.y + 2 * v * u * arm.control.y + u * u * arm.to.y;
+			px.disc(x / 2, y / 2, 0.62, px.shade(colour, (0.75 - 0.35 * u) * light, true), arm.alpha * 0.9);
+		}
+	}
+
+	// Pieces first: an actor's head is never covered by a fragment or a spark.
+	const pieceInk = (look: string): Rgb => (look === "accepted" ? greenOf(tint) : look === "unmet" ? redOf(tint) : look === "reviewable" ? white(tint) : grey);
+	for (const piece of scene.pieces) {
+		const lane = snapshot.lanes[piece.lane];
+		const look = pieceLookOf(piece.state, piece.excluded, lane?.retained === true);
+		stamp(px, pieceMask(look), Math.round(piece.x), Math.round(piece.y), () => px.shade(pieceInk(look), 1.1 * light), piece.alpha);
+	}
+	for (const cluster of scene.pieceClusters ?? []) {
+		const retained = cluster.lane >= 0 && snapshot.lanes[cluster.lane]?.retained === true;
+		clusterLooks(cluster).forEach((look, i) => {
+			const spot = CLUSTER_SPOTS[i]!;
+			const shown = retained && look === "accepted" ? "retained" : look;
+			stamp(px, pieceMask(shown), Math.round(cluster.x + spot.x), Math.round(cluster.y + spot.y), () => px.shade(pieceInk(shown), 1.1 * light), cluster.alpha);
+		});
+	}
+
+	// Text-tier scenes trade the arm curves for glyph spacing; the octopus still needs arms to read as an octopus.
+	const body = scene.individuals.find(item => item.lane === -1);
+	if (scene.species === "octopus" && scene.arms.length === 0 && body !== undefined) {
+		for (const item of scene.individuals) {
+			if (item.lane < 0) continue;
+			const from = { x: body.x + 2, y: body.y + 2 };
+			const tipX = item.x - (item.glyph === undefined ? 1 : 4);
+			const control = { x: (from.x + tipX) / 2, y: (from.y + item.y) / 2 + (item.y > body.y ? 3 : -3) };
+			for (let s = 0; s <= 12; s++) {
+				const u = s / 12;
+				const v = 1 - u;
+				const x = v * v * from.x + 2 * v * u * control.x + u * u * tipX;
+				const y = v * v * from.y + 2 * v * u * control.y + u * u * item.y;
+				px.put(Math.floor(x / 2), Math.floor(y / 2), px.shade(laneColour(item.lane), 0.75 * light, true), 0.9);
+			}
+		}
+	}
+
+	const drawActor = (item: StageIndividual): void => {
+		const role = item.lane < 0 ? "director" : "worker";
+		const sprite = actorMask(scene.species, role) ?? fallbackMask();
+		const pose = item.seq.slice(item.seq.lastIndexOf("/") + 1);
+		const moving = motion && (pose === "work" || pose === "quiet" || pose === "gather");
+		const bob = moving && Math.sin(item.t / 520 + (item.lane < 0 ? 0 : item.lane * 1.7)) < 0 ? -1 : 0;
+		const blink = motion && scene.species === "owl" && role === "director" && Math.sin((input.liveT / 2400) * Math.PI * 2) > 0.96;
+		let colour = item.lane < 0 ? ice : laneColour(item.lane);
+		if (item.amber === true) colour = mix(ice, stageAmber(tint), 0.62);
+		if (item.lane >= 0 && (item.state === "excluded" || item.state === "idle" || item.state === "refused")) colour = mix(colour, grey, 0.6);
+		if ((item.flash ?? 0) > 0) colour = mix(colour, greenOf(tint), item.flash!);
+		const retained = item.lane >= 0 && snapshot.lanes[item.lane]?.retained === true;
+		// A text-tier slot is the glyph's centre; the image tier's anchor is the art's own (feet, arm tip).
+		const ax = item.glyph === undefined ? sprite.ax : Math.floor(sprite.w / 2);
+		const ay = item.glyph === undefined ? sprite.ay : Math.floor(sprite.h / 2);
+		const x0 = Math.round(item.x) - (item.flip === true ? sprite.w - ax : ax);
+		const y0 = Math.round(item.y) - ay + bob;
+		const ink = (cls: DotClass): Rgb => {
+			if (cls === "hole") return tint.bg;
+			if (cls === "eye") return item.amber === true ? px.shade(stageAmber(tint), 1.2) : px.shade(white(tint), 1.15);
+			if (cls === "shade") return px.shade(white(tint), 1.05 * light);
+			return px.shade(colour, (cls === "thin" ? 0.8 : 1) * light * item.alpha, true);
+		};
+		stamp(px, sprite, x0, y0, ink, item.alpha, item.blocked === true ? redOf(tint) : undefined, blink);
+		const mark = stateMark(markOf(item.state, retained, item.blocked === true, item.amber === true));
+		if (mark !== undefined && showMarks) {
+			const at = markAt(sprite, x0, y0, mark);
+			const colourOf = item.amber === true ? stageAmber(tint) : item.blocked === true ? redOf(tint) : markOf(item.state, retained, false, false) === "accepted" ? greenOf(tint) : markOf(item.state, retained, false, false) === "unmet" ? redOf(tint) : white(tint);
+			stamp(px, mark, at.x, at.y, () => px.shade(colourOf, 1.15), item.alpha);
+		}
+	};
+	for (const item of scene.individuals) drawActor(item);
+
+	if (scene.flock.length > 0) {
+		const stride = Math.max(1, Math.ceil(scene.flock.length / 8));
+		scene.flock.forEach((item, i) => {
+			if (i % stride !== 0) return;
+			const down = motion && Math.sin(input.liveT / 180 + i) > 0;
+			const bird = birdMask(down);
+			const colour = item.lane < 0 ? ice : laneColour(item.lane);
+			stamp(px, bird, Math.round(item.x) - bird.ax, Math.round(item.y) - bird.ay, cls => px.shade(colour, (cls === "thin" ? 0.8 : 1) * light, true), 0.95);
+		});
+	}
+	if (scene.swarm !== undefined) {
+		const { x, y, lanes } = scene.swarm;
+		lanes.slice(0, 6).forEach((lane, i) => at(x - 4 + hash(i * 5 + 1) * 6, y - 3 + hash(i * 5 + 2) * 4, laneColour(lane), 0.7 * light));
+	}
+	return { w, h, rgb: px.rgb, artAvailable: true };
+}
+
+/** Stamps a dot mask into the half-block picture, one class per pixel (the strongest of its 2x2 dots). */
+function stamp(px: Pixels, sprite: DotMask, x0: number, y0: number, colour: (cls: DotClass) => Rgb, alpha: number, rim?: Rgb, blink = false): void {
+	// Align pixel-art masks to the half-block grid; a one-dot scene wobble would otherwise blur every 2x2 block.
+	const sx = Math.floor(x0 / 2) * 2;
+	const sy = Math.floor(y0 / 2) * 2;
+	const xa = Math.floor(sx / 2);
+	const ya = Math.floor(sy / 2);
+	const xb = Math.floor((sx + sprite.w - 1) / 2);
+	const yb = Math.floor((sy + sprite.h - 1) / 2);
+	const lit = (x: number, y: number): boolean => {
+		for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) if (dotClass(sprite, x * 2 + dx - sx, y * 2 + dy - sy, blink) !== undefined) return true;
+		return false;
+	};
+	for (let y = ya; y <= yb; y++) {
+		for (let x = xa; x <= xb; x++) {
+			let best: DotClass | undefined;
+			let count = 0;
+			for (let dy = 0; dy < 2; dy++) {
+				for (let dx = 0; dx < 2; dx++) {
+					const cls = dotClass(sprite, x * 2 + dx - sx, y * 2 + dy - sy, blink);
+					if (cls === undefined) continue;
+					count++;
+					if (best === undefined || CLASS_RANK[cls] > CLASS_RANK[best]) best = cls;
+				}
+			}
+			if (best === undefined) continue;
+			const edge = rim !== undefined && (!lit(x - 1, y) || !lit(x + 1, y) || !lit(x, y - 1) || !lit(x, y + 1));
+			px.put(x, y, edge ? rim! : colour(best), alpha * (count >= 2 ? 1 : 0.55));
+		}
+	}
 }

@@ -265,9 +265,11 @@ for (const [artName, assets] of ASSET_SETS) {
 				expect(line("waiting-user")).toBe(`${SPECIES_NAME[species]} · ${CAST_PHRASE["waiting-user"]}`);
 				expect(line("finale")).toBe(`${SPECIES_NAME[species]} · ${CAST_PHRASE.stopping}`);
 				expect(line("lights-out")).toBe(`${SPECIES_NAME[species]} · ${CAST_PHRASE.stopping}`);
-				// The phrase row of the bare braille still carries the same words.
+				// The phrase row of the bare braille still carries the same words, plus the explicit state counts.
 				const rows = glyphs(stateSnapshot(species, "waiting-user"), assets);
-				expect(rows[rows.length - 1]!.trim()).toBe(line("waiting-user"));
+				const phrase = rows[rows.length - 1]!.trim();
+				expect(phrase.startsWith(line("waiting-user"))).toBe(true);
+				expect(phrase).not.toContain("+");
 			}
 		});
 	});

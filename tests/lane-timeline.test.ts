@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { RunPhase } from "../src/view/appearance.ts";
 import { QUIET_MS, LaneTimeline } from "../src/view/lane/timeline.ts";
 import { UNPLANNED_LABEL, type LaneSnapshot, type LaneSpan, type LaneState, type LaneTrack } from "../src/view/lane/model.ts";
+import type { LaneReadiness, LaneReadinessView } from "../src/runtime/lanes.ts";
 import type { AgentEntry, PlanLane, RunJob, RunRecord, RunResult, SpawnRecord } from "../src/types.ts";
 import { agentEntry, runRecord, spawnRecord } from "./fixtures.ts";
 
@@ -14,6 +15,11 @@ function lane(name: string, over: Partial<PlanLane> = {}): PlanLane {
 
 function result(id: string, laneName: string, state: RunResult["state"], over: Partial<RunResult> = {}): RunResult {
 	return { id, lane: laneName, state, ...over };
+}
+
+/** A host-bound artifact proof: the one accepted-row fact that makes it kept outside the target (B7). */
+function keptProof(id: string): NonNullable<RunResult["proof"]> {
+	return { item: { id, identity: id, kind: "artifact", criterion: id, attemptId: "a1", state: "accepted", artifact: "file" } };
 }
 
 /** A worker the ledger shows for a lane: the spawn carries the lane name and the agent shares its key. */
@@ -30,6 +36,8 @@ interface World {
 	plan?: false;
 	results?: RunResult[];
 	workers?: { agent: AgentEntry; spawn: SpawnRecord }[];
+	/** Spawn rows with no agent: a refusal, or a placement that was admitted but has not started. */
+	spawns?: SpawnRecord[];
 	jobs?: RunJob[];
 	turns?: number;
 	status?: RunRecord["status"];
@@ -52,7 +60,7 @@ function world(w: World): RunRecord {
 		...(w.plan === false ? {} : { plan: { lanes, workers: {}, submittedAt: w.submittedAt ?? iso(0) } }),
 		results: w.results ?? [],
 		agents: (w.workers ?? []).map(item => item.agent),
-		spawns: (w.workers ?? []).map(item => item.spawn),
+		spawns: [...(w.workers ?? []).map(item => item.spawn), ...(w.spawns ?? [])],
 		...(w.jobs === undefined ? {} : { jobs: w.jobs }),
 		...(w.turns === undefined ? {} : { turns: w.turns }),
 	});
@@ -673,4 +681,224 @@ test("a long mixed sequence keeps every lane's spans gapless, ordered and altern
 	}
 	look(timeline, offset + 10_000_000);
 	expect(timeline.snapshot(START + offset + 10_000_000).rounds.length).toBe(8);
+});
+
+test("mixed kept and integrated results keep per-piece facts, no lane-wide retained, and a real approval on a partial lane", () => {
+	const plan = [lane("mix", {
+		results: [
+			{ id: "k", kind: "artifact", criterion: "k", path: "k.txt" },
+			{ id: "i", kind: "change", criterion: "i", path: "i.ts" },
+		],
+	})];
+	const first = [result("k", "mix", "accepted", { proof: keptProof("k") }), result("i", "mix", "reviewable", { contentVersion: "v1" })];
+	const timeline = new LaneTimeline();
+	see(timeline, world({ lanes: plan, results: first }), 0);
+	let snapshot = look(timeline, 0);
+	expect(track(snapshot, "mix").pieces).toEqual([
+		{ id: "k", state: "accepted", retained: true },
+		{ id: "i", state: "reviewable" },
+	]);
+	// One kept row and one open row: the lane did not keep all its work.
+	expect(track(snapshot, "mix").retained).toBeUndefined();
+	expect(track(snapshot, "mix").spans.at(-1)?.state).toBe("submitted");
+	// Seen before the view looked: no acceptance to play.
+	expect(track(snapshot, "mix").judgedAt).toBeUndefined();
+
+	// The integrated row is accepted while the kept row still stands: its approval is real and carries its row.
+	see(timeline, world({ lanes: plan, results: [first[0]!, result("i", "mix", "accepted", { contentVersion: "v1" })] }), 5_000);
+	snapshot = look(timeline, 5_000);
+	expect(track(snapshot, "mix").retained).toBeUndefined();
+	expect(track(snapshot, "mix").spans.at(-1)?.state).toBe("accepted");
+	expect(track(snapshot, "mix").judgedAt).toEqual([{ at: 5_000, kind: "accept", resultId: "i" }]);
+});
+
+test("all in-scope acceptances kept retain the lane, an excluded kept row changes no sum, and a rowless lane keeps none", () => {
+	const plan = [
+		lane("iso", {
+			results: [
+				{ id: "a", kind: "artifact", criterion: "a", path: "a.txt" },
+				{ id: "b", kind: "artifact", criterion: "b", path: "b.txt" },
+			],
+		}),
+		lane("bare"),
+	];
+	const timeline = new LaneTimeline();
+	see(timeline, world({
+		lanes: plan,
+		results: [
+			result("a", "iso", "accepted", { proof: keptProof("a") }),
+			result("b", "iso", "accepted", { proof: keptProof("b"), scope: "excluded-by-user" }),
+		],
+	}), 0);
+	const snapshot = look(timeline, 0);
+	expect(track(snapshot, "iso").pieces).toEqual([
+		{ id: "a", state: "accepted", retained: true },
+		{ id: "b", state: "accepted", excluded: true, retained: true },
+	]);
+	// The excluded kept row is out of scope: it neither breaks the retained reading nor joins the progress sum.
+	expect(track(snapshot, "iso").retained).toBe(true);
+	expect(track(snapshot, "iso").progress).toEqual({ met: 1, total: 1 });
+	expect(track(snapshot, "bare").pieces).toBeUndefined();
+	expect(track(snapshot, "bare").retained).toBeUndefined();
+});
+
+test("an integrated edge follows the provided readiness and never treats an accepted or kept row as integrated", () => {
+	const plan = [
+		lane("produce", { results: [{ id: "p", kind: "change", criterion: "p", path: "p.ts" }] }),
+		lane("review", { kind: "review", role: "reviewer", results: [{ id: "v", kind: "answer", criterion: "v", path: "p.ts" }] }),
+		lane("consume", {
+			dependsOn: [{ lane: "produce", need: "integrated" }, { lane: "review", need: "reviewable" }],
+			results: [{ id: "c", kind: "change", criterion: "c", path: "c.ts" }],
+		}),
+	];
+	const rows = [result("p", "produce", "accepted"), result("v", "review", "reviewable"), result("c", "consume", "pending")];
+
+	// A legacy direct caller has no authoritative integration view: acceptance alone is not integration.
+	const legacy = new LaneTimeline();
+	see(legacy, world({ lanes: plan, results: rows }), 0);
+	const legacySnapshot = look(legacy, 0);
+	expect(track(legacySnapshot, "consume").spans.at(-1)?.state).toBe("waiting");
+	expect(track(legacySnapshot, "consume").waitingOn).toEqual(["produce"]);
+
+	const timeline = new LaneTimeline();
+	const view = (integrated: boolean, kept = false): LaneReadinessView => {
+		const producer: LaneReadiness = {
+			results: [{
+				id: "p", kind: kept ? "artifact" : "change", state: "accepted", integrated,
+				...(kept ? { retained: { ref: "produce/p.patch", path: "p.patch", kind: "patch" as const } } : {}),
+			}],
+			settled: true, integrated, running: false,
+		};
+		return new Map([
+			["produce", producer],
+			["review", { results: [{ id: "v", kind: "answer", state: "reviewable", integrated: false }], settled: true, integrated: false, running: false }],
+		]);
+	};
+	const run = world({ lanes: plan, results: rows });
+	timeline.observe(run, "workers", START, undefined, false, view(false));
+	expect(track(timeline.snapshot(START), "consume").spans.at(-1)?.state).toBe("waiting");
+	expect(track(timeline.snapshot(START), "consume").waitingOn).toEqual(["produce"]);
+	// Work kept outside the parent is evidence of work, never of an integrated edge.
+	timeline.observe(run, "workers", START + 1_000, undefined, false, view(false, true));
+	expect(track(timeline.snapshot(START + 1_000), "consume").spans.at(-1)?.state).toBe("waiting");
+	expect(track(timeline.snapshot(START + 1_000), "consume").waitingOn).toEqual(["produce"]);
+	// The unresolved names are every broken edge, not just a chain's first; a projection that lacks one is not a pass.
+	timeline.observe(run, "workers", START + 2_000, undefined, false, new Map());
+	expect(track(timeline.snapshot(START + 2_000), "consume").waitingOn).toEqual(["produce", "review"]);
+	// The runtime's own integrated fact, and only that, lets the consumer start.
+	timeline.observe(run, "workers", START + 3_000, undefined, false, view(true));
+	const done = track(timeline.snapshot(START + 3_000), "consume");
+	expect(done.spans.at(-1)?.state).toBe("reserved");
+	expect(done.waitingOn).toBeUndefined();
+});
+
+test("a planned lane shows its latest refused placement until a retry is admitted, and a result verdict still wins", () => {
+	const plan = [lane("api"), lane("held")];
+	const rows = [result("a", "api", "pending"), result("h", "held", "pending")];
+	const refusal = (laneName: string, offset: number): SpawnRecord =>
+		spawnRecord({ lane: laneName, spawnKey: `refuse-${laneName}-${offset}`, outcome: "blocked", code: "internal", reason: "no place", ts: iso(offset) });
+	const timeline = new LaneTimeline();
+	see(timeline, world({ lanes: plan, results: rows, spawns: [refusal("api", 1_000), refusal("api", 3_000), refusal("held", 2_000)] }), 5_000);
+	let snapshot = look(timeline, 5_000);
+	// Only the latest refusal dates the row; the older one is not a second span.
+	expect(story(track(snapshot, "api").spans)).toEqual([["refused", 3_000]]);
+	expect(track(snapshot, "api").startedAt).toBeUndefined();
+
+	// A structured result blocker is the row's verdict, not "the placement was refused".
+	see(timeline, world({ lanes: plan, results: [rows[0]!, result("h", "held", "unmet", { remedy: "blocked" })], spawns: [refusal("api", 1_000), refusal("api", 3_000), refusal("held", 2_000)] }), 6_000);
+	expect(track(look(timeline, 6_000), "held").spans.at(-1)?.state).toBe("blocked");
+
+	// A retry the host admitted, even before its worker starts, supersedes the refusal.
+	const retry = spawnRecord({ lane: "api", spawnKey: "retry", outcome: "routed", ts: iso(5_500) });
+	see(timeline, world({ lanes: plan, results: rows, spawns: [refusal("api", 3_000), retry] }), 7_000);
+	expect(track(look(timeline, 7_000), "api").spans.at(-1)?.state).toBe("reserved");
+
+	// The worker's own admitted start is the lane's start; a refused spawn never was.
+	see(timeline, world({ lanes: plan, results: rows, spawns: [refusal("api", 3_000)], workers: [worker("w1", "api", { startedAt: START + 6_000, lastActivityAt: START + 7_500 })] }), 8_000);
+	const running = track(look(timeline, 8_000), "api");
+	expect(running.startedAt).toBe(6_000);
+	expect(running.spans.at(-1)?.state).toBe("running");
+});
+
+test("a reattached run reports each lane's proven start offset and where observation began", () => {
+	const plan = [
+		lane("api", { results: [{ id: "r", kind: "change", criterion: "r", path: "a.ts" }] }),
+		lane("lint", { job: "lint", role: "quick", kind: "run" }),
+	];
+	const timeline = new LaneTimeline();
+	see(timeline, world({
+		lanes: plan,
+		results: [result("r", "api", "reviewable"), result("l", "lint", "pending")],
+		workers: [worker("w1", "api", { state: "idle", startedAt: START + 240_000, lastActivityAt: START + 300_000 })],
+		jobs: [{ lane: "lint", name: "lint", status: "passed", exitCode: 0, startedAt: iso(180_000), finishedAt: iso(200_000) }],
+	}), 600_000);
+	const snapshot = look(timeline, 600_000);
+	expect(snapshot.observedFrom).toBe(600_000);
+	expect(track(snapshot, "api").startedAt).toBe(240_000);
+	expect(track(snapshot, "lint").startedAt).toBe(180_000);
+	// A refusal plans a lane but never starts it.
+	const refused = new LaneTimeline();
+	see(refused, world({
+		lanes: [lane("api")],
+		results: [result("r", "api", "pending")],
+		spawns: [spawnRecord({ lane: "api", spawnKey: "w1", outcome: "blocked", code: "internal", reason: "no place", ts: iso(10_000) })],
+	}), 20_000);
+	const refusedLane = track(refused.snapshot(START + 20_000), "api");
+	expect(refusedLane.startedAt).toBeUndefined();
+	expect(refusedLane.spans.at(-1)?.state).toBe("refused");
+});
+
+test("the snapshot exposes the next quiet crossing, infinite when none is scheduled", () => {
+	expect(new LaneTimeline().snapshot(START).nextQuietAt).toBe(Number.POSITIVE_INFINITY);
+	const timeline = new LaneTimeline();
+	see(timeline, world({ lanes: [lane("api")], results: [result("r", "api", "pending")], workers: [worker("w1", "api", { lastActivityAt: START })] }), 0);
+	expect(look(timeline, 0).nextQuietAt).toBe(START + QUIET_MS);
+	const crossed = look(timeline, QUIET_MS);
+	expect(track(crossed, "api").spans.at(-1)?.state).toBe("quiet");
+	expect(crossed.nextQuietAt).toBe(Number.POSITIVE_INFINITY);
+});
+
+test("a result becoming kept rebuilds the lane although its state did not change, and plays no acceptance", () => {
+	const plan = [lane("api", { results: [{ id: "r", kind: "artifact", criterion: "r", path: "r.txt" }] })];
+	const timeline = new LaneTimeline();
+	see(timeline, world({ lanes: plan, results: [result("r", "api", "accepted")] }), 0);
+	let snapshot = look(timeline, 0);
+	expect(track(snapshot, "api").retained).toBeUndefined();
+	expect(track(snapshot, "api").pieces).toEqual([{ id: "r", state: "accepted" }]);
+	const revision = timeline.revision;
+
+	see(timeline, world({ lanes: plan, results: [result("r", "api", "accepted", { proof: keptProof("r") })] }), 5_000);
+	snapshot = look(timeline, 5_000);
+	expect(timeline.revision).toBeGreaterThan(revision);
+	expect(track(snapshot, "api").spans.at(-1)?.state).toBe("accepted");
+	expect(track(snapshot, "api").retained).toBe(true);
+	expect(track(snapshot, "api").pieces).toEqual([{ id: "r", state: "accepted", retained: true }]);
+	// Kept work is no integrated acceptance: no act, even though the row's retained fact changed.
+	expect(track(snapshot, "api").judgedAt).toBeUndefined();
+
+	// A kept acceptance reached while the view watches is no merge, so it plays no act either.
+	const accepting = new LaneTimeline();
+	see(accepting, world({ lanes: plan, results: [result("r", "api", "reviewable", { contentVersion: "v1" })] }), 0);
+	see(accepting, world({ lanes: plan, results: [result("r", "api", "accepted", { contentVersion: "v1", proof: keptProof("r") })] }), 5_000);
+	const keptLane = track(accepting.snapshot(START + 5_000), "api");
+	expect(keptLane.retained).toBe(true);
+	expect(keptLane.judgedAt).toBeUndefined();
+});
+
+test("a rerun or a changed authority is not a new verdict; changed evidence is, and a closed placeholder is no verdict", () => {
+	const plan = [lane("api", { results: [{ id: "r", kind: "change", criterion: "r", path: "a.ts" }] })];
+	const timeline = new LaneTimeline();
+	see(timeline, world({ lanes: plan, results: [result("r", "api", "unmet", { attemptId: "a1", contentVersion: "v1" })] }), 0);
+	// A new attempt on unchanged content, and a different authority, are the same judgment.
+	see(timeline, world({ lanes: plan, results: [result("r", "api", "unmet", { attemptId: "a2", contentVersion: "v1", origin: "attempt" })] }), 5_000);
+	expect(track(look(timeline, 5_000), "api").judgedAt).toBeUndefined();
+	// A new authoritative content version is one verdict, with the row it judges.
+	see(timeline, world({ lanes: plan, results: [result("r", "api", "unmet", { attemptId: "a3", contentVersion: "v2" })] }), 9_000);
+	expect(track(look(timeline, 9_000), "api").judgedAt).toEqual([{ at: 9_000, kind: "unmet", resultId: "r" }]);
+
+	// Finalization closed a reviewable row before any judgment: its unmet is a placeholder, not a verdict.
+	const closed = new LaneTimeline();
+	see(closed, world({ lanes: plan, results: [result("r", "api", "reviewable", { attemptId: "a1", contentVersion: "v1" })] }), 0);
+	see(closed, world({ lanes: plan, results: [result("r", "api", "unmet", { attemptId: "a1", contentVersion: "v1", finalized: "unsettled" })] }), 5_000);
+	expect(track(closed.snapshot(START + 5_000), "api").judgedAt).toBeUndefined();
 });

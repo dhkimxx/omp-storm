@@ -1,7 +1,8 @@
 /**
- * The pixel tiers of the stage. T2 draws the composited picture as half blocks: `▀` with the top pixel as the
- * foreground and the bottom pixel as the background, one cell per column and two pixels per row. T1 hands the same
- * picture at 9x18 pixels per cell to the image path (`t1.ts`). Both end with the phrase row, as the braille stage does.
+ * The pixel tiers of the stage. T2 draws hand-authored terminal silhouettes (`terminal-art.ts`) on half blocks: `▀`
+ * with the top pixel as the foreground and the bottom pixel as the background, one cell per column and two pixels per
+ * row. It never samples the T1 sheets, whose 9x9 blocks average into grey at this size. T1 hands the composited art at
+ * 9x18 pixels per cell to the image path (`t1.ts`). Both end with the phrase row, as the braille stage does.
  */
 import { textWidth } from "../lane/canvas.ts";
 import { laneHue, lookOf, type Rgb } from "../lane/colour.ts";
@@ -9,10 +10,10 @@ import { lineColour, textGrey } from "../lane/effects/colours.ts";
 import type { LaneSnapshot } from "../lane/model.ts";
 import type { StageAssets } from "./assets.ts";
 import { STAGE_ASSETS } from "./baked.ts";
-import { castLine } from "./cast.ts";
-import { type PixelTier, rasterStage } from "./raster.ts";
-import { stageScene } from "./scene.ts";
-import { stageAt } from "./sequencer.ts";
+import { castLine, SPECIES_NAME, stateAt } from "./cast.ts";
+import { type PixelTier, type RasterPicture, rasterStage } from "./raster.ts";
+import { type StageMoment, stageAt } from "./sequencer.ts";
+import { type StageScene, stageScene } from "./scene.ts";
 
 const ESC = "\x1b[";
 const RESET = `${ESC}0m`;
@@ -63,11 +64,8 @@ export function phraseRow(text: string, cols: number, dark: boolean, colour: "tr
 	return `${open}${shown}${RESET}${" ".repeat(Math.max(0, cols - textWidth(shown)))}`;
 }
 
-export interface StagePicture {
-	w: number;
-	h: number;
-	rgb: Uint8Array;
-	/** The phrase row's text, fitted to the stage's columns: the cast's line, and how many lanes the swarm holds. */
+export interface StagePicture extends RasterPicture {
+	/** The phrase row's text, fitted to the stage's columns: the cast's line, states and the actor overflow. */
 	phrase: string;
 }
 
@@ -82,22 +80,90 @@ export function stagePicture(
 	assets: StageAssets = STAGE_ASSETS,
 ): StagePicture {
 	const moment = stageAt(snapshot, snapshot.now, options.motion);
-	const scene = stageScene({ snapshot, moment, cols, rows, t, motion: options.motion });
+	const scene = stageScene({ snapshot, moment, cols, rows, t, motion: options.motion, assets, tier } as Parameters<typeof stageScene>[0]);
 	const picture = rasterStage({ scene, snapshot, tier, cols, rows, dark: options.dark, liveT: t, motion: options.motion, assets });
-	return { ...picture, phrase: phraseOf(moment.caption, scene.swarm?.count, cols) };
+	return { ...picture, phrase: phraseOf(moment.caption, scene.swarm?.count, cols, snapshot, moment.offStage) };
 }
 
-/** The cast's line and the swarm's count in `cols` cells: a line too long is the one that is cut, never the count. */
-function phraseOf(cast: Parameters<typeof castLine>[0], swarm: number | undefined, cols: number): string {
-	if (swarm === undefined) return clip(castLine(cast), cols);
-	const count = ` +${swarm}`;
-	return `${clip(castLine(cast), cols - textWidth(count))}${count}`;
+/** Cuts at a space, never inside a word: `…` after the last complete word that fits. */
+function clipWords(text: string, width: number): string {
+	if (textWidth(text) <= width) return text;
+	let out = "";
+	for (const word of text.split(" ")) {
+		const candidate = out === "" ? word : `${out} ${word}`;
+		if (textWidth(candidate) + 1 > width) break;
+		out = candidate;
+	}
+	return out === "" ? clip(text, width) : `${out}…`;
 }
 
-/** The phrase row's text for a stage of `cols` by `rows` picture cells: the cast's line and the swarm's count. */
-export function stagePhrase(snapshot: LaneSnapshot, cols: number, rows: number, motion: boolean): string {
+/** The state words the stage can say in the phrase, in the order they matter when the row is narrow. */
+const STATE_ORDER = ["막힘", "미충족", "대기", "수용", "보존", "검토", "제외"] as const;
+
+/** Counts of the states that are not ordinary work: blocked, unmet, waiting, integrated, retained, review, excluded. */
+let stateMemo: { snapshot: LaneSnapshot; offStage: readonly number[]; words: readonly string[] } | undefined;
+function stateWords(snapshot: LaneSnapshot, offStage: readonly number[]): readonly string[] {
+	if (stateMemo?.snapshot === snapshot && stateMemo.offStage.length === offStage.length && stateMemo.offStage.every((lane, i) => lane === offStage[i])) return stateMemo.words;
+	const counts = new Map<string, number>();
+	snapshot.lanes.forEach((lane, index) => {
+		if (offStage.includes(index)) return;
+		const state = stateAt(lane, snapshot.now);
+		if (state === undefined) return;
+		const word =
+			state === "blocked" || state === "refused" ? "막힘"
+			: state === "unmet" ? "미충족"
+			: state === "reserved" || state === "waiting" ? "대기"
+			: state === "accepted" ? (lane.retained === true ? "보존" : "수용")
+			: state === "submitted" || state === "reviewing" ? "검토"
+			: state === "excluded" ? "제외"
+			: undefined;
+		if (word !== undefined) counts.set(word, (counts.get(word) ?? 0) + 1);
+	});
+	const words = STATE_ORDER.flatMap(word => {
+		const count = counts.get(word);
+		return count === undefined ? [] : [`${word}${count}`];
+	});
+	stateMemo = { snapshot, offStage: [...offStage], words };
+	return words;
+}
+
+/**
+ * The phrase row: the cast, the states that are not plain work, and how many actors the stage holds beyond its cap.
+ * The actor count is `외N` (not the graph's `+N 레인`, which is folded rows), and state/count words are never cut: the
+ * cast line gives way at a word boundary first, then drops out entirely, then the least important state words go.
+ */
+function phraseOf(cast: Parameters<typeof castLine>[0], swarm: number | undefined, cols: number, snapshot?: LaneSnapshot, offStage: readonly number[] = []): string {
+	const line = castLine(cast);
+	const states = snapshot === undefined ? [] : stateWords(snapshot, offStage);
+	if (states.length === 0 && swarm === undefined) return clipWords(line, cols);
+	const tokens = [...states, ...(swarm === undefined ? [] : [`외${swarm}`])];
+	// Integrated and retained acceptances are two facts. Never show one without the other: a lone 수용N would read as
+	// "all accepted work was merged" when some of it was kept outside the target.
+	const mixedAcceptance = states.some(word => word.startsWith("수용")) && states.some(word => word.startsWith("보존"));
+	for (let keep = states.length; keep >= 0; keep--) {
+		const keptStates = states.slice(0, keep);
+		if (mixedAcceptance && keptStates.some(word => word.startsWith("수용")) !== keptStates.some(word => word.startsWith("보존"))) continue;
+		const kept = [...keptStates, ...(swarm === undefined ? [] : [`외${swarm}`])];
+		const suffix = kept.length === 0 ? "" : ` ${kept.join("·")}`;
+		const room = cols - textWidth(suffix);
+		if (room < textWidth(SPECIES_NAME[cast.species]) + 3) continue;
+		const castFit = clipWords(line, room);
+		if (textWidth(castFit) >= textWidth(SPECIES_NAME[cast.species]) + 3) return `${castFit}${suffix}`;
+		return `${SPECIES_NAME[cast.species]} ·${suffix}`;
+	}
+	return clip(`${SPECIES_NAME[cast.species]} ·${tokens.length === 0 ? "" : ` ${tokens.join("·")}`}`, cols);
+}
+
+/** The phrase of one already-sampled scene, so a renderer does not sample the scene twice. */
+export function stagePhraseFor(snapshot: LaneSnapshot, moment: StageMoment, scene: StageScene, cols: number): string {
+	return phraseOf(moment.caption, scene.swarm?.count, cols, snapshot, moment.offStage);
+}
+
+/** The phrase row's text for a stage of `cols` by `rows` picture cells: the cast, states and the actor overflow. */
+export function stagePhrase(snapshot: LaneSnapshot, cols: number, rows: number, motion: boolean, tier: PixelTier | "t3" = "t1"): string {
 	const moment = stageAt(snapshot, snapshot.now, motion);
-	return phraseOf(moment.caption, stageScene({ snapshot, moment, cols, rows, t: 0, motion: false }).swarm?.count, cols);
+	const scene = stageScene({ snapshot, moment, cols, rows, t: 0, motion: false, tier } as Parameters<typeof stageScene>[0]);
+	return phraseOf(moment.caption, scene.swarm?.count, cols, snapshot, moment.offStage);
 }
 
 /** The lane colours that can be on stage, in slot order: they pick the T1 palette. */

@@ -495,4 +495,4 @@ pty 위의 실제 omp에서 에디터 아래에 달고 화면을 터미널 에�
 - B0: [spikes/b0/README.md](../spikes/b0/README.md)
 - M0: [spikes/m0/README.md](../spikes/m0/README.md)
 - L0: 하네스는 지웠다. 그림은 `scripts/lane-preview.ts`로 본다(사용법은 파일 머리말).
-- S0: 탐침은 `scripts/stage/`(`frame-cost.ts`, `terminal-bytes.ts`, `pty-probe.ts`, `svg-bake.ts`), 무대 검수는 `scripts/stage/qa-bench.ts`, `scripts/stage/qa-accents.ts`, 그림은 `scripts/lane-preview.ts --scenario <종>|tour|handoffs [--tier t2|t3] [--png 파일]`.
+- S0: 탐침은 `scripts/stage/`(`frame-cost.ts`, `terminal-bytes.ts`, `pty-probe.ts`, `svg-bake.ts`), 무대 검수는 `scripts/stage/qa-bench.ts`, `scripts/stage/qa-accents.ts`. `scripts/lane-preview.ts --still MS --png 파일`은 T1 원본 PNG, `--still MS --tier t2|t3 --svg 파일`은 문자 폴백의 미리 보기다.

@@ -2,21 +2,16 @@
  * A plain terminal player for the lane view: the product renderer (`laneViewFrame`: the stage and the lane graph) fed
  * with scripted runs.
  *
- *   node_modules/.bin/bun scripts/lane-preview.ts [--scenario full|happy|crowd|octopus|bee|ant|orca|owl|tour|handoffs]
- *       [--width N] [--rows N] [--speed X] [--no-motion] [--light] [--colour auto|truecolor|256] [--tier t2|t3]
- *       [--still MS] [--svg FILE] [--png FILE]
+ *   node_modules/.bin/bun scripts/lane-preview.ts [--scenario full|happy|crowd|octopus|bee|ant|orca|owl|tour|handoffs|ennp]
+ *       [--width N] [--rows N] [--speed X] [--no-motion] [--light] [--colour auto|none|truecolor|256] [--tier t2|t3]
+ *       [--still MS] [--svg FILE] [--png FILE (T1 only)]
  *
  * It redraws in place at the widget's 85 ms tick and restores the terminal on exit; under the picture it prints the
- * run clock, how lively the renderer says the picture is, the stage's tier and art, and its one-line phrase. The stage
- * shows from 89 columns. The colour mode follows the environment (`COLORTERM`,
- * `TERM`, `NO_COLOR`); `--colour` forces one, `--light` draws for a light terminal. `--tier` picks the stage's text
- * tier: `t3` braille (default) or `t2` half blocks. The art is the baked art in `assets/stage/index.json`; without it
- * the stage draws no individuals. `--still MS` prints the one frame
- * the scenario shows at MS milliseconds and exits: without colour codes unless `--colour` is given. `--svg FILE` (with
- * `--still`) writes the frame as an SVG picture instead: one glyph per cell in its colour, on the terminal background
- * colour (truecolor unless `--colour` says otherwise), and prints the two commands that turn it into a PNG. `--png FILE`
- * (with `--still`) writes the T1 stage picture at that moment as the indexed PNG the terminal would receive, and prints
- * its size against the 32 KiB frame budget.
+ * run clock, the tier actually on screen (`graph` when the stage does not fit) and its one-line phrase.
+ * Colour follows `COLORTERM`, `TERM` and `NO_COLOR`; `--colour` can override it. T2 needs true colour and otherwise
+ * falls back to T3; `--still` defaults to plain text unless `--colour` is given. With colour on, `--svg` preserves both
+ * halves of the cells, including background colours (`NO_COLOR` or `--colour none` strips them). `--png` encodes the T1
+ * stage only, before host placement; for T2 and T3, use `--svg`. Both exports take their scenario time from `--still`.
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { textWidth } from "../src/view/lane/canvas.ts";
@@ -40,16 +35,16 @@ interface Args {
 	still: number | undefined;
 	scenario: ScenarioName;
 	dark: boolean;
-	colour: Colour | undefined;
+	colour: Colour | "none" | undefined;
 	svg: string | undefined;
 	png: string | undefined;
-	tier: "t2" | "t3";
+	tier: "t2" | "t3" | undefined;
 }
 
-const USAGE = `usage: bun scripts/lane-preview.ts [--scenario ${SCENARIOS.join("|")}] [--width N] [--rows N] [--speed X] [--no-motion] [--light] [--colour auto|truecolor|256] [--tier t2|t3] [--still MS] [--svg FILE] [--png FILE]`;
+const USAGE = `usage: bun scripts/lane-preview.ts [--scenario ${SCENARIOS.join("|")}] [--width N] [--rows N] [--speed X] [--no-motion] [--light] [--colour auto|none|truecolor|256] [--tier t2|t3] [--still MS] [--svg FILE] [--png FILE (T1)]`;
 
 function parseArgs(argv: readonly string[]): Args | string {
-	const args: Args = { width: undefined, rows: 10, motion: true, speed: 1, still: undefined, scenario: "full", dark: true, colour: undefined, svg: undefined, png: undefined, tier: "t3" };
+	const args: Args = { width: undefined, rows: 10, motion: true, speed: 1, still: undefined, scenario: "full", dark: true, colour: undefined, svg: undefined, png: undefined, tier: undefined };
 	const numbers = new Set(["--width", "--rows", "--speed", "--still"]);
 	for (let i = 0; i < argv.length; i++) {
 		const flag = argv[i]!;
@@ -65,7 +60,7 @@ function parseArgs(argv: readonly string[]): Args | string {
 			args.scenario = next as ScenarioName;
 			i++;
 		} else if (flag === "--colour" || flag === "--color") {
-			if (next !== "auto" && next !== "truecolor" && next !== "256") return "--colour needs auto, truecolor or 256";
+			if (next !== "auto" && next !== "none" && next !== "truecolor" && next !== "256") return "--colour needs auto, none, truecolor or 256";
 			args.colour = next === "auto" ? undefined : next;
 			i++;
 		} else if (flag === "--svg" || flag === "--png") {
@@ -87,15 +82,17 @@ function parseArgs(argv: readonly string[]): Args | string {
 	}
 	if (args.svg !== undefined && args.still === undefined) return "--svg needs --still MS";
 	if (args.png !== undefined && args.still === undefined) return "--png needs --still MS";
+	if (args.png !== undefined && args.tier !== undefined) return "--png encodes T1; use --svg for text tiers";
+	if (args.png !== undefined && args.svg !== undefined) return "choose either --png or --svg";
 	return args;
 }
 
-/** The colour depth the environment supports, as the lane view wants it: true colour or 256 colours. */
-function detectColour(env: NodeJS.ProcessEnv = process.env): Colour {
+/** No-colour and low-colour shells must not strip the only visible half of a T2 picture. */
+function detectColour(env: NodeJS.ProcessEnv = process.env): Colour | "none" {
+	if (env.NO_COLOR || env.TERM === "dumb") return "none";
 	const colorterm = (env.COLORTERM ?? "").toLowerCase();
 	if (colorterm.includes("truecolor") || colorterm.includes("24bit")) return "truecolor";
-	if ((env.TERM ?? "").includes("256")) return "256";
-	return "truecolor";
+	return "256";
 }
 
 const ANSI = /\x1b\[[0-9;]*m/g;
@@ -120,12 +117,14 @@ function xtermRgb(index: number): number {
 	return (level(Math.floor(n / 36)) << 16) | (level(Math.floor(n / 6) % 6) << 8) | level(n % 6);
 }
 
-interface StyledCell { glyph: string; width: number; colour: number; bold: boolean }
+interface StyledCell { glyph: string; width: number; colour: number; background?: number; bold: boolean }
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
-/** Splits an ANSI-coloured line into one record per glyph; understands reset, bold, default, 38;2 and 38;5. */
+/** The foreground and background of each display cluster, including both colours of a half-block cell. */
 function parseAnsi(line: string, fallback: number): StyledCell[] {
 	const out: StyledCell[] = [];
 	let colour = fallback;
+	let background: number | undefined;
 	let bold = false;
 	let at = 0;
 	const sgr = /\x1b\[([0-9;]*)m/y;
@@ -142,23 +141,34 @@ function parseAnsi(line: string, fallback: number): StyledCell[] {
 				const code = codes[k]!;
 				if (code === 0 || code === 39) {
 					colour = fallback;
-					if (code === 0) bold = false;
+					if (code === 0) {
+						bold = false;
+						background = undefined;
+					}
 				} else if (code === 1) bold = true;
 				else if (code === 22) bold = false;
-				else if (code === 38 && codes[k + 1] === 2) {
-					colour = ((codes[k + 2] ?? 0) << 16) | ((codes[k + 3] ?? 0) << 8) | (codes[k + 4] ?? 0);
+				else if (code === 49) background = undefined;
+				else if ((code === 38 || code === 48) && codes[k + 1] === 2) {
+					const rgb = ((codes[k + 2] ?? 0) << 16) | ((codes[k + 3] ?? 0) << 8) | (codes[k + 4] ?? 0);
+					if (code === 38) colour = rgb;
+					else background = rgb;
 					k += 4;
-				} else if (code === 38 && codes[k + 1] === 5) {
-					colour = xtermRgb(codes[k + 2] ?? 0);
+				} else if ((code === 38 || code === 48) && codes[k + 1] === 5) {
+					const rgb = xtermRgb(codes[k + 2] ?? 0);
+					if (code === 38) colour = rgb;
+					else background = rgb;
 					k += 2;
 				}
 			}
 			at += match[0].length;
 			continue;
 		}
-		const char = String.fromCodePoint(line.codePointAt(at)!);
-		at += char.length;
-		out.push({ glyph: char, width: textWidth(char), colour, bold });
+		const next = line.indexOf("\x1b", at);
+		const end = next < 0 ? line.length : next;
+		for (const { segment: glyph } of graphemes.segment(line.slice(at, end))) {
+			out.push({ glyph, width: textWidth(glyph), colour, bold, ...(background === undefined ? {} : { background }) });
+		}
+		at = end;
 	}
 	return out;
 }
@@ -187,10 +197,19 @@ export function svgOf(lines: readonly string[], cols: number, dark: boolean): st
 	lines.forEach((line, row) => {
 		let column = 0;
 		for (const cell of parseAnsi(line, fallback)) {
-			if (cell.glyph !== " ") {
-				const x = 10 + (column + cell.width / 2) * SVG_CELL_W;
-				const y = 10 + row * SVG_CELL_H + SVG_CELL_H * 0.78;
-				const glyph = cell.glyph === "&" ? "&amp;" : cell.glyph === "<" ? "&lt;" : cell.glyph === ">" ? "&gt;" : cell.glyph;
+			const left = 10 + column * SVG_CELL_W;
+			const top = 10 + row * SVG_CELL_H;
+			const width = cell.width * SVG_CELL_W;
+			const rect = (y: number, h: number, rgb: number) =>
+				body.push(`<rect x="${left.toFixed(1)}" y="${y}" width="${width.toFixed(1)}" height="${h}" fill="${hex(rgb)}"/>`);
+			if (cell.background !== undefined) rect(top, SVG_CELL_H, cell.background);
+			if (cell.glyph === "▀") rect(top, SVG_CELL_H / 2, cell.colour);
+			else if (cell.glyph === "▄") rect(top + SVG_CELL_H / 2, SVG_CELL_H / 2, cell.colour);
+			else if (cell.glyph === "█") rect(top, SVG_CELL_H, cell.colour);
+			else if (cell.glyph !== " ") {
+				const x = left + width / 2;
+				const y = top + SVG_CELL_H * 0.78;
+				const glyph = cell.glyph.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 				body.push(`<text x="${x.toFixed(1)}" y="${y.toFixed(1)}" fill="${hex(cell.colour)}"${cell.bold ? ' font-weight="bold"' : ""}>${glyph}</text>`);
 			}
 			column += cell.width;
@@ -239,11 +258,15 @@ function main(): void {
 	const args = parsed;
 	const columns = (): number => args.width ?? Math.max(20, process.stdout.columns ?? 100);
 	const options = (colour: Colour): LaneFrameOptions => ({ motion: args.motion, maxRows: args.rows, colour, dark: args.dark });
+	const depth = args.colour ?? (process.env.NO_COLOR || process.env.TERM === "dumb" ? "none" :
+		args.svg !== undefined || args.png !== undefined ? "truecolor" : args.still !== undefined ? "none" : detectColour());
+	const colour: Colour = depth === "truecolor" ? "truecolor" : "256";
+	const tier = args.tier === "t2" && colour === "truecolor" ? "t2" : "t3";
+	const asDisplayed = (lines: readonly string[]): readonly string[] => depth === "none" ? lines.map(line => line.replace(ANSI, "")) : lines;
 
 	if (args.still !== undefined) {
 		const t = args.still;
 		const width = columns();
-		const colour: Colour = args.colour ?? "truecolor";
 		const snapshot = snapshotAt(t, args.scenario);
 		if (args.png !== undefined) {
 			const parts = laneViewParts(snapshot, width, t, options(colour));
@@ -252,24 +275,26 @@ function main(): void {
 				process.exit(2);
 			}
 			const picture = stagePicture(snapshot, parts.stageCols, parts.rows - 1, t, { motion: args.motion, dark: args.dark }, "t1");
+			if (!picture.artAvailable) {
+				process.stderr.write(`no T1 director art for this frame at ${width} columns and ${args.rows} rows; use --svg for T2/T3\n`);
+				process.exit(2);
+			}
 			const data = encodeStageFrame({ w: picture.w, h: picture.h, rgb: picture.rgb, dark: args.dark, laneColours: stageLaneColours(snapshot, args.dark) });
 			writeFileSync(args.png, Buffer.from(data, "base64"));
 			const kib = (data.length / 1024).toFixed(1);
 			process.stderr.write(`wrote ${args.png} (${picture.w}x${picture.h} px, stage ${parts.stageCols}x${parts.rows - 1} cells + phrase row, ${kib} KiB base64 of the ${FRAME_BUDGET_BYTES / 1024} KiB frame budget, ${artName()}): ${picture.phrase}\n`);
 			return;
 		}
-		const lines = laneViewFrame(snapshot, width, t, options(colour), args.tier);
+		const lines = asDisplayed(laneViewFrame(snapshot, width, t, options(colour), tier));
 		if (args.svg !== undefined) {
 			writeFileSync(args.svg, svgOf(lines, width, args.dark));
 			process.stderr.write(`wrote ${args.svg} (${width} columns, ${lines.length} rows)\n${svgHint(args.svg, width, lines.length)}\n`);
 		} else {
-			const plain = args.colour === undefined;
-			process.stdout.write(`${(plain ? lines.map((line) => line.replace(ANSI, "")) : lines).join("\n")}\n`);
+			process.stdout.write(`${lines.join("\n")}\n`);
 		}
 		return;
 	}
 
-	const colour = args.colour ?? detectColour();
 	const length = scenarioMs(args.scenario);
 	const art = artName();
 	const startedAt = Date.now();
@@ -278,9 +303,12 @@ function main(): void {
 	const draw = (): void => {
 		const t = (Date.now() - startedAt) * args.speed;
 		const snapshot = snapshotAt(t, args.scenario);
-		const lines = [...laneViewFrame(snapshot, columns(), t, options(colour), args.tier)];
+		const lines = [...asDisplayed(laneViewFrame(snapshot, columns(), t, options(colour), tier))];
 		const phrase = castLine(stageAt(snapshot).caption);
-		lines.push(`\x1b[2m${(snapshot.now / 1000).toFixed(1).padStart(4)}s / ${length / 1000}s  ×${args.speed}  ${args.scenario}  ${laneViewLiveliness(snapshot, columns(), args.rows)}  ${args.tier} ${art}  ${phrase}  (Ctrl+C: 종료)\x1b[0m`);
+		const width = columns();
+		const staged = laneViewParts(snapshot, width, t, options(colour), tier) !== undefined;
+		const footer = `${(snapshot.now / 1000).toFixed(1).padStart(4)}s / ${length / 1000}s  ×${args.speed}  ${args.scenario}  ${laneViewLiveliness(snapshot, width, args.rows, tier)}  ${staged ? tier : "graph"} ${art}  ${phrase}  (Ctrl+C: 종료)`;
+		lines.push(depth === "none" ? footer : `\x1b[2m${footer}\x1b[0m`);
 		let out = drawn > 0 ? `\x1b[${drawn}A\r` : "";
 		out += lines.map((line) => `${line}\x1b[K`).join("\n") + "\n";
 		if (lines.length < drawn) out += "\x1b[J";

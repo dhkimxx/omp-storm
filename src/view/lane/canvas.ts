@@ -98,6 +98,34 @@ export function textWidth(text: string): number {
 	return width;
 }
 
+/**
+ * The pieces of `text` a terminal draws as one glyph each, with the zero-width ones (controls, combining marks, joiners,
+ * bidi controls) dropped. Cutting a name goes through this list, so a combining sequence or a ZWJ emoji is never split.
+ */
+export function graphemes(text: string): string[] {
+	const out: string[] = [];
+	for (const glyph of glyphs(text)) if (glyphWidth(glyph) > 0) out.push(glyph);
+	return out;
+}
+
+/**
+ * Cuts `text` to `width` display cells, ending in an ellipsis when something was cut, at a grapheme boundary. The
+ * fallback for every label: a row can then be padded without measuring a half-drawn glyph.
+ */
+export function clipText(text: string, width: number): string {
+	if (width <= 0) return "";
+	if (textWidth(text) <= width) return text;
+	let out = "";
+	let used = 0;
+	for (const glyph of graphemes(text)) {
+		const w = glyphWidth(glyph);
+		if (used + w > width - 1) break;
+		out += glyph;
+		used += w;
+	}
+	return `${out}…`;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Colour reduction
 // ---------------------------------------------------------------------------------------------------------------

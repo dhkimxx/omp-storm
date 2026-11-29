@@ -10,7 +10,7 @@ import type { LaneIntent, LaneMilestone, LanePiece, LaneSnapshot, LaneSpan, Lane
 import { sequenceId } from "../src/view/stage/assets.ts";
 import { STAGE_ASSETS } from "../src/view/stage/baked.ts";
 import type { Species } from "../src/view/stage/cast.ts";
-import { type StageScene, stageScene } from "../src/view/stage/scene.ts";
+import { LOW_TIER_ACTOR_CAP, type StageScene, stageScene } from "../src/view/stage/scene.ts";
 import { ACTS, stageAt, stageBusy, stagePlan } from "../src/view/stage/sequencer.ts";
 
 type Steps = readonly (readonly [number, LaneState])[];
@@ -25,14 +25,23 @@ function spans(steps: Steps): LaneSpan[] {
 
 function snap(
 	lanes: readonly LaneSpec[],
-	over: { now?: number; phases?: readonly (readonly [number, RunPhase])[]; milestones?: LaneMilestone[]; complete?: boolean } = {},
+	over: { now?: number; phases?: readonly (readonly [number, RunPhase])[]; milestones?: LaneMilestone[]; complete?: boolean; closingPending?: true; closedAt?: number } = {},
 ): LaneSnapshot {
 	const phases = (over.phases ?? [[0, "workers"]]).map(([from, phase], i, all) => {
 		const next = all[i + 1];
 		return next === undefined ? { from, phase } : { from, to: next[0], phase };
 	});
 	const tracks: LaneTrack[] = lanes.map(({ steps, ...spec }, i) => ({ name: `lane${i}`, label: "구현", dependsOn: [], slot: i, intent: "write" as LaneIntent, ...spec, spans: spans(steps) }));
-	return { now: over.now ?? 60_000, phases, rounds: [0], lanes: tracks, complete: over.complete ?? false, milestones: over.milestones ?? [] };
+	return {
+		now: over.now ?? 60_000,
+		phases,
+		rounds: [0],
+		lanes: tracks,
+		complete: over.complete ?? false,
+		milestones: over.milestones ?? [],
+		...(over.closingPending === undefined ? {} : { closingPending: over.closingPending }),
+		...(over.closedAt === undefined ? {} : { closedAt: over.closedAt }),
+	};
 }
 
 const at = (snapshot: LaneSnapshot, now: number, motion = true): StageScene =>
@@ -61,6 +70,145 @@ describe("a retained acceptance is no integrated one", () => {
 			expect(distance(k1, director) < distance(k1, worker)).toBe(inRing);
 			expect(scene.bursts.filter(burst => burst.kind === "accept")).toEqual([]);
 		}
+	});
+});
+
+describe("one result's acceptance is not the lane's", () => {
+	const mixed = (): LaneSnapshot =>
+		snap([
+			{
+				steps: [[0, "running"]],
+				pieces: [{ id: "kept", state: "accepted", retained: true }, { id: "applied", state: "accepted" }],
+				judgedAt: [{ at: 8_000, kind: "accept", resultId: "applied" }, { at: 9_000, kind: "accept", resultId: "kept" }],
+			},
+			{ steps: [[0, "running"]], pieces: accepted("b1"), judgedAt: [{ at: 7_000, kind: "accept", resultId: "b1" }] },
+			{ intent: "read", steps: [[0, "running"]] },
+		]);
+
+	test("a kept row plays no approval and stays home while its applied sibling rings; awaiting names only the row", () => {
+		const snapshot = mixed();
+		const accepts = stagePlan(snapshot).acts.filter(act => act.kind === "accept");
+		expect(accepts.map(act => act.results ?? [])).toEqual([
+			[{ lane: 1, resultId: "b1" }],
+			[{ lane: 0, resultId: "applied" }],
+		]);
+		expect(accepts.map(act => act.at)).toEqual([7_000, 8_500]);
+		// The applied row waits for its delayed act; the kept row is not an acceptance at all.
+		expect(stageAt(snapshot, 8_100).awaitingRows).toEqual([{ lane: 0, resultId: "applied" }]);
+		const scene = at(snapshot, 20_000);
+		const director = scene.individuals.find(item => item.lane === -1)!;
+		const worker = scene.individuals.find(item => item.lane === 0)!;
+		expect(distance(piece(scene, "applied"), director) < distance(piece(scene, "applied"), worker)).toBe(true);
+		expect(distance(piece(scene, "kept"), worker) < distance(piece(scene, "kept"), director)).toBe(true);
+	});
+
+	test("a later row's approval does not pull an already accepted sibling back home", () => {
+		const snapshot = snap([
+			{ steps: [[0, "running"]], pieces: [{ id: "a1", state: "accepted" }, { id: "a2", state: "accepted" }], judgedAt: [{ at: 7_000, kind: "accept", resultId: "a1" }, { at: 8_200, kind: "accept", resultId: "a2" }] },
+			{ intent: "read", steps: [[0, "running"]] },
+		]);
+		const before = piece(at(snapshot, 8_400), "a1");
+		const after = piece(at(snapshot, 8_600), "a1");
+		expect(distance(before, after)).toBeLessThan(0.001);
+		expect(stageAt(snapshot, 8_400).awaitingRows).toEqual([{ lane: 0, resultId: "a2" }]);
+	});
+});
+
+describe("a closeout waits for the durable final report", () => {
+	const base = (complete: boolean): LaneSnapshot =>
+		snap([{ steps: [[0, "running"], [7_000, "accepted"]], pieces: accepted("w1"), judgedAt: [{ at: 7_000, kind: "accept" }] }], {
+			phases: [[0, "workers"], [12_000, "stopping"]],
+			complete,
+		});
+
+	test("while pending the team rests under 마무리 중: no finale pose, rainbow or lights-out dim", () => {
+		for (const complete of [true, false]) {
+			const early: LaneSnapshot = { ...base(complete), now: 12_500, closingPending: true };
+			const earlyMoment = stageAt(early, 12_500);
+			expect(earlyMoment.cast).toMatchObject({ rule: "stopping", species: "owl", pose: "rest", phrase: "마무리 중" });
+			expect(earlyMoment.closingAt).toBeUndefined();
+			const earlyScene = stageScene({ snapshot: early, moment: earlyMoment, cols: 36, rows: 4, t: 12_500, motion: true });
+			expect(earlyScene.rainbow).toBeUndefined();
+			expect(earlyScene.light).toBe(1);
+			// After the handoff into the team, the director rests; no finale pose is ever asked for.
+			const pending: LaneSnapshot = { ...base(complete), now: 14_000, closingPending: true };
+			const scene = stageScene({ snapshot: pending, moment: stageAt(pending, 14_000), cols: 36, rows: 4, t: 14_000, motion: true });
+			expect(scene.rainbow).toBeUndefined();
+			expect(scene.light).toBe(1);
+			expect(scene.individuals.some(item => item.lane === -1 && item.seq === sequenceId("owl", "director", "rest"))).toBe(true);
+			expect(scene.individuals.every(item => item.lane < 0)).toBe(true);
+			expect(scene.individuals.every(item => !item.seq.endsWith("/finale") && !item.seq.endsWith("/lights-out"))).toBe(true);
+		}
+	});
+
+	test("once the report is final, the closeout is clocked from it, not from the early stop", () => {
+		const final: LaneSnapshot = { ...base(true), now: 14_000, closedAt: 12_500 };
+		// Before the report's moment the stage must still look held, even though the snapshot now knows the report.
+		expect(stageAt(final, 12_400).cast.pose).toBe("rest");
+		expect(at(final, 12_400).rainbow).toBeUndefined();
+		const closeout = stagePlan(final).closeout!;
+		expect(closeout.kind).toBe("finale");
+		expect(closeout.at).toBeGreaterThanOrEqual(12_500);
+		expect(stageAt(final, closeout.at)?.closingAt).toBe(closeout.at);
+		expect(stageAt(final, closeout.at).closingUntil).toBe(closeout.until);
+		expect(at(final, closeout.at).rainbow).toBe(0);
+		expect(at(final, closeout.at + 1_000).rainbow).toBeGreaterThan(0);
+	});
+});
+
+describe("a text tier keeps three real actors and exact results", () => {
+	const lowSnapshot = (): LaneSnapshot =>
+		snap([
+			{ steps: [[0, "running"]], pieces: [{ id: "p01", state: "pending" }, { id: "p02", state: "reviewable" }] },
+			{ steps: [[0, "running"], [59_900, "blocked"]], pieces: [{ id: "p11", state: "pending" }], judgedAt: [{ at: 59_900, kind: "blocked" }] },
+			{ intent: "read", steps: [[0, "running"]], pieces: [{ id: "p21", state: "accepted" }], judgedAt: [{ at: 8_000, kind: "accept", resultId: "p21" }] },
+			{ steps: [[0, "running"]], pieces: [{ id: "p31", state: "pending" }, { id: "p32", state: "unmet" }] },
+			{ steps: [[0, "running"], [5_000, "idle"]], stoppedAt: [5_000], pieces: [{ id: "p41", state: "pending" }] },
+			{ steps: [[0, "running"]], pieces: [{ id: "p51", state: "pending" }] },
+		], { now: 60_000 });
+
+	test("three distinct glyph slots, exact swarm count without the stopped lane, no rain or long piece row", () => {
+		const snapshot = lowSnapshot();
+		const moment = stageAt(snapshot, 60_000);
+		const scene = stageScene({ snapshot, moment, cols: 28, rows: 4, t: 60_000, motion: true, tier: "t2" });
+		const actors = scene.individuals.filter(item => item.lane >= 0);
+		expect(actors).toHaveLength(LOW_TIER_ACTOR_CAP);
+		expect(actors.every(item => item.glyph !== undefined)).toBe(true);
+		expect(actors.map(item => item.lane).sort()).toEqual([0, 1, 2]);
+		// The blocked lane is represented, with its frozen edge and its bolt.
+		expect(actors.find(item => item.lane === 1)).toMatchObject({ blocked: true });
+		expect(actors.find(item => item.lane === 1)?.seq.endsWith("/blocked")).toBe(true);
+		expect(scene.bolts).toHaveLength(1);
+		for (let i = 0; i < actors.length; i++) for (let j = i + 1; j < actors.length; j++) {
+			expect(distance(actors[i]!, actors[j]!)).toBeGreaterThan(4);
+		}
+		// Stopped lane 4 is neither drawn nor counted; the exact remainder is 2.
+		expect(scene.swarm).toMatchObject({ count: 2, lanes: [3, 5] });
+		expect(actors.some(item => item.lane === 4)).toBe(false);
+		expect(scene.rain).toBe(0);
+		expect(scene.settled).toBe(true);
+		expect(scene.arms).toEqual([]);
+		// Individual pieces plus exact clusters account for every result once.
+		const clusters = scene.pieceClusters ?? [];
+		const total = scene.pieces.length + clusters.reduce((sum, cluster) => sum + cluster.count, 0);
+		expect(total).toBe(8);
+		for (const cluster of clusters) expect(cluster.count).toBe(cluster.ids.length);
+		// No long row: at most one cluster per drawn lane plus the shared hidden shelf.
+		expect(clusters.length).toBeLessThanOrEqual(4);
+		expect(clusters.filter(cluster => cluster.lane < 0)).toHaveLength(1);
+		expect(scene.pieces.length).toBeLessThanOrEqual(LOW_TIER_ACTOR_CAP + 4);
+	});
+
+	test("the image tier keeps the expressive five actors and every piece", () => {
+		const snapshot = lowSnapshot();
+		const moment = stageAt(snapshot, 60_000);
+		const scene = stageScene({ snapshot, moment, cols: 36, rows: 4, t: 60_000, motion: true });
+		expect(scene.individuals.filter(item => item.lane >= 0)).toHaveLength(5);
+		expect(scene.individuals.every(item => item.glyph === undefined)).toBe(true);
+		expect(scene.pieceClusters).toBeUndefined();
+		expect(scene.settled).toBeUndefined();
+		expect(scene.pieces.map(item => item.id).sort()).toEqual(["p01", "p02", "p11", "p21", "p31", "p32", "p41", "p51"]);
+		expect(scene.rain).toBeGreaterThan(0);
 	});
 });
 
@@ -176,6 +324,68 @@ describe("the view stays awake for what is still to play", () => {
 		// From the moment the acceptance is recorded until its act has played, the view must keep waking.
 		for (const now of [10_700, 11_000, 11_400, 12_000]) expect(stageBusy({ ...snapshot, now }, now), `at ${now}`).toBe(true);
 		expect(stageBusy({ ...snapshot, now: 20_000 }, 20_000)).toBe(false);
+	});
+});
+
+describe("a moment is drawn from its own time and state", () => {
+	test("a scene at an earlier moment uses that moment, not the snapshot's newer now", () => {
+		const snapshot = snap([{ steps: [[0, "running"], [15_000, "submitted"]], pieces: [{ id: "r", state: "reviewable" }] }], { now: 20_000 });
+		const moment = stageAt(snapshot, 10_000);
+		const scene = stageScene({ snapshot, moment, cols: 36, rows: 4, t: 10_000, motion: true });
+		const worker = scene.individuals.find(item => item.lane === 0)!;
+		expect(worker.state).toBe("running");
+		expect(worker.seq.endsWith("/work")).toBe(true);
+	});
+
+	test("a blocked orca and a resting octopus arm freeze while working ones keep moving", () => {
+		const orca = snap([
+			{ steps: [[0, "running"], [1_000, "reviewing"]] },
+			{ steps: [[0, "running"], [1_000, "blocked"]] },
+		], { now: 12_000 });
+		const orcaScene = (t: number) => stageScene({ snapshot: orca, moment: stageAt(orca, t), cols: 36, rows: 4, t, motion: true });
+		const early = orcaScene(5_000);
+		const late = orcaScene(11_000);
+		const blockedEarly = early.individuals.find(item => item.lane === 1)!;
+		const blockedLate = late.individuals.find(item => item.lane === 1)!;
+		const workingEarly = early.individuals.find(item => item.lane === 0)!;
+		const workingLate = late.individuals.find(item => item.lane === 0)!;
+		expect(blockedEarly).toMatchObject({ blocked: true, t: 0 });
+		expect(distance(blockedEarly, blockedLate)).toBeLessThan(0.001);
+		expect(distance(workingEarly, workingLate)).toBeGreaterThan(1);
+
+		const octopus = snap([
+			{ steps: [[0, "running"]] },
+			{ steps: [[0, "running"], [1_000, "blocked"]] },
+		], { now: 12_000 });
+		const arms = (t: number) => stageScene({ snapshot: octopus, moment: stageAt(octopus, t), cols: 36, rows: 4, t, motion: true }).arms;
+		const earlyArm = arms(5_000);
+		const lateArm = arms(11_000);
+		const blockedArmEarly = earlyArm.find(arm => arm.lane === 1)!;
+		const blockedArmLate = lateArm.find(arm => arm.lane === 1)!;
+		const workingArmEarly = earlyArm.find(arm => arm.lane === 0)!;
+		const workingArmLate = lateArm.find(arm => arm.lane === 0)!;
+		expect(blockedArmEarly.control.y).toBeCloseTo(blockedArmLate.control.y, 5);
+		expect(Math.abs(workingArmEarly.control.y - workingArmLate.control.y)).toBeGreaterThan(0.01);
+	});
+
+	test("a verdict plays once although the attempt changed; the owl keeps reviewable and unmet pieces distinct", () => {
+		const submits = snap([
+			{ steps: [[0, "submitted"]], pieces: [{ id: "r", state: "reviewable" }], judgedAt: [{ at: 5_000, kind: "submit", resultId: "r" }, { at: 6_000, kind: "submit", resultId: "r" }] },
+			{ intent: "read", steps: [[0, "running"]] },
+		], { now: 20_000 });
+		expect(stagePlan(submits).acts.filter(act => act.kind === "submit").map(act => act.at)).toEqual([5_000]);
+		const owl = snap([{ steps: [[0, "idle"]], pieces: [{ id: "s", state: "reviewable" }, { id: "u", state: "unmet" }] }], { now: 20_000 });
+		const scene = at(owl, 20_000);
+		expect(piece(scene, "s").state).toBe("reviewable");
+		expect(piece(scene, "u").state).toBe("unmet");
+		expect(piece(scene, "s").x).not.toBe(piece(scene, "u").x);
+	});
+
+	test("a budget line crossed before the first look dims from the look, never plays an accent from offset 0", () => {
+		const late: LaneSnapshot = { ...snap([{ steps: [[0, "running"]] }], { now: 31_400 }), observedFrom: 31_400, budgetWarnAt: 0 };
+		expect(stageAt(late, 0).dim).toBe(false);
+		expect(stageAt(late, 31_400).dim).toBe(true);
+		expect(stageAt(late, 31_400).acts.some(item => item.act.kind === "budget")).toBe(false);
 	});
 });
 

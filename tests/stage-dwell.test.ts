@@ -6,14 +6,22 @@
  */
 import { describe, expect, test } from "bun:test";
 import type { RunPhase } from "../src/view/appearance.ts";
-import type { LaneIntent, LaneMilestone, LaneSnapshot, LaneSpan, LaneState, LaneTrack } from "../src/view/lane/model.ts";
+import type { LaneIntent, LaneJudgment, LaneMilestone, LanePiece, LaneSnapshot, LaneSpan, LaneState, LaneTrack } from "../src/view/lane/model.ts";
 import { CAST_PHRASE, type CastRule, GATHER_MS, stageTracks } from "../src/view/stage/cast.ts";
 import { stagePhrase } from "../src/view/stage/render-pixels.ts";
 import { stageScene } from "../src/view/stage/scene.ts";
 import { CAST_DWELL_MS, type StageMoment, stageAt, stageBusy, stagePlan } from "../src/view/stage/sequencer.ts";
 
 type Steps = readonly (readonly [number, LaneState])[];
-interface LaneSpec { intent: LaneIntent; steps: Steps; unscoped?: true }
+interface LaneSpec {
+	intent: LaneIntent;
+	steps: Steps;
+	unscoped?: true;
+	stoppedAt?: readonly number[];
+	pieces?: readonly LanePiece[];
+	judgedAt?: readonly LaneJudgment[];
+	startedAt?: number;
+}
 
 function spans(steps: Steps): LaneSpan[] {
 	return steps.map(([from, state], i) => {
@@ -38,6 +46,10 @@ function snap(
 		slot: i,
 		intent: spec.intent,
 		...(spec.unscoped === undefined ? {} : { unscoped: spec.unscoped }),
+		...(spec.stoppedAt === undefined ? {} : { stoppedAt: spec.stoppedAt }),
+		...(spec.pieces === undefined ? {} : { pieces: spec.pieces }),
+		...(spec.judgedAt === undefined ? {} : { judgedAt: spec.judgedAt }),
+		...(spec.startedAt === undefined ? {} : { startedAt: spec.startedAt }),
 	}));
 	return {
 		now: over.now ?? 60_000,
@@ -183,7 +195,53 @@ describe("a brief cast never shows", () => {
 	});
 });
 
-/** A small deterministic generator: the same seed gives the same run. */
+describe("a wait cuts what is queued and a stop never returns on resumed work", () => {
+	test("a short queued wait ends the handoff at the wait, holds the seen species and returns without stale text", () => {
+		const full = snap([
+			{ intent: "read", steps: [[0, "running"]] },
+			{ intent: "write", steps: [[0, "reserved"], [5_000, "running"]] },
+		], { now: 12_000, phases: [[0, "workers"], [5_800, "waiting-user"], [5_900, "workers"]] });
+		const plan = stagePlan(full);
+		const handoff = plan.transitions.find(item => item.to === "octopus")!;
+		expect(handoff).toMatchObject({ at: 5_700, ms: 250, until: 5_800, kind: "crossfade" });
+		const waited = stageAt(full, 5_850);
+		expect(waited).toMatchObject({ cast: { rule: "waiting-user", species: "octopus" }, caption: { rule: "waiting-user", species: "octopus" } });
+		expect(waited.transition).toBeUndefined();
+		// Coming back: the same species enters at once, with no old transition and no stale phrase.
+		const back = stageAt(full, 5_950);
+		expect(back).toMatchObject({ cast: { rule: "split", species: "octopus" }, caption: { rule: "split", species: "octopus" } });
+		expect(back.transition).toBeUndefined();
+	});
+
+	test("a stop delayed past the new work is dropped: the resumed worker plays work, not the old stop", () => {
+		const full = snap([
+			{ intent: "write", steps: [[0, "running"], [9_000, "idle"], [9_800, "running"]], stoppedAt: [9_500] },
+			{ intent: "read", steps: [[0, "running"]] },
+		], { now: 12_000 });
+		const plan = stagePlan(full);
+		expect(plan.acts.filter(act => act.kind === "user-stop")).toEqual([]);
+		expect(plan.dropped.filter(act => act.kind === "user-stop").map(act => act.lanes)).toEqual([[0]]);
+		const scene = (now: number) => stageScene({ snapshot: { ...full, now }, moment: stageAt({ ...full, now }, now), cols: 36, rows: 4, t: now, motion: true });
+		// Before the restart it is off stage; after it, the worker plays its work loop.
+		expect(scene(9_600).individuals.some(item => item.lane === 0)).toBe(false);
+		expect(scene(10_000).individuals.every(item => !item.seq.endsWith("/user-stop"))).toBe(true);
+		expect(scene(11_500).individuals.find(item => item.lane === 0)?.seq.endsWith("/work")).toBe(true);
+	});
+
+	test("an accent a wait drops does not spend the following accent's slot", () => {
+		const full = snap([
+			{ intent: "write", steps: [[0, "running"], [9_000, "accepted"]] },
+			{ intent: "write", steps: [[0, "running"], [9_600, "accepted"]] },
+			{ intent: "write", steps: [[0, "running"], [10_200, "accepted"]] },
+			{ intent: "write", steps: [[0, "running"]] },
+		], { now: 20_000, phases: [[0, "workers"], [10_000, "waiting-user"], [10_050, "workers"]] });
+		const plan = stagePlan(full);
+		expect(plan.acts.filter(act => act.kind === "accept").map(act => [act.at, act.lanes])).toEqual([[9_000, [0]], [10_500, [2]]]);
+		expect(plan.dropped.filter(act => act.kind === "accept").map(act => [act.at, act.lanes, act.until])).toEqual([[10_500, [1], 10_000]]);
+	});
+});
+
+
 function rng(seed: number): () => number {
 	let state = seed >>> 0;
 	return () => {

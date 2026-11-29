@@ -9,22 +9,25 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { grey, pack } from "../src/view/lane/colour.ts";
-import type { LanePiece, LaneSnapshot, LaneTrack } from "../src/view/lane/model.ts";
+import { Canvas } from "../src/view/lane/canvas.ts";
+import { grey, lookOf, pack } from "../src/view/lane/colour.ts";
+import type { LanePiece, LaneSnapshot, LaneState, LaneTrack } from "../src/view/lane/model.ts";
 import type { Species } from "../src/view/stage/cast.ts";
 import { sequenceId, type StageAssets } from "../src/view/stage/assets.ts";
 import { BakedAssets, STAGE_ASSETS, STAGE_ASSETS_SCHEMA } from "../src/view/stage/baked.ts";
 import { stagePalette } from "../src/view/stage/palette.ts";
 import { decodePng, indexedPng } from "../src/view/stage/png.ts";
 import { halfBlockRows, stageCellsFrame, stageLaneColours, stagePhrase, stagePicture } from "../src/view/stage/render-pixels.ts";
+import { paintStage, stageFrame } from "../src/view/stage/render-braille.ts";
 import { ARM_ROOT_RATIO, ARM_TIP_WIDTH_PX, armRadius, changeMask, pixelsPerDot, rasterStage } from "../src/view/stage/raster.ts";
-import { ANT_DIRECTOR_BASE_PX, ANT_FLOOR_PX, ANT_WORKER_FEET_PX, changeStyle, requestableSequences, stageScene } from "../src/view/stage/scene.ts";
+import { ANT_DIRECTOR_BASE_PX, ANT_FLOOR_PX, ANT_WORKER_FEET_PX, changeStyle, LOW_TIER_GLYPH, requestableSequences, stageScene } from "../src/view/stage/scene.ts";
 import { stageAt } from "../src/view/stage/sequencer.ts";
+import { actorMask, birdMask, dotClass, type DotClass, type DotMask } from "../src/view/stage/terminal-art.ts";
+import { FAKE_ART } from "./stage-fake-art.ts";
 import {
 	encodeStageFrame,
 	FRAME_BUDGET_BYTES,
 	joinStageRows,
-	MAX_STRETCH,
 	PLACEMENT_TOGGLE,
 	selectStageTier,
 	type StageDrawTier,
@@ -153,20 +156,15 @@ describe("the image channel", () => {
 		expect(encoded).toBe(2);
 	});
 
-	test("frames over 32 KiB stretch the interval to 2x, then 4x, and no further", () => {
-		const channel = new StageImageChannel("k", sized(40 * 1024));
-		expect(channel.stretch).toBe(1);
-		channel.frame(0, 85, pixels);
-		expect(channel.stretch).toBe(2);
-		// Not due before twice the interval.
+	test("the payload cap admits 32 KiB but does not send a byte over it or replace the last visible frame", () => {
+		let bytes = FRAME_BUDGET_BYTES;
+		const channel = new StageImageChannel("k", () => "A".repeat(bytes));
+		expect(channel.frame(0, 85, pixels)?.data.length).toBe(FRAME_BUDGET_BYTES);
+		bytes++;
+		expect(channel.frame(85, 85, pixels)).toBeUndefined();
 		expect(channel.frames).toBe(1);
-		channel.frame(100, 85, pixels);
-		expect(channel.frames).toBe(1);
-		channel.frame(170, 85, pixels);
-		expect(channel.stretch).toBe(MAX_STRETCH);
-		for (let t = 170; t < 3_000; t += 85) channel.frame(t, 85, pixels);
-		expect(channel.stretch).toBe(MAX_STRETCH);
-		expect(channel.demoted).toBe(false);
+		expect(channel.demoted).toBe(true);
+		expect(channel.showing).toBe(true);
 	});
 
 	test("over 400 KiB a second even at 4x, the stage drops to T2 and the channel draws nothing more", () => {
@@ -185,12 +183,12 @@ describe("the image channel", () => {
 	});
 
 	test("under half the budget for a while, the interval comes back down", () => {
-		let size = 40 * 1024;
+		let size = 30 * 1024;
 		const channel = new StageImageChannel("k", () => "A".repeat(size));
-		channel.frame(0, 85, pixels);
+		for (let t = 0; t <= 130; t += 10) channel.frame(t, 10, pixels);
 		expect(channel.stretch).toBe(2);
 		size = 1024;
-		for (let t = 200; t < 4_000; t += 85) channel.frame(t, 85, pixels);
+		for (let t = 200; t < 5_000; t += 85) channel.frame(t, 85, pixels);
 		expect(channel.stretch).toBe(1);
 	});
 });
@@ -251,21 +249,21 @@ describe("T2 half blocks", () => {
 		for (const lanes of [7, 16, 30]) {
 			for (const cols of [28, 29, 30, 36, 48]) {
 				const snap = crowd(lanes);
-				const swarm = stageScene({ snapshot: snap, moment: stageAt(snap, snap.now, true), cols, rows: 4, t: 0, motion: false }).swarm?.count;
+				const swarm = stageScene({ snapshot: snap, moment: stageAt(snap, snap.now, true), cols, rows: 4, t: 0, motion: false, tier: "t2" } as Parameters<typeof stageScene>[0]).swarm?.count;
 				if (swarm === undefined) continue;
 				crowded++;
 				const row = stageCellsFrame(snap, cols, 5, 0, { motion: true, dark: true }).at(-1)!;
 				expect(visibleWidth(row)).toBe(cols);
-				expect(row.replace(ANSI, "").trimEnd()).toEndWith(` +${swarm}`);
-				const phrase = stagePhrase(snap, cols, 4, true);
+				expect(row.replace(ANSI, "").trimEnd()).toEndWith(` 외${swarm}`);
+				const phrase = stagePhrase(snap, cols, 4, true, "t2");
 				expect(visibleWidth(phrase)).toBeLessThanOrEqual(cols);
-				expect(phrase).toEndWith(` +${swarm}`);
+				expect(phrase).toEndWith(` 외${swarm}`);
+				// The stage's actor overflow is not the graph's folded-row count, and no word is cut in half.
+				expect(phrase).not.toContain("+");
+				expect(phrase).not.toContain("맡기…");
 			}
 		}
 		expect(crowded).toBeGreaterThanOrEqual(10);
-		// 28 columns: the 25-cell line and " +1" do not both fit.
-		expect(stagePhrase(crowd(7), 28, 4, true)).toBe("문어 · 일을 나눠 맡기는 … +1");
-		expect(stagePhrase(crowd(16), 28, 4, true)).toBe("문어 · 일을 나눠 맡기는… +10");
 	});
 });
 
@@ -553,7 +551,7 @@ describe("backgrounds and species changes", () => {
 		}
 	});
 
-	test("at T2 the flock is bright dots even when the bird sprite is baked; at T1 the sprite is drawn", () => {
+	test("at T2 the flock is hand-authored bird silhouettes, independent of the T1 sheets", () => {
 		const snap: LaneSnapshot = { ...snapshot(["running"], ["read"]), now: 500, milestones: [{ at: 0, kind: "start" }] };
 		const scene = stageScene({ snapshot: snap, moment: stageAt(snap, 500, true), cols: 30, rows: 4, t: 500, motion: true });
 		expect(scene.species).toBe("starling");
@@ -570,9 +568,15 @@ describe("backgrounds and species changes", () => {
 			frame: (id, _t, tier) => (id === "starling/worker/fly" ? dimBird(tier) : undefined),
 		};
 		const none: StageAssets = { meta: () => undefined, frame: () => undefined };
-		const draw = (tier: "t1" | "t2", assets: StageAssets) => rasterStage({ scene, snapshot: snap, tier, cols: 30, rows: 4, dark: true, liveT: 500, motion: true, assets }).rgb;
+		const draw = (tier: "t1" | "t2", assets: StageAssets, s = scene) => rasterStage({ scene: s, snapshot: snap, tier, cols: 30, rows: 4, dark: true, liveT: 500, motion: true, assets }).rgb;
 		expect(draw("t2", withBird)).toEqual(draw("t2", none));
 		expect(draw("t1", withBird)).not.toEqual(draw("t1", none));
+		// The flock is more than dots: its chevrons span several half-block pixels, not one each.
+		const birds = draw("t2", none);
+		const empty = draw("t2", none, { ...scene, flock: [] });
+		let changed = 0;
+		for (let i = 0; i < birds.length; i += 3) if (birds[i] !== empty[i] || birds[i + 1] !== empty[i + 1] || birds[i + 2] !== empty[i + 2]) changed++;
+		expect(changed).toBeGreaterThan(18);
 	});
 
 	test("the octopus's arm meets the tip sprite at its width: 5.2 px at T1, the same share of a cell at T2, never under a pixel", () => {
@@ -710,5 +714,400 @@ describe("the art holds exactly the sequences the scene can ask for", () => {
 		expect(requestableSequences("owl").some(id => id.startsWith("owl/worker/"))).toBe(false);
 		expect(requestableSequences("owl")).toContain("owl/director/edit");
 		expect(requestableSequences("starling")).toEqual(["starling/fx/background", "starling/director/gather", "starling/worker/fly"]);
+	});
+});
+
+describe("hand-authored terminal art", () => {
+	const NO_ART: StageAssets = { meta: () => undefined, frame: () => undefined };
+	const SPECIES = ["octopus", "bee", "ant", "orca", "owl", "starling"] as const;
+
+	/** One working cast per species; the starlings gather from a replan a second ago. */
+	function speciesSnapshot(species: Species): LaneSnapshot {
+		switch (species) {
+			case "octopus":
+				return snapshot(["running", "running"], ["read", "write"]);
+			case "bee":
+				return snapshot(["running", "running"], ["read", "read"]);
+			case "ant": {
+				const s = snapshot(["running", "running", "reserved"], ["write", "write", "write"]);
+				Object.assign(s.lanes[0]!, { job: true, intent: "job", unscoped: true });
+				s.lanes[1]!.unscoped = true;
+				return s;
+			}
+			case "orca":
+				return snapshot(["reviewing", "reviewing"], ["write", "write"]);
+			case "owl":
+				return snapshot(["idle", "submitted"], ["write", "read"]);
+			case "starling":
+				return { ...snapshot(["running"], ["read"]), milestones: [{ at: 0, kind: "start" }, { at: 59_000, kind: "replan" }] };
+		}
+	}
+
+	const sceneOf = (snap: LaneSnapshot, cols: number, rows: number, tier: "t1" | "t2" | "t3") =>
+		stageScene({ snapshot: snap, moment: stageAt(snap, snap.now, true), cols, rows, t: 1_000, motion: true, tier } as Parameters<typeof stageScene>[0]);
+
+	/** The picture with its actors, results and weather removed: what the species' world alone puts on stage. */
+	const bareOf = (scene: ReturnType<typeof sceneOf>) => {
+		const { rainbow: _rainbow, wipe: _wipe, change: _change, ...rest } = scene;
+		return { ...rest, individuals: [], pieces: [], pieceClusters: [], flock: [], arms: [], bolts: [], bursts: [] };
+	};
+
+	const pixels = (snap: LaneSnapshot, cols: number, rows: number, dark = true) =>
+		stagePicture(snap, cols, rows, 1_000, { motion: true, dark }, "t2", NO_ART).rgb;
+
+	const lum = (rgb: Uint8Array): Int16Array => {
+		const out = new Int16Array(rgb.length / 3);
+		for (let i = 0; i < out.length; i++) out[i] = (grey(pack(rgb[i * 3]!, rgb[i * 3 + 1]!, rgb[i * 3 + 2]!)) >> 16) & 0xff;
+		return out;
+	};
+	const differing = (a: Int16Array, b: Int16Array, min = 24): number => {
+		let n = 0;
+		for (let i = 0; i < a.length; i++) if (Math.abs(a[i]! - b[i]!) > min) n++;
+		return n;
+	};
+
+	const braille = (snap: LaneSnapshot, cols: number, rows: number, dark = true, motion = false, t = 0): string[] =>
+		stageFrame({ ...snap }, cols, rows, t, { motion, colour: "256", dark }, NO_ART).map(row => row.replace(ANSI, ""));
+
+	const differingCells = (a: readonly string[], b: readonly string[]): number => {
+		let n = 0;
+		for (let row = 0; row < a.length - 1; row++) {
+			const x = [...a[row]!];
+			const y = [...b[row]!];
+			for (let i = 0; i < Math.max(x.length, y.length); i++) if (x[i] !== y[i]) n++;
+		}
+		return n;
+	};
+
+	const countDots = (mask: DotMask | undefined, cls: DotClass): number => {
+		if (mask === undefined) return 0;
+		let n = 0;
+		for (let y = 0; y < mask.h; y++) for (let x = 0; x < mask.w; x++) if (dotClass(mask, x, y) === cls) n++;
+		return n;
+	};
+
+	test("the hero masks carry every species' major cue, including cues that survive without colour", () => {
+		const runs = (mask: DotMask, y: number, cls: DotClass): number => {
+			let n = 0;
+			let inked = false;
+			for (let x = 0; x < mask.w; x++) {
+				const hit = dotClass(mask, x, y) === cls;
+				if (hit && !inked) n++;
+				inked = hit;
+			}
+			return n;
+		};
+		const ants = actorMask("ant", "director")!;
+		expect([ants.w, ants.h]).toEqual([32, 14]);
+		expect(countDots(ants, "body")).toBeGreaterThan(40);
+		// Three separated body lobes on the thorax row, two antennae and six legs in thin ink.
+		expect(runs(ants, 4, "body")).toBeGreaterThanOrEqual(3);
+		expect(countDots(ants, "thin")).toBeGreaterThan(8);
+		const legColumns = new Set<number>();
+		for (let y = 10; y < ants.h; y++) for (let x = 0; x < ants.w; x++) if (dotClass(ants, x, y) === "thin") legColumns.add(x);
+		expect(legColumns.size).toBeGreaterThanOrEqual(6);
+		const bees = actorMask("bee", "director")!;
+		expect(countDots(bees, "thin")).toBeGreaterThan(8);
+		expect(countDots(bees, "shade")).toBeGreaterThan(8);
+		// Octopus: eyes plus separate arms on the bottom row.
+		const octopus = actorMask("octopus", "director")!;
+		expect(countDots(octopus, "eye")).toBeGreaterThan(1);
+		expect(runs(octopus, 10, "body")).toBeGreaterThanOrEqual(4);
+		// Orca: a long body and the two-tone white flank.
+		const orca = actorMask("orca", "director")!;
+		expect(countDots(orca, "body")).toBeGreaterThan(30);
+		expect(countDots(orca, "shade")).toBeGreaterThan(8);
+		// Owl: two separate cut-out eye sockets, not coloured dots.
+		const owl = actorMask("owl", "director")!;
+		expect(countDots(owl, "hole")).toBeGreaterThanOrEqual(8);
+		expect(runs(owl, 4, "hole")).toBeGreaterThanOrEqual(2);
+		// Starling: spread wings are large thin/body strokes; the flock bird stays tiny.
+		const starling = actorMask("starling", "director")!;
+		expect(countDots(starling, "thin")).toBeGreaterThan(10);
+		expect(countDots(starling, "body")).toBeGreaterThan(8);
+		expect(countDots(birdMask(false), "body")).toBeGreaterThan(2);
+		expect(countDots(birdMask(false), "thin")).toBeGreaterThan(1);
+		// The owl has no worker: null art is honest, not a made-up animal.
+		expect(actorMask("owl", "worker")).toBeUndefined();
+	});
+
+	test("every species has a separate silhouette at 28x4 and 36x7 in both text tiers", () => {
+		for (const [cols, rows] of [[28, 4], [36, 7]] as const) {
+			const pictures = new Map<(typeof SPECIES)[number], { t2: Int16Array; braille: string[] }>();
+			for (const species of SPECIES) {
+				const snap = speciesSnapshot(species);
+				const scene = sceneOf(snap, cols, rows, "t2");
+				const drawn = stagePicture(snap, cols, rows, 1_000, { motion: true, dark: true }, "t2", NO_ART);
+				const bare = rasterStage({ scene: bareOf(scene), snapshot: snap, tier: "t2", cols, rows, dark: true, liveT: 1_000, motion: true, assets: NO_ART });
+				expect(drawn.w).toBe(cols);
+				expect(drawn.h).toBe(rows * 2);
+				expect(differing(lum(drawn.rgb), lum(bare.rgb), 20), `${species} ${cols}x${rows} actor ink`).toBeGreaterThan(8);
+				const rowsOut = braille(snap, cols, rows + 1, true, true, 1_000);
+				expect(rowsOut.every(row => visibleWidth(row) === cols), `${species} ${cols}x${rows} braille width`).toBe(true);
+				expect(rowsOut.slice(0, -1).join("").replace(/[ ⠀]/gu, "").length, `${species} ${cols}x${rows} braille ink`).toBeGreaterThan(4);
+				pictures.set(species, { t2: lum(drawn.rgb), braille: rowsOut });
+			}
+			for (let i = 0; i < SPECIES.length; i++) {
+				for (let k = i + 1; k < SPECIES.length; k++) {
+					const a = pictures.get(SPECIES[i]!)!;
+					const b = pictures.get(SPECIES[k]!)!;
+					expect(differing(a.t2, b.t2, 20), `${SPECIES[i]} vs ${SPECIES[k]} T2 ${cols}x${rows}`).toBeGreaterThan(3);
+					expect(differingCells(a.braille, b.braille), `${SPECIES[i]} vs ${SPECIES[k]} T3 ${cols}x${rows}`).toBeGreaterThan(1);
+				}
+			}
+		}
+	});
+
+	test("at 28x4 one large hero dominates compact lane markers in actual pixels", () => {
+		for (const species of SPECIES) {
+			const snap = speciesSnapshot(species);
+			const scene = sceneOf(snap, 28, 4, "t2");
+			const director = scene.individuals.find(item => item.lane === -1)!;
+			expect(director.glyph, `${species} director glyph`).toEqual(LOW_TIER_GLYPH.director);
+			const actors = scene.individuals.filter(item => item.lane >= 0);
+			for (const actor of actors) expect(actor.glyph, `${species} marker glyph`).toEqual(LOW_TIER_GLYPH.actor);
+			const drawn = stagePicture(snap, 28, 4, 1_000, { motion: true, dark: true }, "t2", NO_ART);
+			const bare = rasterStage({ scene: bareOf(scene), snapshot: snap, tier: "t2", cols: 28, rows: 4, dark: true, liveT: 1_000, motion: true, assets: NO_ART });
+			const a = lum(drawn.rgb);
+			const b = lum(bare.rgb);
+			const inkAt = (cx: number, cy: number, mask: DotMask): number => {
+				const x0 = Math.round(cx) - Math.floor(mask.w / 2);
+				const y0 = Math.round(cy) - Math.floor(mask.h / 2);
+				let n = 0;
+				for (let py = Math.max(0, Math.floor(y0 / 2)); py <= Math.min(drawn.h - 1, Math.floor((y0 + mask.h - 1) / 2)); py++) {
+					for (let px = Math.max(0, Math.floor(x0 / 2)); px <= Math.min(drawn.w - 1, Math.floor((x0 + mask.w - 1) / 2)); px++) {
+						if (Math.abs(a[py * drawn.w + px]! - b[py * drawn.w + px]!) > 20) n++;
+					}
+				}
+				return n;
+			};
+			const hero = inkAt(director.x, director.y, actorMask(species, "director")!);
+			expect(hero, `${species} hero ink`).toBeGreaterThan(10);
+			for (const actor of actors) {
+				const marker = inkAt(actor.x, actor.y, actorMask(species, "worker")!);
+				expect(marker * 2, `${species} marker ${actor.lane} (${marker}) vs hero ${hero}`).toBeLessThan(hero);
+			}
+		}
+	});
+
+	test("the owl's two eye holes stay holes even with an accepted result behind them", () => {
+		const snap = speciesSnapshot("owl");
+		const scene = sceneOf(snap, 28, 4, "t2");
+		const director = scene.individuals.find(item => item.lane === -1)!;
+		const owl = actorMask("owl", "director")!;
+		const holes: { x: number; y: number }[] = [];
+		for (let y = 0; y < owl.h; y++) for (let x = 0; x < owl.w; x++) if (dotClass(owl, x, y) === "hole") holes.push({ x, y });
+		expect(new Set(holes.map(hole => hole.x)).size).toBeGreaterThanOrEqual(4);
+		const x0 = Math.round(director.x) - Math.floor(owl.w / 2);
+		const y0 = Math.round(director.y) - Math.floor(owl.h / 2);
+		const hole = holes[0]!;
+		const withPiece = {
+			...scene,
+			pieces: [{ id: "behind", lane: 0, x: x0 + hole.x, y: y0 + hole.y, state: "accepted" as const, excluded: false, alpha: 1 }],
+		};
+		const p = rasterStage({ scene: withPiece, snapshot: snap, tier: "t2", cols: 28, rows: 4, dark: true, liveT: 0, motion: false, assets: NO_ART });
+		const i = (Math.floor((y0 + hole.y) / 2) * p.w + Math.floor((x0 + hole.x) / 2)) * 3;
+		const bg = lookOf(true).background;
+		expect([p.rgb[i], p.rgb[i + 1], p.rgb[i + 2]]).toEqual([(bg >> 16) & 0xff, (bg >> 8) & 0xff, bg & 0xff]);
+	});
+
+	test("T2 reads on dark and light themes, keeps a strong top/bottom ink, and does not sample the T1 sheets", () => {
+		const snap = speciesSnapshot("octopus");
+		const scene = sceneOf(snap, 28, 4, "t2");
+		const bare = bareOf(scene);
+		const dark = stagePicture(snap, 28, 4, 1_000, { motion: true, dark: true }, "t2", NO_ART);
+		const light = stagePicture(snap, 28, 4, 1_000, { motion: true, dark: false }, "t2", NO_ART);
+		expect(dark.rgb).not.toEqual(light.rgb);
+		for (const [name, p, darkLook] of [["dark", dark, true], ["light", light, false]] as const) {
+			const bg = rasterStage({ scene: bare, snapshot: snap, tier: "t2", cols: 28, rows: 4, dark: darkLook, liveT: 1_000, motion: true, assets: NO_ART });
+			const a = lum(p.rgb);
+			const b = lum(bg.rgb);
+			let strong = 0;
+			for (let i = 0; i < a.length; i++) if (Math.abs(a[i]! - b[i]!) > 40) strong++;
+			expect(strong, `${name} theme contrast`).toBeGreaterThan(10);
+		}
+		// The T1 path still uses the art; T2's silhouettes are the same with or without the sheets.
+		const t2Art = stageCellsFrame(snap, 28, 5, 1_000, { motion: true, dark: true }, NO_ART);
+		const t2Fake = stageCellsFrame(snap, 28, 5, 1_000, { motion: true, dark: true }, STAGE_ASSETS);
+		expect(t2Art).toEqual(t2Fake);
+		const t1None = stagePicture(snap, 28, 4, 1_000, { motion: true, dark: true }, "t1", NO_ART);
+		const t1Baked = stagePicture(snap, 28, 4, 1_000, { motion: true, dark: true }, "t1", STAGE_ASSETS);
+		expect(t1None.rgb).not.toEqual(t1Baked.rgb);
+	});
+
+	test("rain is absent from both text tiers, so it cannot hide the smallest actors", () => {
+		const snap = speciesSnapshot("octopus");
+		const scene = sceneOf(snap, 40, 7, "t3");
+		const dry = { ...scene, rain: 0 };
+		const rainy = { ...scene, rain: 1 };
+		const t2 = (s: typeof scene) => rasterStage({ scene: s, snapshot: snap, tier: "t2", cols: 40, rows: 7, dark: true, liveT: 0, motion: true, assets: NO_ART }).rgb;
+		expect(t2(dry)).toEqual(t2(rainy));
+		const paint = (s: typeof scene): string[] => {
+			const canvas = new Canvas(40, 8, lookOf(true));
+			paintStage(s, snap, canvas, { dark: true, bg: lookOf(true).background }, 0, true, NO_ART);
+			return canvas.rows("truecolor");
+		};
+		expect(paint(dry)).toEqual(paint(rainy));
+	});
+
+	test("StagePicture.artAvailable is true for T2 and only for a drawable T1 director", () => {
+		const snap = speciesSnapshot("octopus");
+		expect(stagePicture(snap, 36, 4, 0, { motion: false, dark: true }, "t2", NO_ART).artAvailable).toBe(true);
+		expect(stagePicture(snap, 36, 4, 0, { motion: false, dark: true }, "t1", FAKE_ART).artAvailable).toBe(true);
+		const missingDirector: StageAssets = {
+			meta: id => (id.endsWith("/director/work") ? undefined : FAKE_ART.meta(id)),
+			frame: (id, t, tier) => (id.endsWith("/director/work") ? undefined : FAKE_ART.frame(id, t, tier)),
+		};
+		expect(stagePicture(snap, 36, 4, 0, { motion: false, dark: true }, "t1", missingDirector).artAvailable).toBe(false);
+		const missingSheet: StageAssets = {
+			meta: id => (id.endsWith("/director/work") ? FAKE_ART.meta(id) : undefined),
+			frame: () => undefined,
+		};
+		expect(stagePicture(snap, 36, 4, 0, { motion: false, dark: true }, "t1", missingSheet).artAvailable).toBe(false);
+		// A scene with no director at all is not a drawable picture, even if a worker's sheet is present.
+		const scene = sceneOf(snap, 36, 4, "t1");
+		const workerOnly = { ...scene, individuals: scene.individuals.filter(item => item.lane >= 0) };
+		expect(rasterStage({ scene: workerOnly, snapshot: snap, tier: "t1", cols: 36, rows: 4, dark: true, liveT: 0, motion: false, assets: FAKE_ART }).artAvailable).toBe(false);
+	});
+
+	test("a mixed retained/accept caption names both counts and never says all were merged", () => {
+		const mixed = snapshot(["running", "accepted", "accepted"], ["read", "write", "write"]);
+		Object.assign(mixed.lanes[2]!, { retained: true });
+		for (const cols of [28, 48]) {
+			for (const phrase of [stagePhrase(mixed, cols, 4, false), stagePhrase(mixed, cols, 4, false, "t3")]) {
+				expect(phrase).toContain("수용1");
+				expect(phrase).toContain("보존1");
+				expect(phrase).not.toContain("수용2");
+				expect(phrase).not.toMatch(/모두|전부/);
+			}
+		}
+		// When the row is too narrow for all four state counts, acceptance is all-or-nothing: a lone 수용N would imply
+		// every accepted result was merged, so the caption drops both counts instead.
+		const crowded = snapshot(["blocked", "reserved", "accepted", "accepted"], ["write", "write", "write", "write"]);
+		Object.assign(crowded.lanes[3]!, { retained: true });
+		const narrow = stagePhrase(crowded, 28, 4, false);
+		expect(narrow).toContain("막힘1");
+		expect(narrow).toContain("대기1");
+		expect(narrow.includes("수용1")).toBe(narrow.includes("보존1"));
+	});
+
+	test("a state is a shape above the head, and the phrase names its count: wait, blocked, approval, retained", () => {
+		const stateSnap = (second: LaneState, retained = false): LaneSnapshot => {
+			const s = snapshot(["running", second], ["read", "write"]);
+			if (retained) Object.assign(s.lanes[1]!, { retained: true });
+			return s;
+		};
+		const work = stateSnap("running");
+		const wait = stateSnap("reserved");
+		const blocked = stateSnap("blocked");
+		const accepted = stateSnap("accepted");
+		const kept = stateSnap("accepted", true);
+		const frames = [work, wait, blocked, accepted, kept].map(s => braille(s, 40, 8));
+		for (let i = 0; i < frames.length; i++) {
+			for (let k = i + 1; k < frames.length; k++) expect(differingCells(frames[i]!, frames[k]!), `${i} vs ${k} 40x8`).toBeGreaterThan(0);
+		}
+		// At the 28x4 minimum the marks give way to the caption, which still names every state exactly.
+		expect(stagePhrase(wait, 28, 4, false, "t3")).toContain("대기1");
+		expect(stagePhrase(blocked, 28, 4, false, "t3")).toContain("막힘1");
+		expect(stagePhrase(accepted, 28, 4, false, "t3")).toContain("수용1");
+		expect(stagePhrase(kept, 28, 4, false, "t3")).toContain("보존1");
+		expect(stagePhrase(wait, 40, 7, false, "t3")).toContain("대기1");
+		expect(stagePhrase(blocked, 40, 7, false, "t3")).toContain("막힘1");
+		expect(stagePhrase(accepted, 40, 7, false, "t3")).toContain("수용1");
+		expect(stagePhrase(kept, 40, 7, false, "t3")).toContain("보존1");
+		expect(stagePhrase(work, 40, 7, false, "t3")).toBe("문어 · 일을 나눠 맡기는 중");
+		// T2 carries the same marks, so state reads from the still picture too.
+		const t2 = (s: LaneSnapshot) => lum(pixels(s, 40, 7, true));
+		expect(differing(t2(work), t2(blocked), 20)).toBeGreaterThan(2);
+		expect(differing(t2(work), t2(wait), 20)).toBeGreaterThan(2);
+		expect(differing(t2(accepted), t2(kept), 20), "approval vs kept").toBeGreaterThan(0);
+	});
+
+	test("an unknown result is neutral, not a spray of lane colours", () => {
+		const snap = speciesSnapshot("octopus");
+		const scene = sceneOf(snap, 28, 4, "t2");
+		const bare = bareOf(scene);
+		const at = (state: "pending" | "reviewable" | "accepted" | "unmet", x: number): { r: number; g: number; b: number }[] => {
+			const withPiece = {
+				...bare,
+				pieces: [{ id: state, lane: 0, x, y: 7, state, excluded: false, alpha: 1 }],
+			};
+			const ink = rasterStage({ scene: withPiece, snapshot: snap, tier: "t2", cols: 28, rows: 4, dark: true, liveT: 0, motion: false, assets: NO_ART });
+			const base = rasterStage({ scene: bare, snapshot: snap, tier: "t2", cols: 28, rows: 4, dark: true, liveT: 0, motion: false, assets: NO_ART });
+			const out: { r: number; g: number; b: number }[] = [];
+			for (let py = Math.floor(7 / 2) - 2; py <= Math.floor(7 / 2) + 2; py++) {
+				for (let px = Math.floor(x / 2) - 2; px <= Math.floor(x / 2) + 2; px++) {
+					if (px < 0 || py < 0 || px >= ink.w || py >= ink.h) continue;
+					const i = (py * ink.w + px) * 3;
+					if (ink.rgb[i] === base.rgb[i] && ink.rgb[i + 1] === base.rgb[i + 1] && ink.rgb[i + 2] === base.rgb[i + 2]) continue;
+					out.push({ r: ink.rgb[i]!, g: ink.rgb[i + 1]!, b: ink.rgb[i + 2]! });
+				}
+			}
+			return out;
+		};
+		const pending = at("pending", 8);
+		const reviewable = at("reviewable", 14);
+		const accepted = at("accepted", 20);
+		const unmet = at("unmet", 26);
+		expect(pending.length).toBeGreaterThan(0);
+		expect(reviewable.length).toBeGreaterThan(0);
+		expect(accepted.length).toBeGreaterThan(0);
+		expect(unmet.length).toBeGreaterThan(0);
+		for (const c of [...pending, ...reviewable]) expect(Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b)).toBeLessThanOrEqual(24);
+		expect(accepted.some(c => c.g > c.r + 8 && c.g > c.b + 8)).toBe(true);
+		expect(unmet.some(c => c.r > c.g + 8 && c.r > c.b + 8)).toBe(true);
+	});
+
+	test("a result never covers an actor's head: pieces are behind the actors", () => {
+		const snap = speciesSnapshot("octopus");
+		const scene = sceneOf(snap, 36, 7, "t2");
+		const director = scene.individuals.find(item => item.lane === -1)!;
+		const mask = actorMask("octopus", "director")!;
+		const head = {
+			...scene,
+			pieces: [{ id: "cover", lane: 0, x: director.x, y: director.y - mask.ay + 2, state: "accepted" as const, excluded: false, alpha: 1 }],
+		};
+		const noPiece = { ...scene, pieces: [] };
+		const withPiece = rasterStage({ scene: head, snapshot: snap, tier: "t2", cols: 36, rows: 7, dark: true, liveT: 0, motion: false, assets: NO_ART });
+		const without = rasterStage({ scene: noPiece, snapshot: snap, tier: "t2", cols: 36, rows: 7, dark: true, liveT: 0, motion: false, assets: NO_ART });
+		const x0 = Math.round(director.x) - mask.ax;
+		const y0 = Math.round(director.y) - mask.ay;
+		for (let dy = 0; dy < 4; dy++) {
+			for (let dx = 0; dx < mask.w; dx++) {
+				if (dotClass(mask, dx, dy) === undefined) continue;
+				const px = Math.floor((x0 + dx) / 2);
+				const py = Math.floor((y0 + dy) / 2);
+				if (px < 0 || py < 0 || px >= withPiece.w || py >= withPiece.h) continue;
+				const i = (py * withPiece.w + px) * 3;
+				expect([withPiece.rgb[i], withPiece.rgb[i + 1], withPiece.rgb[i + 2]], `head ${dx},${dy}`).toEqual([without.rgb[i], without.rgb[i + 1], without.rgb[i + 2]]);
+			}
+		}
+	});
+
+	test("motion off is one sampled frame at any time, in both text tiers", () => {
+		const snap = speciesSnapshot("octopus");
+		expect(stageCellsFrame(snap, 28, 5, 0, { motion: false, dark: true })).toEqual(stageCellsFrame({ ...snap }, 28, 5, 9_999, { motion: false, dark: true }));
+		expect(stageFrame({ ...snap }, 28, 5, 0, { motion: false, colour: "256", dark: true })).toEqual(stageFrame({ ...snap }, 28, 5, 9_999, { motion: false, colour: "256", dark: true }));
+	});
+
+	test("a terminal pattern for a real TUI run", () => {
+		if (process.env.STAGE_PIXELS_REPORT !== "1") return;
+		const ramp = " .:-=+*#%@";
+		for (const species of SPECIES) {
+			const snap = speciesSnapshot(species);
+			console.log(`\n== ${species} 28x4 T2 luminance ==`);
+			const picture = stagePicture(snap, 28, 4, 1_000, { motion: true, dark: true }, "t2", NO_ART);
+			for (let y = 0; y < picture.h; y++) {
+				let line = "";
+				for (let x = 0; x < picture.w; x++) {
+					const i = (y * picture.w + x) * 3;
+					const g = (grey(pack(picture.rgb[i]!, picture.rgb[i + 1]!, picture.rgb[i + 2]!)) >> 16) & 0xff;
+					line += ramp[Math.min(9, Math.floor(g / 26))];
+				}
+				console.log(line);
+			}
+			console.log(`-- ${species} 28x4 T3 --`);
+			console.log(braille(snap, 28, 5).join("\n"));
+		}
 	});
 });

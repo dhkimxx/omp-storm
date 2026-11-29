@@ -28,7 +28,7 @@ const NOW = Date.parse("2026-11-20T09:03:00Z");
 const iso = (ms: number): string => new Date(ms).toISOString();
 const ROWS = 40;
 /** The environment variables that decide the tier or the image rows; a developer's own values must not. */
-const ENV = ["TERM_PROGRAM", "TERM", "COLORTERM", "SSH_CONNECTION", "SSH_TTY", "TMUX", "KITTY_WINDOW_ID", "PI_FORCE_IMAGE_PROTOCOL", "PI_KITTY_PLACEHOLDERS", "PI_NO_KITTY_PLACEHOLDERS"];
+const ENV = ["TERM_PROGRAM", "TERM", "COLORTERM", "NO_COLOR", "SSH_CONNECTION", "SSH_TTY", "TMUX", "KITTY_WINDOW_ID", "PI_FORCE_IMAGE_PROTOCOL", "PI_KITTY_PLACEHOLDERS", "PI_NO_KITTY_PLACEHOLDERS"];
 
 /** `count` implementer lanes with a running worker each (readers and writers: the octopus). */
 function laneRun(count: number, over: Partial<RunRecord> = {}): RunRecord {
@@ -297,14 +297,14 @@ describe("image rows that measure no cells (WezTerm's direct placements, iTerm2)
 			expect(moved.vt.screen().slice(1, 9)).toEqual(want);
 		});
 	}
-	for (const { name, cellReport, height } of [
-		{ name: "scaled to narrower than the stage", cellReport: "\x1b[6;9;9t", height: 4 },
-		{ name: "fitted into one row", cellReport: "\x1b[6;144;18t", height: 1 },
+	for (const { name, cellReport } of [
+		{ name: "wide cell", cellReport: "\x1b[6;9;9t" },
+		{ name: "tall cell", cellReport: "\x1b[6;144;18t" },
 	]) {
-		test(`iTerm2: the picture removes underlying host link text when ${name}`, async () => {
+		test(`iTerm2: a ${name} falls back to half blocks without a cropped tile or old text`, async () => {
 			const r = await rig("iTerm.app", 120, LiveStatus, cellReport);
 			const settings = STILL();
-			const stage = stageColumns(119);
+			const stage = stageColumns(120);
 			r.show(laneRun(4), "between-rounds", { settings });
 			r.live.clear();
 			const cwd = "/tmp/linked-path/".repeat(3);
@@ -315,15 +315,10 @@ describe("image rows that measure no cells (WezTerm's direct placements, iTerm2)
 
 			r.above([]);
 			const out = r.show(laneRun(4, { runId: "run-stage-next" }), "between-rounds", { settings });
-			const covered = height === 1 ? stage : Math.floor(stage / 2);
-			expect(pictures(out)).toBe(1);
-			expect(out).toContain(`width=${covered};height=${height}:`);
-			for (const row of PICTURE_ROWS) {
-				expect(cells(r.vt, row).slice(0, stage + 1)).toBe(" ".repeat(stage + 1));
-				expect(r.vt.grid[row]![119]).toBe(" ");
-				const tiles = row <= height ? covered : 0;
-				expect(r.vt.screen()[row]!.slice(0, stage + 1)).toBe("▒".repeat(tiles) + " ".repeat(stage + 1 - tiles));
-			}
+			expect(pictures(out)).toBe(0);
+			expect(out).toContain("▀");
+			expect(r.vt.placements.size).toBe(0);
+			for (const row of PICTURE_ROWS) expect(cells(r.vt, row)).not.toContain("linked-path");
 			expect(cells(r.vt, 1, stage + 1).trimEnd()).toEndWith("5m 라운드 대기");
 		});
 	}
@@ -359,7 +354,7 @@ describe("placeholder cells (kitty, Ghostty)", () => {
 		}
 	});
 
-	test("Ghostty: while the host holds the picture back its rows are blank text at full width, with nothing stepped over", async () => {
+	test("Ghostty: while the host holds the image back, half blocks keep the stage and graph readable", async () => {
 		const r = await rig("ghostty", 100);
 		r.view.on = false;
 		r.show(laneRun(4), "between-rounds", { settings: STILL() });
@@ -368,7 +363,7 @@ describe("placeholder cells (kitty, Ghostty)", () => {
 		expect(r.mounted()).toBe("node");
 		expect(transmits(out)).toBe(0);
 		const stage = stageColumns(100);
-		for (const row of PICTURE_ROWS) expect(cells(r.vt, row).slice(0, stage + 1)).toBe(" ".repeat(stage + 1));
+		for (const row of PICTURE_ROWS) expect(cells(r.vt, row).slice(0, stage + 1)).toBe(`${"▀".repeat(stage)} `);
 		expect(cells(r.vt, 1).trimEnd()).toEndWith("5m 라운드 대기");
 	});
 });

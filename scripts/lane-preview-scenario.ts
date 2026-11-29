@@ -16,10 +16,10 @@
  *   than three seconds so the change plays in full: bee to octopus (water rises), octopus to ant (sinks into soil), ant
  *   to orca (water rises), orca to octopus, octopus to owl (lights dim), owl to bee (the owl's light spreads).
  */
-import type { LaneIntent, LaneMilestone, LaneSnapshot, LaneSpan, LaneState, LaneTrack, PhaseSpan } from "../src/view/lane/model.ts";
+import type { LaneIntent, LaneJudgment, LaneMilestone, LanePiece, LaneSnapshot, LaneSpan, LaneState, LaneTrack, PhaseSpan } from "../src/view/lane/model.ts";
 import type { RunPhase } from "../src/view/appearance.ts";
 
-export const SCENARIOS = ["full", "happy", "crowd", "octopus", "bee", "ant", "orca", "owl", "tour", "handoffs"] as const;
+export const SCENARIOS = ["full", "happy", "crowd", "octopus", "bee", "ant", "orca", "owl", "tour", "handoffs", "ennp"] as const;
 export type ScenarioName = (typeof SCENARIOS)[number];
 
 type Step = readonly [from: number, state: LaneState];
@@ -41,6 +41,20 @@ interface LaneScript {
 	unscoped?: true;
 	/** The worker's hub name. */
 	agent?: string;
+	/** The lane's required results with their ledger states; overrides `results` for its progress and pieces. */
+	pieces?: readonly LanePiece[];
+	/** Every accepted result was kept outside the target, not applied. */
+	retained?: true;
+	/** Unresolved prerequisite edges while the lane is waiting. */
+	waitingOn?: readonly string[];
+	/** Proven start offset; absent when the first active span is the only evidence. */
+	startedAt?: number;
+	/** Offsets of direct user instructions from the hub. */
+	steeredAt?: readonly number[];
+	/** Offsets of user stops from the hub. */
+	stoppedAt?: readonly number[];
+	/** Ledger judgments the view watched. */
+	judgedAt?: readonly LaneJudgment[];
 }
 
 interface Scenario {
@@ -52,6 +66,8 @@ interface Scenario {
 	/** When the team gathered; the start at 0 when absent. */
 	milestones?: readonly LaneMilestone[];
 	budgetWarnAt?: number;
+	/** Run offset at which the view attached, when it did not see the run from its start. */
+	observedFrom?: number;
 }
 
 const FULL: Scenario = {
@@ -137,11 +153,23 @@ const HAPPY: Scenario = {
 	],
 };
 
-/** Shorthand for the crowd script: a lane with a name, a role and its steps. */
-function crowdLane(name: string, role: Role, steps: readonly Step[], extra: { job?: true; dependsOn?: readonly string[]; results?: number } = {}): LaneScript {
+/** A scripted lane's fields beyond its name, role and steps. */
+type LaneExtras = Partial<Omit<LaneScript, "name" | "role" | "steps" | "dependsOn">> & { dependsOn?: readonly string[] };
+
+/** A lane with a name, a role, its steps and any ledger facts the challenge needs. */
+function scriptedLane(name: string, role: Role, steps: readonly Step[], extra: LaneExtras = {}): LaneScript {
 	const lane: LaneScript = { name, role, dependsOn: extra.dependsOn ?? [], steps };
 	if (extra.job) lane.job = true;
 	if (extra.results !== undefined) lane.results = extra.results;
+	if (extra.unscoped) lane.unscoped = true;
+	if (extra.agent !== undefined) lane.agent = extra.agent;
+	if (extra.pieces !== undefined) lane.pieces = extra.pieces;
+	if (extra.retained) lane.retained = true;
+	if (extra.waitingOn !== undefined) lane.waitingOn = extra.waitingOn;
+	if (extra.startedAt !== undefined) lane.startedAt = extra.startedAt;
+	if (extra.steeredAt !== undefined) lane.steeredAt = extra.steeredAt;
+	if (extra.stoppedAt !== undefined) lane.stoppedAt = extra.stoppedAt;
+	if (extra.judgedAt !== undefined) lane.judgedAt = extra.judgedAt;
 	return lane;
 }
 
@@ -157,23 +185,23 @@ const CROWD: Scenario = {
 		[45_000, "working"], [48_000, "workers"], [59_000, "verifying"], [66_000, "working"], [70_000, "stopping"],
 	],
 	lanes: [
-		crowdLane("탐색-구조", "explorer", [[1_500, "reserved"], [3_000, "running"], [14_000, "submitted"], [31_000, "reviewing"], [35_000, "accepted"]]),
-		crowdLane("탐색-의존", "explorer", [[1_500, "reserved"], [3_000, "running"], [11_000, "submitted"], [31_000, "reviewing"], [36_000, "accepted"]]),
-		crowdLane("구현-API", "implementer", [
+		scriptedLane("탐색-구조", "explorer", [[1_500, "reserved"], [3_000, "running"], [14_000, "submitted"], [31_000, "reviewing"], [35_000, "accepted"]]),
+		scriptedLane("탐색-의존", "explorer", [[1_500, "reserved"], [3_000, "running"], [11_000, "submitted"], [31_000, "reviewing"], [36_000, "accepted"]]),
+		scriptedLane("구현-API", "implementer", [
 			[1_500, "reserved"], [3_000, "running"], [9_000, "quiet"], [12_000, "running"], [28_000, "submitted"], [31_500, "reviewing"],
 			[38_000, "unmet"], [48_000, "running"], [58_000, "submitted"], [60_500, "reviewing"], [65_000, "accepted"],
 		], { results: 2 }),
-		crowdLane("구현-UI", "implementer", [[1_500, "reserved"], [3_000, "running"], [24_000, "submitted"], [32_000, "reviewing"], [37_000, "accepted"]]),
-		crowdLane("테스트-단위", "reviewer", [[6_000, "waiting"], [14_500, "running"], [26_000, "submitted"], [32_500, "reviewing"], [38_500, "accepted"]], { dependsOn: ["탐색-구조"] }),
-		crowdLane("테스트-통합", "reviewer", [[6_000, "waiting"], [36_500, "running"], [47_000, "submitted"], [60_500, "reviewing"], [66_000, "accepted"]], { dependsOn: ["탐색-의존"] }),
-		crowdLane("빌드-잡", "quick", [[6_000, "reserved"], [7_000, "running"], [18_000, "accepted"]], { job: true }),
-		crowdLane("설계-검토", "architect", [[9_000, "reserved"], [10_000, "running"], [22_000, "blocked"]]),
-		crowdLane("보안-점검", "reviewer", [[9_000, "reserved"], [10_000, "running"], [27_000, "submitted"], [31_500, "reviewing"], [39_000, "accepted"]]),
-		crowdLane("문서-초안", "quick", [[14_000, "reserved"], [15_000, "running"], [21_000, "idle"], [37_000, "excluded"]]),
-		crowdLane("이전-작업", "implementer", [
+		scriptedLane("구현-UI", "implementer", [[1_500, "reserved"], [3_000, "running"], [24_000, "submitted"], [32_000, "reviewing"], [37_000, "accepted"]]),
+		scriptedLane("테스트-단위", "reviewer", [[6_000, "waiting"], [14_500, "running"], [26_000, "submitted"], [32_500, "reviewing"], [38_500, "accepted"]], { dependsOn: ["탐색-구조"] }),
+		scriptedLane("테스트-통합", "reviewer", [[6_000, "waiting"], [36_500, "running"], [47_000, "submitted"], [60_500, "reviewing"], [66_000, "accepted"]], { dependsOn: ["탐색-의존"] }),
+		scriptedLane("빌드-잡", "quick", [[6_000, "reserved"], [7_000, "running"], [18_000, "accepted"]], { job: true }),
+		scriptedLane("설계-검토", "architect", [[9_000, "reserved"], [10_000, "running"], [22_000, "blocked"]]),
+		scriptedLane("보안-점검", "reviewer", [[9_000, "reserved"], [10_000, "running"], [27_000, "submitted"], [31_500, "reviewing"], [39_000, "accepted"]]),
+		scriptedLane("문서-초안", "quick", [[14_000, "reserved"], [15_000, "running"], [21_000, "idle"], [37_000, "excluded"]]),
+		scriptedLane("이전-작업", "implementer", [
 			[14_000, "reserved"], [15_000, "running"], [25_000, "quiet"], [28_000, "running"], [29_500, "submitted"], [32_000, "reviewing"], [40_000, "accepted"],
 		]),
-		crowdLane("성능-측정", "explorer", [[14_000, "reserved"], [15_000, "running"], [29_000, "accepted"]], { job: true }),
+		scriptedLane("성능-측정", "explorer", [[14_000, "reserved"], [15_000, "running"], [29_000, "accepted"]], { job: true }),
 	],
 };
 
@@ -263,8 +291,95 @@ const HANDOFFS: Scenario = {
 	],
 };
 
+/**
+ * The ENNP challenge: a 5h58m run (`docs/history.md`) rebuilt from its shape, not its private transcript. Fourteen lanes
+ * share the prefix `ennp-vlm/`, so every narrow graph has to keep a distinctive tail; three are real jobs, five read,
+ * one was stopped from the hub, one was steered from it, and its results are partially met. The view attached ten
+ * minutes in, so the first stretch is the record's history, not what it watched. Action states (blocked, refused, an
+ * unmet retry, a dependency wait) stay until the stopping phase, and a retained acceptance is kept outside the target.
+ *
+ * Points for visual acceptance: 12m is sparse (two lanes, one accepted reader and one reading), 100m dense (twelve
+ * lanes, orca), 330m overflow (fourteen lanes, four action states, three actors plus the swarm in T2/T3) and 355m
+ * stopping. The run loops at 358m.
+ */
+const ENNP: Scenario = {
+	ms: 21_480_000,
+	rounds: [0, 7_800_000, 18_000_000],
+	milestones: [{ at: 0, kind: "start" }, { at: 18_000_000, kind: "replan" }],
+	budgetWarnAt: 16_800_000,
+	observedFrom: 600_000,
+	phases: [
+		[0, "working"], [3_000, "workers"], [6_000_000, "verifying"], [7_200_000, "waiting-user"],
+		[7_800_000, "workers"], [15_000_000, "verifying"], [17_400_000, "between-rounds"],
+		[18_000_000, "working"], [18_300_000, "workers"], [20_400_000, "verifying"], [21_000_000, "stopping"],
+	],
+	lanes: [
+		// The first wave: two readers. The parse reader finishes before the view attaches at 10m; the review reader is
+		// still going at the sparse point and is accepted only at the end of the first verification.
+		scriptedLane("ennp-vlm/parse-svg", "explorer", [
+			[180_000, "reserved"], [240_000, "running"], [360_000, "submitted"], [420_000, "reviewing"], [480_000, "accepted"],
+		], {
+			agent: "parse-svg", results: 2,
+			pieces: [{ id: "parse-a", state: "accepted" }, { id: "parse-b", state: "accepted" }],
+			judgedAt: [{ at: 480_000, kind: "accept", resultId: "parse-b" }],
+		}),
+		scriptedLane("ennp-vlm/spec-review", "architect", [
+			[180_000, "reserved"], [300_000, "running"], [4_500_000, "submitted"], [5_700_000, "reviewing"], [6_600_000, "accepted"],
+		], {
+			agent: "spec-review", results: 2,
+			judgedAt: [{ at: 6_600_000, kind: "accept", resultId: "spec-b" }],
+		}),
+		// The second wave: readers, a job pair and the writers that make the middle dense.
+		scriptedLane("ennp-vlm/tokenizer", "explorer", [
+			[1_500_000, "reserved"], [1_620_000, "running"], [4_800_000, "quiet"], [8_400_000, "running"],
+			[15_600_000, "submitted"], [16_500_000, "reviewing"], [19_200_000, "accepted"],
+		], { agent: "tokenizer", judgedAt: [{ at: 19_200_000, kind: "accept", resultId: "tokenizer" }] }),
+		scriptedLane("ennp-vlm/memory-trace", "explorer", [
+			[1_500_000, "reserved"], [1_800_000, "running"], [3_900_000, "submitted"], [6_000_000, "reviewing"], [7_200_000, "blocked"],
+		], { agent: "memory-trace", judgedAt: [{ at: 7_200_000, kind: "blocked", resultId: "trace" }] }),
+		scriptedLane("ennp-vlm/render-braille", "implementer", [
+			[1_800_000, "reserved"], [2_100_000, "running"], [3_600_000, "quiet"], [5_400_000, "running"],
+			[7_500_000, "submitted"], [8_100_000, "reviewing"], [12_000_000, "idle"],
+		], { agent: "render-braille", stoppedAt: [12_000_000] }),
+		scriptedLane("ennp-vlm/render-pixels", "implementer", [
+			[1_800_000, "reserved"], [2_100_000, "running"], [7_800_000, "submitted"], [8_400_000, "reviewing"],
+			[19_200_000, "unmet"], [21_000_000, "running"],
+		], { agent: "render-pixels", steeredAt: [10_800_000], judgedAt: [{ at: 19_200_000, kind: "unmet", resultId: "pixels" }] }),
+		scriptedLane("ennp-vlm/bench-ttft", "quick", [
+			[2_400_000, "reserved"], [2_700_000, "running"], [6_000_000, "accepted"],
+		], { agent: "bench-ttft", job: true, judgedAt: [{ at: 6_000_000, kind: "accept", resultId: "ttft" }] }),
+		scriptedLane("ennp-vlm/bench-tps", "quick", [
+			[2_400_000, "reserved"], [3_000_000, "running"], [7_200_000, "accepted"],
+		], { agent: "bench-tps", job: true, results: 2, judgedAt: [{ at: 7_200_000, kind: "accept", resultId: "tps-b" }] }),
+		// Partial results: two of three met while the lane still runs; three by its acceptance.
+		scriptedLane("ennp-vlm/vlm-probe", "implementer", [
+			[2_700_000, "reserved"], [3_000_000, "running"], [5_400_000, "quiet"], [7_200_000, "running"],
+			[15_000_000, "submitted"], [15_900_000, "reviewing"], [19_800_000, "accepted"],
+		], { agent: "vlm-probe", results: 3, judgedAt: [{ at: 19_800_000, kind: "accept", resultId: "probe-c" }] }),
+		// The dependency wait that outlives the replan; its prerequisite is the probe above.
+		scriptedLane("ennp-vlm/eval-holdout", "reviewer", [
+			[2_700_000, "waiting"], [20_700_000, "running"], [21_300_000, "submitted"],
+		], { agent: "eval-holdout", dependsOn: ["ennp-vlm/vlm-probe"], waitingOn: ["ennp-vlm/vlm-probe"], results: 2 }),
+		// Kept outside the target: accepted, but never integrated, so the graph says 보존 and the stage draws no merge.
+		scriptedLane("ennp-vlm/ledger-audit", "reviewer", [
+			[3_600_000, "reserved"], [3_900_000, "running"], [12_000_000, "submitted"], [12_600_000, "reviewing"], [17_400_000, "accepted"],
+		], { agent: "ledger-audit", retained: true, judgedAt: [{ at: 17_400_000, kind: "accept", resultId: "audit" }] }),
+		scriptedLane("ennp-vlm/docs-note", "quick", [
+			[3_600_000, "reserved"], [3_900_000, "running"], [5_400_000, "refused"],
+		], { agent: "docs-note" }),
+		// The replan at 5h adds the release gate and a last reader; the stopping phase finds the gate accepted.
+		scriptedLane("ennp-vlm/release-gate", "quick", [
+			[18_000_000, "reserved"], [18_300_000, "running"], [21_000_000, "accepted"],
+		], { agent: "release-gate", job: true, results: 3 }),
+		scriptedLane("ennp-vlm/nightly-eval", "explorer", [
+			[18_000_000, "reserved"], [18_600_000, "running"], [20_400_000, "quiet"],
+		], { agent: "nightly-eval" }),
+	],
+};
+
 const SCRIPTS: Record<ScenarioName, Scenario> = {
-	full: FULL, happy: HAPPY, crowd: CROWD, octopus: OCTOPUS, bee: BEE, ant: ANT, orca: ORCA, owl: OWL, tour: TOUR, handoffs: HANDOFFS,
+	full: FULL, happy: HAPPY, crowd: CROWD, octopus: OCTOPUS, bee: BEE, ant: ANT, orca: ORCA, owl: OWL, tour: TOUR,
+	handoffs: HANDOFFS, ennp: ENNP,
 };
 
 /** Length in ms of one loop of a scenario. */
@@ -313,14 +428,35 @@ export function snapshotAt(t: number, name: ScenarioName = "full"): LaneSnapshot
 		if (laneScript.job) track.job = true;
 		if (laneScript.unscoped) track.unscoped = true;
 		if (laneScript.agent !== undefined) track.agent = laneScript.agent;
+		if (laneScript.pieces !== undefined) track.pieces = laneScript.pieces;
+		if (laneScript.retained && current.state === "accepted") track.retained = true;
+		if (laneScript.startedAt !== undefined && laneScript.startedAt <= now) track.startedAt = laneScript.startedAt;
+		if (laneScript.waitingOn !== undefined && current.state === "waiting") track.waitingOn = laneScript.waitingOn;
+		if (laneScript.steeredAt !== undefined) {
+			const moments = laneScript.steeredAt.filter((at) => at <= now);
+			if (moments.length > 0) track.steeredAt = moments;
+		}
+		if (laneScript.stoppedAt !== undefined) {
+			const moments = laneScript.stoppedAt.filter((at) => at <= now);
+			if (moments.length > 0) track.stoppedAt = moments;
+		}
+		if (laneScript.judgedAt !== undefined) {
+			const moments = laneScript.judgedAt.filter((judgment) => judgment.at <= now);
+			if (moments.length > 0) track.judgedAt = moments;
+		}
 		const activity = activityOf(current.state, i, now);
 		if (activity !== undefined) track.activity = activity;
-		if (laneScript.results !== undefined && laneScript.results > 1) {
-			track.progress = { met: current.state === "accepted" ? laneScript.results : laneScript.results - 1, total: laneScript.results };
+		const total = laneScript.pieces?.length ?? laneScript.results;
+		if (total !== undefined && total > 1) {
+			const met = laneScript.pieces === undefined
+				? (current.state === "accepted" ? total : total - 1)
+				: laneScript.pieces.filter((piece) => piece.state === "accepted" && piece.excluded !== true).length;
+			track.progress = { met, total };
 		}
 		lanes.push(track);
 	});
 	const inScope = lanes.filter((lane) => lane.spans[lane.spans.length - 1]!.state !== "excluded");
+	const latestPhase = phases[phases.length - 1];
 	return {
 		now,
 		phases,
@@ -329,5 +465,8 @@ export function snapshotAt(t: number, name: ScenarioName = "full"): LaneSnapshot
 		complete: inScope.length > 0 && inScope.every((lane) => lane.spans[lane.spans.length - 1]!.state === "accepted"),
 		milestones: (script.milestones ?? [{ at: 0, kind: "start" }]).filter((milestone) => milestone.at <= now),
 		...(script.budgetWarnAt !== undefined && script.budgetWarnAt <= now ? { budgetWarnAt: script.budgetWarnAt } : {}),
+		...(script.observedFrom !== undefined && script.observedFrom > 0 && script.observedFrom <= now ? { observedFrom: script.observedFrom } : {}),
+		// A scripted run has no durable final record; its stopping phase start is the close the picture may play.
+		...(latestPhase?.phase === "stopping" ? { closedAt: latestPhase.from } : {}),
 	};
 }
