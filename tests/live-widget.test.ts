@@ -816,6 +816,18 @@ describe("the live run widget", () => {
 		expect(wide).toContain("/storm agents");
 		expect(visibleWidth(component.render(120)[1]!)).toBeLessThanOrEqual(120);
 
+		// The graph uses one status row, so the criterion yields to the same branded phase, progress and lookup.
+		const lane = laneSetup();
+		lane.show(run, "workers");
+		for (const width of [60, 80]) {
+			const header = lane.component().render(width)[0]!;
+			expect(plain([header])[0]).toStartWith(liveHeader("workers"));
+			expect(plain([header])[0]).toContain("0/1");
+			expect(plain([header])[0]).toContain("/storm agents");
+			expect(visibleWidth(header)).toBeLessThanOrEqual(width);
+		}
+		lane.live.clear();
+
 		// The ASCII preset keeps the same result-first row and readable ASCII cost; no Unicode fallback returns.
 		useAscii();
 		expect(plain(component.render(60))[1]).toContain("/storm agents");

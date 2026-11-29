@@ -407,9 +407,14 @@ async function narrowMotionOff(background: "dark" | "light", columns = LANE_MIN_
 		const started = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
 		await tui.seen(started, text => (phaseRow(text, "workers") !== undefined ? true : undefined), named("workers phase"), 30_000);
 		const active = await tui.seen(started, text => {
+			// In a one-row header the result and lookup can displace counters; the live lane itself proves active work.
+			if (lanes) {
+				const header = phaseRow(text, "workers");
+				return header?.includes("0/1") && header.includes("/storm agents") && laneSequence(text, "impl").includes("running") ? header : undefined;
+			}
 			const metrics = metricsRow(text);
 			return metrics && /👥\s*1\/1\b/u.test(metrics) ? metrics : undefined;
-		}, named("the live chip to report one active worker out of one"), 20_000);
+		}, named(lanes ? "an active lane with its result and worker lookup" : "the live chip to report one active worker out of one"), 20_000);
 		// Let the child's request land and its spend repaint once; then the still row is what motion off should hold.
 		let first = phaseRow(tui.text(started), "workers");
 		let stableSince = Date.now();
@@ -486,11 +491,11 @@ async function asciiDashboard(): Promise<void> {
 	const resultPrefix = `> report what ${FACT_FILE} line 1 says `;
 
 	/**
-	 * At 60 columns the result form intentionally owns the metrics row; the same run at 120 proves the ASCII round,
-	 * worker and spend chips while a worker is genuinely active. Both rows are measured at their real terminal width.
+	 * The compact row keeps the result fraction and worker lookup. A roomier terminal also proves the full criterion,
+	 * round, spend and time alongside the lookup, at their actual widths.
 	 */
 	async function asciiWideWorkerChips(): Promise<void> {
-		const wideColumns = 120;
+		const wideColumns = 160;
 		// A per-run budget (the sent-back scenario sets one) shows spend over the budget; without one, the spend alone.
 		const spend = files.config().budget === undefined ? /\$0\.\d+/ : /\$0\.\d+\/\$0\.\d+/;
 		const wide = new Tui(env, { model: "fake/general-b", flags: ["--motion", "none"], columns: wideColumns, rows: 30, resume: resume.id, sessionDir: resume.dir });
@@ -502,13 +507,14 @@ async function asciiDashboard(): Promise<void> {
 			const chips = await wide.seen(started, text => {
 				const row = metricsRow(text, "ascii");
 				return row && /\bAG\s*1\/1\b/.test(row) && spend.test(row) ? row : undefined;
-			}, "the 120-column ASCII row with an active worker and spend", 20_000);
+			}, "the wide ASCII row with an active worker and spend", 20_000);
 			const parts = chips.split(" - ");
 			const result = parts[0]!;
 			const loop = parts[1];
 			const workers = parts[2];
 			const cost = parts[3];
 			const elapsed = parts[4];
+			const agents = parts[5];
 			check(
 				"the wider ASCII row leads with the result and keeps round, active workers and spend whole",
 				result.startsWith(resultPrefix) &&
@@ -516,7 +522,7 @@ async function asciiDashboard(): Promise<void> {
 					loop === "loop 1라운드" &&
 					workers === "AG 1/1" &&
 					cost !== undefined && new RegExp(`^${spend.source}$`).test(cost) &&
-					elapsed !== undefined && /^t: \d+분$/.test(elapsed),
+					elapsed !== undefined && /^t: \d+분$/.test(elapsed) && agents === "/storm agents > /hub",
 				chips,
 			);
 			check(
@@ -542,13 +548,12 @@ async function asciiDashboard(): Promise<void> {
 			const chips = text
 				.split("\n")
 				.map(line => line.trim())
-				.findLast(line => line.startsWith(resultPrefix) && /(?:(?:대기|진행 중) · 이행 0\/1|이행 1\/1)$/.test(line));
+				.findLast(line => line.startsWith("> ") && /\bAG\s*1\/1\b/.test(line));
 			return state && chips ? { state: state.trim(), chips } : undefined;
 		}, "the 60-column Storm phase and result-first ASCII status", 20_000);
 		check(
-			"the 60-column ASCII row proves the result focus and official state without clipping a lower-priority chip",
-			displayed.chips.startsWith(resultPrefix) &&
-				/(?:(?:대기|진행 중) · 이행 0\/1|이행 1\/1)$/.test(displayed.chips.slice(resultPrefix.length)),
+			"the 60-column ASCII row keeps the running result, worker count and lookup instead of clipping the criterion",
+			/^> 0\/1 진행 중 - /.test(displayed.chips) && displayed.chips.includes("/storm agents"),
 			displayed.chips,
 		);
 		check(
@@ -569,7 +574,7 @@ async function asciiDashboard(): Promise<void> {
 		tui.send(KEY.enter);
 		await tui.close();
 		closed = true;
-		// The live chips do not fit behind this 60-column result; prove their ASCII values at a width that holds them.
+		// The full criterion and remaining chips belong to the roomier row; the compact row above did not hide the action.
 		await asciiWideWorkerChips();
 	} finally {
 		if (!closed) await tui.close();

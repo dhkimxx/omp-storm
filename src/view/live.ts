@@ -344,8 +344,8 @@ interface LiveLine {
 }
 
 /**
- * The single-row choice: keep the full mark while it does not cost a result or counter, otherwise trade the mark for
- * `phase word + more chips`, and finally truncate the phase word itself. Phase is never dropped for a chip.
+ * Normal-width status rows keep the shared mark and phase. At narrower widths, trade the mark for room for a
+ * result or counter if needed, and truncate the phase only when even the phase does not fit.
  */
 function chooseLine(facts: LiveMetricFacts, columns: number, theme: Theme): LiveLine | undefined {
 	const sepWidth = visibleWidth(sepOf(theme));
@@ -353,7 +353,9 @@ function chooseLine(facts: LiveMetricFacts, columns: number, theme: Theme): Live
 	const fullWidth = visibleWidth(markFor(theme)) + sepWidth + phaseWidth;
 	const candidates: LiveLine[] = [];
 	if (columns >= fullWidth) {
-		candidates.push({ fullHeader: true, chips: fitChips(facts.chips, columns - fullWidth - sepWidth, theme) });
+		const branded = { fullHeader: true, chips: fitChips(facts.chips, columns - fullWidth - sepWidth, theme) };
+		if (columns >= LANE_MIN_COLUMNS) return branded;
+		candidates.push(branded);
 	}
 	if (columns >= phaseWidth) {
 		candidates.push({ fullHeader: false, chips: fitChips(facts.chips, columns - phaseWidth - sepWidth, theme) });
