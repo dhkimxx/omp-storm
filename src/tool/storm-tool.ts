@@ -29,6 +29,8 @@ import { agentRows, renderAgentRows } from "../report/agents.ts";
 import { type ActionOutcome, type ActionReply, NO_CONFIG } from "../request/actions.ts";
 import { runSpec } from "../request/args.ts";
 import { LANE_ROLES, ROLES, roleTitle } from "../roles.ts";
+import type { PreflightItem } from "../report/preflight.ts";
+import { batchWriteNeed, type TaskIsolationHost } from "../runtime/lanes.ts";
 import {
 	CLOSEOUT_NEXT_COUNT,
 	CLOSEOUT_NEXT_MAX,
@@ -43,7 +45,7 @@ import { PLANLESS_NO_TURN_TIME } from "../runtime/planless.ts";
 import { LANE_ADDRESS_HINT, PLAN_LANE_NAMES_SHOWN, PLAN_WORKER_COUNT_NOTE } from "../runtime/contract-text.ts";
 import { continuedHandoffText } from "../runtime/resume.ts";
 import type { ProjectState } from "../state.ts";
-import type { LaneKind, LaneNeed, LaneResultKind, PlanRequest, RoleId, RunPlan, ShadowInfo, StormConfig, StormToolAction, StormToolParams } from "../types.ts";
+import type { LaneKind, LaneNeed, LaneResultKind, PlanLane, PlanRequest, RoleId, RunPlan, ShadowInfo, StormConfig, StormToolAction, StormToolParams } from "../types.ts";
 import {
 	INTEGRATION_CANDIDATE_ID_RE,
 	INTEGRATION_RUN_ID_RE,
@@ -534,9 +536,18 @@ function outOfBoundsReply(config: StormConfig, gaps: readonly PlanGap[]): StormT
 	);
 }
 
-/** The first line of every plan-mode preview: nothing opened, nothing started, and what ends the preview. */
+/** The first line of every plan-mode preview: nothing opened, nothing started. The next line says what would. */
 export const PLAN_PREVIEW_HEAD =
-	"[계획 미리 보기] omp 계획 모드라 실행을 열지 않고 계획도 적용하지 않았습니다. 아무것도 시작하지 않았습니다. 계획 모드가 끝난 뒤 같은 계획으로 storm plan을 부르면 실행이 열립니다.";
+	"[계획 미리 보기] omp 계획 모드라 실행을 열지 않고 계획도 적용하지 않았습니다. 아무것도 시작하지 않았습니다.";
+/** What follows plan mode when automatic delegation is on and this session directs no run. */
+export const PLAN_PREVIEW_NEXT_AUTO =
+	"다음: 자동 위임이 켜져 있습니다. 계획 모드가 끝난 뒤 사용자 요청으로 시작한 차례에서 같은 계획으로 storm plan을 부르면 자동 위임 실행이 열리고 이 계획이 적용됩니다. 아래 막힘이 남아 있으면 열리지 않습니다.";
+/** What follows plan mode when this session already directs a run: a replan, checked again against that run's record. */
+export const PLAN_PREVIEW_NEXT_RUN =
+	"다음: 이 세션의 실행이 진행 중이라 새 실행은 열리지 않습니다. 계획 모드가 끝난 뒤 storm plan으로 다시 제출하면 지금 실행의 계획을 바꾸려 하고, 그때 실행 기록(확인된 정형 작업, 사용자가 뺀 결과, 이미 정해진 결과 요구)과 맞는지 다시 확인해 맞지 않으면 적용하지 않습니다.";
+/** What follows plan mode when automatic delegation is off and no run is open: only the user starts one. */
+export const PLAN_PREVIEW_NEXT_MANUAL =
+	"다음: 자동 위임이 꺼져 있어 storm plan만으로는 실행이 열리지 않습니다. 계획 모드가 끝난 뒤 사용자가 `/storm <요청>`으로 실행을 시작하면, 그 실행에서 감독이 이 계획을 storm plan으로 제출해 적용합니다.";
 /** The writer-order section when the policy puts no lane in a one-at-a-time order. */
 export const PLAN_PREVIEW_TOGETHER =
 	"- 함께 돌기: 한 번에 하나씩 시작해야 하는 레인은 없습니다. 선행 관계를 기다리는 레인과 파일이 겹치는 쓰기는 시작 때 순서가 정해집니다.";
@@ -552,41 +563,78 @@ function roleModelLines(config: StormConfig, plan: RunPlan): string[] {
 	});
 }
 
-/** The isolation the plan needs: the team's own setting, the lanes that ask for a checkout, and omp's switch when proven. */
-function isolationNeedLines(config: StormConfig, plan: RunPlan, enabled: boolean | undefined): string[] {
-	const lanes = plan.lanes.filter(lane => lane.isolationReason !== undefined).map(lane => lane.name);
-	if (config.isolation !== "isolated" && lanes.length === 0) return ["- 격리: 필요 없음(모든 레인이 부모 트리에서 돕니다)."];
-	const who = config.isolation === "isolated" ? "팀 설정이 모든 워커를 격리합니다" : `${lanes.join(", ")} 레인이 격리를 요청합니다`;
-	const state = enabled === true ? "켜져 있음" : enabled === false ? "꺼져 있음" : "확인하지 못함";
-	return [`- 격리: ${who}. omp 격리(task.isolation.enabled)가 필요합니다 — 지금 ${state}.`];
+/** The isolation the plan needs and both omp settings the spawn checks for it, as read now (absent = not read). */
+function isolationNeedLine(config: StormConfig, lanes: readonly PlanLane[], host: TaskIsolationHost): string {
+	if (lanes.length === 0) return "- 격리: 필요 없음(모든 레인이 부모 트리에서 돕니다).";
+	const who = config.isolation === "isolated" ? "팀 설정이 모든 워커를 격리합니다" : `${lanes.map(lane => lane.name).join(", ")} 레인이 격리를 요청합니다`;
+	const enabled = host.enabled === undefined ? "확인하지 못함" : String(host.enabled);
+	const apply = host.apply === undefined ? "확인하지 못함" : String(host.apply);
+	return `- 격리: ${who}. 필요한 omp 설정은 task.isolation.enabled=true, task.isolation.apply=false입니다 — 지금 enabled ${enabled}, apply ${apply}.`;
+}
+
+/**
+ * The spawn's own isolation refusal for the plan's isolated lanes: each lane is asked as a one-item task call through
+ * `batchWriteNeed`, the predicate the task gate runs, with the same omp facts. Only its isolation answers are taken;
+ * the rest depend on the live run (claims, readiness) that a preview does not have.
+ */
+function isolationSpawnRefusal(config: StormConfig, plan: RunPlan, lanes: readonly PlanLane[], host: TaskIsolationHost): string | undefined {
+	const refused: { lane: string; reason: string }[] = [];
+	for (const lane of lanes) {
+		const agent = config.roles[lane.role]?.agent ?? ROLES.find(role => role.id === lane.role)?.agent;
+		if (agent === undefined) continue;
+		const need = batchWriteNeed({ agent, name: lane.name, assignment: lane.goal ?? lane.name }, plan, config, { host });
+		if (!need.ok && (need.code === undefined || need.code === "isolation")) refused.push({ lane: lane.name, reason: need.reason });
+	}
+	if (refused.length === 0) return undefined;
+	const names = refused.map(entry => entry.lane).join(", ");
+	return `- 막힘: 격리 레인 ${refused.length}개(${names})는 지금 스폰되지 않습니다 — ${refused[0]!.reason}`;
+}
+
+function blockerLine(item: PreflightItem): string {
+	const detail = item.detail === undefined ? "" : ` — ${item.detail}`;
+	const command = item.command === undefined ? "" : ` (${item.command})`;
+	return `- 막힘: ${item.label}${detail}${command}`;
 }
 
 /**
  * omp plan mode means the user asked for a plan only (G4): the validated plan is answered as a preview and nothing
- * else happens. The order line comes from the same `writerOrderLine` the applied plan's reply uses.
+ * else happens. The order line comes from the same `writerOrderLine` the applied plan's reply uses. It never says
+ * nothing blocks while the spawn's predicate would refuse one of its lanes, and its next step is the one this
+ * session's state leads to.
  */
 async function planPreviewReply(host: StormToolHost, cur: Current, plan: RunPlan, warnings: readonly string[], order: string | undefined): Promise<StormToolReply> {
 	const config = cur.config;
-	const out = [PLAN_PREVIEW_HEAD, `레인 ${plan.lanes.length}개와 결과:`, ...planPreviewLanes(plan), "역할별 모델:", ...roleModelLines(config, plan)];
+	const next = host.runtime.runActive?.() === true ? PLAN_PREVIEW_NEXT_RUN : host.auto?.().enabled === true ? PLAN_PREVIEW_NEXT_AUTO : PLAN_PREVIEW_NEXT_MANUAL;
+	const out = [PLAN_PREVIEW_HEAD, next, `레인 ${plan.lanes.length}개와 결과:`, ...planPreviewLanes(plan), "역할별 모델:", ...roleModelLines(config, plan)];
 	out.push("함께 돌 수 있는 레인:", order ?? PLAN_PREVIEW_TOGETHER);
-	out.push(...isolationNeedLines(config, plan, host.isolationEnabled?.()));
-	const off = isolationOffLine(plan, host.isolationEnabled?.());
-	if (off !== undefined) out.push(off);
+	// Unknown settings stay unknown: the spawn reads an absent `enabled` as off and an absent `apply` as on.
+	const enabledOnly = host.isolationEnabled?.();
+	const iso: TaskIsolationHost = (await host.isolation?.()) ?? (enabledOnly === undefined ? {} : { enabled: enabledOnly });
+	// Every worker lane of an isolated team, or the lanes that ask for their own checkout.
+	const lanes = plan.lanes.filter(lane => lane.job === undefined && (config.isolation === "isolated" || lane.isolationReason !== undefined));
+	out.push(isolationNeedLine(config, lanes, iso));
 	if (warnings.length) out.push("경고:", ...warnings.map(w => `- ${w}`));
+	const blockers: string[] = [];
 	const report = await host.preflight?.(cur.state);
 	if (report === undefined) {
-		if (cur.state.approval?.status !== "active") out.push("시작 전 점검:", "- 막힘: 이 팀 설정은 아직 승인되지 않았습니다. 사용자가 /storm에서 승인해야 시작할 수 있습니다.");
+		if (cur.state.approval?.status !== "active") blockers.push("- 막힘: 이 팀 설정은 아직 승인되지 않았습니다. 사용자가 /storm에서 승인해야 시작할 수 있습니다.");
 	} else {
 		// The preview exists because plan mode is on; that block is the preview's own premise, not a blocker to fix.
-		const blocked = report.items.filter(item => item.status === "blocked" && item.mode !== "plan");
-		out.push("시작 전 점검:");
-		if (blocked.length === 0) out.push("- 막힘 없음.");
-		for (const item of blocked) {
-			const detail = item.detail === undefined ? "" : ` — ${item.detail}`;
-			const command = item.command === undefined ? "" : ` (${item.command})`;
-			out.push(`- 막힘: ${item.label}${detail}${command}`);
-		}
+		for (const item of report.items) if (item.status === "blocked" && item.mode !== "plan") blockers.push(blockerLine(item));
 	}
+	if (lanes.length > 0) {
+		// For a shared team the report only notes omp's isolation settings; this plan's isolated lanes need them, so a
+		// setting that is not ok blocks this plan.
+		let named = false;
+		for (const item of report?.items ?? []) {
+			if (!item.key.startsWith("task.isolation.") || item.status === "ok") continue;
+			named = true;
+			if (item.status !== "blocked") blockers.push(blockerLine(item));
+		}
+		const refusal = isolationSpawnRefusal(config, plan, lanes, iso);
+		if (refusal !== undefined && !named) blockers.push(refusal);
+	}
+	out.push("시작 전 점검:", ...(blockers.length === 0 ? ["- 막힘 없음."] : blockers));
 	return { outcome: "ok", text: out.join("\n") };
 }
 

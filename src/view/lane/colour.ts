@@ -100,23 +100,57 @@ export const HUE_RED = 24;
 export const HUE_AMBER = 78;
 export const HUE_GREEN = 152;
 /** No lane colour comes this close (in degrees) to a meaning hue, so a working lane never reads as one. */
-export const MEANING_KEEP_OUT = 20;
+export const MEANING_KEEP_OUT = 30;
+/**
+ * No hue a lane is ever painted with comes closer than this (in degrees) to a meaning hue: its base hue keeps
+ * `MEANING_KEEP_OUT`, and every move of the hue (the line's drift, the rain's tail) is held back by `laneHueShift`.
+ * Mixing with white, the background or the comet's heat moves a drawn cell's hue a few degrees more, so a cell on
+ * screen stays at least 20 degrees away.
+ */
+export const MEANING_PAINT_MARGIN = 24;
+const MEANING_HUES = [HUE_RED, HUE_AMBER, HUE_GREEN] as const;
+
+/**
+ * `hue` moved by `offset` degrees, as a lane may be painted. The move toward the nearest meaning hue on that side is
+ * scaled down so it stops `MEANING_PAINT_MARGIN` short of it; `reach` is the largest offset the caller ever passes, so
+ * a wave keeps its shape (only flatter on a tight side) and a lane far from every meaning hue keeps its full move.
+ */
+export function laneHueShift(hue: number, offset: number, reach: number = Math.abs(offset)): number {
+	if (offset === 0 || reach <= 0) return hue;
+	let room = Number.POSITIVE_INFINITY;
+	for (const meaning of MEANING_HUES) {
+		const ahead = offset > 0 ? meaning - hue : hue - meaning;
+		room = Math.min(room, (((ahead % 360) + 360) % 360) - MEANING_PAINT_MARGIN);
+	}
+	return hue + offset * Math.min(1, Math.max(0, room) / reach);
+}
 
 /** Hue of the first lane; the golden angle then walks what is left of the wheel from here. */
 const FIRST_HUE = 250;
 /** The golden angle as a share of a turn: consecutive slots land as far apart as the arc allows. */
 const GOLDEN_SHARE = 137.50776405003785 / 360;
 
-/** The arcs a lane hue may take: the wheel without the keep-out bands, each `[from, width]`, from `FIRST_HUE` round. */
+/**
+ * The arcs a lane hue may take: the wheel without the keep-out bands, each `[from, width]`, from `FIRST_HUE` round.
+ * Bands that overlap (red and amber lie closer than two keep-outs) are merged into one before the gaps are taken.
+ */
 const LANE_ARCS: readonly (readonly [number, number])[] = (() => {
-	const bands = [HUE_RED, HUE_AMBER, HUE_GREEN].map(h => [h - MEANING_KEEP_OUT, h + MEANING_KEEP_OUT] as const).sort((a, b) => a[0] - b[0]);
-	const arcs: [number, number][] = [];
-	for (let i = 0; i < bands.length; i++) {
-		const from = bands[i]![1];
-		const to = i + 1 < bands.length ? bands[i + 1]![0] : bands[0]![0] + 360;
-		if (to > from) arcs.push([from, to - from]);
+	const bands = [HUE_RED, HUE_AMBER, HUE_GREEN].map((h): [number, number] => [h - MEANING_KEEP_OUT, h + MEANING_KEEP_OUT]).sort((a, b) => a[0] - b[0]);
+	const merged: [number, number][] = [];
+	for (const [from, to] of bands) {
+		const last = merged[merged.length - 1];
+		if (last !== undefined && from <= last[1]) last[1] = Math.max(last[1], to);
+		else merged.push([from, to]);
 	}
-	return arcs;
+	// The last band may reach round the wheel into the first one.
+	while (merged.length > 1 && merged[merged.length - 1]![1] >= merged[0]![0] + 360) {
+		const last = merged.pop()!;
+		merged[0] = [last[0] - 360, Math.max(merged[0]![1], last[1] - 360)];
+	}
+	return merged.map(([, to], i) => {
+		const next = i + 1 < merged.length ? merged[i + 1]![0] : merged[0]![0] + 360;
+		return [to, next - to] as const;
+	});
 })();
 const LANE_ARC_TOTAL = LANE_ARCS.reduce((sum, [, width]) => sum + width, 0);
 

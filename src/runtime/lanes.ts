@@ -2900,6 +2900,14 @@ export class RunLanes {
 		return { ok: true, token, hold: key, ...(capacityKey === undefined ? {} : { reserved: true }), ...(notes.length === 0 ? {} : { notes }) };
 	}
 
+	/** Whether an awaited hub preflight still owns the same reservation and lane hold it acquired. */
+	followUpHeld(token: string): boolean {
+		const entry = this.#followTokens.get(token);
+		return entry !== undefined &&
+			(entry.key === undefined || this.#writes.get(entry.key) === entry.reservation) &&
+			(entry.holdLane === undefined || this.#held.get(entry.holdLane)?.id === entry.holdId);
+	}
+
 	/** Keep the reservation on a delivered follow-up; release one made by a preflight that then refused the turn. */
 	finishFollowUp(token: string, keep: boolean): void {
 		const entry = this.#followTokens.get(token);

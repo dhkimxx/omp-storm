@@ -1,5 +1,5 @@
 /**
- * The pixel tiers of the stage (B2): the T1 palette and its PNG, the image channel's budget, key and clearing frame,
+ * The pixel tiers of the stage: the T1 palette and its PNG, the image channel's budget, key and clearing frame,
  * the rows a painter puts beside the lane graph, the T2 half-block cells, the tier choice, and the baked-asset loader.
  */
 import { afterAll, describe, expect, test } from "bun:test";
@@ -15,7 +15,7 @@ import { sequenceId, type StageAssets } from "../src/view/stage/assets.ts";
 import { BakedAssets, STAGE_ASSETS, STAGE_ASSETS_SCHEMA } from "../src/view/stage/baked.ts";
 import { stagePalette } from "../src/view/stage/palette.ts";
 import { decodePng, indexedPng } from "../src/view/stage/png.ts";
-import { halfBlockRows, stageCellsFrame } from "../src/view/stage/render-pixels.ts";
+import { halfBlockRows, stageCellsFrame, stagePhrase, stagePicture } from "../src/view/stage/render-pixels.ts";
 import { ARM_ROOT_RATIO, ARM_TIP_WIDTH_PX, armRadius, changeMask, pixelsPerDot, rasterStage } from "../src/view/stage/raster.ts";
 import { ANT_DIRECTOR_BASE_PX, ANT_FLOOR_PX, ANT_WORKER_FEET_PX, changeStyle, requestableSequences, stageScene } from "../src/view/stage/scene.ts";
 import { stageAt } from "../src/view/stage/sequencer.ts";
@@ -83,6 +83,41 @@ describe("the T1 palette and frame", () => {
 		const centre = (1 * 8 + 1) * 4;
 		expect(Math.abs(decoded.rgba[centre]! - bg[0]!) + Math.abs(decoded.rgba[centre + 2]! - bg[2]!)).toBeLessThanOrEqual(12);
 		expect(decoded.rgba[centre + 3]).toBe(255);
+	});
+
+	test("a new palette costs a frame only the colours it shows: the lookup starts empty and fills as frames meet keys", () => {
+		const palette = stagePalette(false, [0x123456, 0x654321, 0xabcdef]);
+		const table = palette.lut.index;
+		expect(table.every(index => index === -1)).toBe(true);
+		const { w, h, rgb } = picture(90, 36);
+		const first = indexedPng(rgb, w, h, palette.plte, palette.lut);
+		const met = (): number => table.reduce((count, index) => count + (index >= 0 ? 1 : 0), 0);
+		expect(met()).toBeGreaterThan(0);
+		expect(met()).toBeLessThan(w * h);
+		// The filled table gives the same bytes again.
+		expect(indexedPng(rgb, w, h, palette.plte, palette.lut)).toEqual(first);
+		// Every key holds the nearest palette entry (the first of equally near ones), exactly as a search of the whole
+		// palette gives it: a picture of scattered colours meets thousands of keys.
+		const noise = new Uint8Array(256 * 64 * 3);
+		let seed = 12345;
+		for (let i = 0; i < noise.length; i++) noise[i] = (seed = (seed * 1103515245 + 12345) >>> 0) >>> 24;
+		indexedPng(noise, 256, 64, palette.plte, palette.lut);
+		expect(met()).toBeGreaterThan(8_000);
+		const nearest = (key: number): number => {
+			const [r, g, b] = [((key >> 11) << 3) | 4, (((key >> 5) & 63) << 2) | 2, ((key & 31) << 3) | 4];
+			let best = 0;
+			let bestD = Number.POSITIVE_INFINITY;
+			for (let i = 0; i < 256; i++) {
+				const d = (palette.plte[i * 3]! - r) ** 2 * 3 + (palette.plte[i * 3 + 1]! - g) ** 2 * 4 + (palette.plte[i * 3 + 2]! - b) ** 2 * 2;
+				if (d < bestD) [best, bestD] = [i, d];
+			}
+			return best;
+		};
+		const wrong: number[] = [];
+		table.forEach((index, key) => {
+			if (index >= 0 && index !== nearest(key)) wrong.push(key);
+		});
+		expect(wrong).toEqual([]);
 	});
 });
 
@@ -160,17 +195,29 @@ describe("the image channel", () => {
 });
 
 describe("the painter's rows", () => {
-	test("placement rows step over the stage and toggle on odd frames; text rows are padded; the phrase row closes the stage", () => {
+	test("placement rows step over the picture and toggle on odd frames; text rows are padded; the phrase row closes the stage", () => {
 		const placement = "\x1b_Ga=p,i=1\x1b\\";
 		const rows = joinStageRows({ rows: [placement, "abc"], columns: 10 }, 10, 3, "phrase....", ["g0", "g1", "g2", "g3"], 2, row => (row.includes("\x1b_G") ? 0 : visibleWidth(row)), true);
 		expect(rows).toHaveLength(4);
-		expect(rows[0]).toBe(`${placement}${PLACEMENT_TOGGLE}\x1b[11Cg0`);
+		// The placement clears and then steps over the picture's ten cells; the gap column is written.
+		expect(rows[0]).toBe(`\x1b[10X${placement}${PLACEMENT_TOGGLE}\x1b[10C g0`);
 		expect(rows[1]).toBe(`abc${" ".repeat(8)}g1`);
 		// The picture did not reach this row: blank cells, then the graph.
 		expect(rows[2]).toBe(`${" ".repeat(11)}g2`);
 		expect(rows[3]).toBe("phrase.... g3");
 		const even = joinStageRows({ rows: [placement], columns: 10 }, 10, 1, "p", [], 2, () => 0, false);
-		expect(even[0]).toBe(`${placement}\x1b[11C  `);
+		expect(even[0]).toBe(`\x1b[10X${placement}\x1b[10C   `);
+	});
+
+	test("a picture narrower than the stage leaves no cell beside it unwritten, and one that covers nothing is all spaces", () => {
+		const reserved = "\x1b[0m";
+		const [narrow] = joinStageRows({ rows: [reserved], columns: 7 }, 10, 1, "p", ["g"], 1, () => 0, false);
+		expect(narrow).toBe(`${reserved}\x1b[7C    g`);
+		const [none] = joinStageRows({ rows: [reserved], columns: 0 }, 10, 1, "p", ["g"], 1, () => 0, false);
+		expect(none).toBe(`${reserved}${" ".repeat(11)}g`);
+		// The host never reports more cells than it was given; a wrong report cannot push the graph off its column.
+		const [over] = joinStageRows({ rows: [reserved], columns: 99 }, 10, 1, "p", ["g"], 1, () => 0, false);
+		expect(over).toBe(`${reserved}\x1b[10C g`);
 	});
 });
 
@@ -195,6 +242,29 @@ describe("T2 half blocks", () => {
 		}
 		const still = stageCellsFrame(snap, 36, 5, 0, { motion: false, dark: false });
 		expect(stageCellsFrame(snap, 36, 5, 9_999, { motion: false, dark: false })).toEqual(still);
+	});
+
+	test("the swarm's count is never cut from the phrase row: the cast's line gives way", () => {
+		const crowd = (lanes: number): LaneSnapshot => snapshot(Array.from({ length: lanes }, () => "running" as const), ["read", "write"]);
+		let crowded = 0;
+		for (const lanes of [7, 16, 30]) {
+			for (const cols of [28, 29, 30, 36, 48]) {
+				const snap = crowd(lanes);
+				const swarm = stageScene({ snapshot: snap, moment: stageAt(snap, snap.now, true), cols, rows: 4, t: 0, motion: false }).swarm?.count;
+				if (swarm === undefined) continue;
+				crowded++;
+				const row = stageCellsFrame(snap, cols, 5, 0, { motion: true, dark: true }).at(-1)!;
+				expect(visibleWidth(row)).toBe(cols);
+				expect(row.replace(ANSI, "").trimEnd()).toEndWith(` +${swarm}`);
+				const phrase = stagePhrase(snap, cols, 4, true);
+				expect(visibleWidth(phrase)).toBeLessThanOrEqual(cols);
+				expect(phrase).toEndWith(` +${swarm}`);
+			}
+		}
+		expect(crowded).toBeGreaterThanOrEqual(10);
+		// 28 columns: the 25-cell line and " +1" do not both fit.
+		expect(stagePhrase(crowd(7), 28, 4, true)).toBe("문어 · 일을 나눠 맡기는 … +1");
+		expect(stagePhrase(crowd(16), 28, 4, true)).toBe("문어 · 일을 나눠 맡기는… +10");
 	});
 });
 
@@ -276,6 +346,62 @@ describe("the baked assets (format v1)", () => {
 		expect(none.baked(work)).toBe(false);
 		expect(none.frame(work, 0, "t1")).toBeUndefined();
 	});
+
+	test("no shape of index.json throws, at load or while drawing: the stage draws what is well formed and nothing else", () => {
+		const good = { w: 18, h: 18, anchor: { x: 9, y: 9 }, frameMs: 100, frames: 3, loop: true, t1: "work-t1.png", t2: "work-t2.png" };
+		const index = (sequences: unknown, over: object = {}): string => JSON.stringify({ schema: STAGE_ASSETS_SCHEMA, cell: { w: 9, h: 18 }, sequences, ...over });
+		const entry = (over: object): string => index({ [work]: { ...good, ...over } });
+		const snap = snapshot(["running", "running"], ["read", "write"]);
+		const shapes: Array<[name: string, json: string, baked: boolean]> = [
+			["the value null", "null", false],
+			["a string", "\"index\"", false],
+			["a number", "5", false],
+			["an array", "[]", false],
+			["truncated", "{\"schema\":", false],
+			["cell: null", index({ [work]: good }, { cell: null }), false],
+			["cell: a string", index({ [work]: good }, { cell: "9x18" }), false],
+			["sequences: null", index(null), false],
+			["sequences: an array", index([good]), false],
+			["sequences: a string", index("work"), false],
+			["an entry that is null", index({ [work]: null }), false],
+			["anchor: null", entry({ anchor: null }), false],
+			["anchor: strings", entry({ anchor: { x: "9", y: "9" } }), false],
+			["frames: 2.5", entry({ frames: 2.5 }), false],
+			["w: 10.3", entry({ w: 10.3 }), false],
+			["h: 1e999", entry({ h: 1 }).replace("\"h\":1", "\"h\":1e999"), false],
+			["accent: null", entry({ accent: null }), true],
+			["accent: a string", entry({ accent: "work-accent.png" }), true],
+			["accent: numbers", entry({ accent: { t1: 1, t2: 2 } }), true],
+			["a sheet that is missing", entry({ t1: "missing.png", accent: { t1: "missing.png", t2: "missing.png" } }), true],
+			["fields this version does not know", entry({ sha256: { t1: "ab", t2: "cd" }, note: [1, 2] }), true],
+		];
+		for (const [name, json, baked] of shapes) {
+			const at = mkdtempSync(join(dir, "shape-"));
+			for (const sheet of ["work-t1.png", "work-t2.png", "work-accent.png"]) writeFileSync(join(at, sheet), readFileSync(join(dir, sheet)));
+			writeFileSync(join(at, "index.json"), json);
+			const drawn = (): unknown => {
+				const shaped = new BakedAssets(pathToFileURL(`${at}/`));
+				for (const tier of ["t1", "t2"] as const) {
+					shaped.meta(work);
+					shaped.frame(work, 150, tier);
+					shaped.accent(work, 150, tier);
+				}
+				stagePicture(snap, 28, 4, 500, { motion: true, dark: true }, "t1", shaped);
+				stageCellsFrame(snap, 28, 5, 500, { motion: true, dark: true }, shaped);
+				return shaped.baked(work);
+			};
+			expect(drawn, name).not.toThrow();
+			expect(drawn(), name).toBe(baked);
+		}
+		// A malformed accent drops the accent only; an unknown field changes nothing.
+		const at = mkdtempSync(join(dir, "accent-"));
+		for (const sheet of ["work-t1.png", "work-t2.png"]) writeFileSync(join(at, sheet), readFileSync(join(dir, sheet)));
+		writeFileSync(join(at, "index.json"), entry({ accent: null, sha256: "x" }));
+		const shaped = new BakedAssets(pathToFileURL(`${at}/`));
+		expect(shaped.accent(work, 0, "t1")).toBeUndefined();
+		expect(shaped.frame(work, 0, "t1")?.w).toBe(18);
+		expect(shaped.meta(work)).toEqual(assets.meta(work)!);
+	});
 });
 
 test("the octopus's arms run from its body to every arm tip on stage", () => {
@@ -292,7 +418,7 @@ test("the octopus's arms run from its body to every arm tip on stage", () => {
 	expect(stageScene({ snapshot: bee, moment: stageAt(bee, bee.now, false), cols: 36, rows: 4, t: 0, motion: false }).arms).toEqual([]);
 });
 
-describe("backgrounds and species changes (B3)", () => {
+describe("backgrounds and species changes", () => {
 	const bgFrame = (tier: "t1" | "t2") => {
 		const [w, h] = tier === "t1" ? [432, 90] : [48, 10];
 		const rgba = new Uint8ClampedArray(w * h * 4);
@@ -321,7 +447,7 @@ describe("backgrounds and species changes (B3)", () => {
 		expect(pixel(bare.rgb, bare.w, 5, 40)).toEqual(bg);
 	});
 
-	test("each change of the plan's table has its edge; a pair it does not name sweeps", () => {
+	test("each change of the species-change table (docs/stage.md \"종 전환\") has its edge; a pair it does not name sweeps", () => {
 		expect(changeStyle("bee", "octopus")).toBe("rise");
 		expect(changeStyle("octopus", "ant")).toBe("sink");
 		expect(changeStyle("ant", "orca")).toBe("rise");
@@ -339,7 +465,7 @@ describe("backgrounds and species changes (B3)", () => {
 	});
 
 	test("during a handoff the leaving species retreats, the arriving one gathers, and a piece keeps its place", () => {
-		// Bee for 5 s, then a writer joins: the octopus takes over in a handoff at 5 s.
+		// Bee for 5 s, then a writer joins: the octopus stands its 0.7 s dwell and takes over in a handoff at 5.7 s.
 		const lanes: LaneTrack[] = [
 			{ name: "a", label: "", dependsOn: [], slot: 0, intent: "read", spans: [{ from: 0, state: "running" }], pieces: [{ id: "r", state: "pending" }] },
 			{ name: "b", label: "", dependsOn: [], slot: 1, intent: "write", spans: [{ from: 0, to: 5_000, state: "reserved" }, { from: 5_000, state: "running" }] },
@@ -349,9 +475,9 @@ describe("backgrounds and species changes (B3)", () => {
 			const snap = at(now);
 			return stageScene({ snapshot: snap, moment: stageAt(snap, now), cols: 36, rows: 4, t: now, motion: true });
 		};
-		const before = scene(4_990);
-		const start = scene(5_001);
-		const mid = scene(5_600);
+		const before = scene(5_690);
+		const start = scene(5_701);
+		const mid = scene(6_300);
 		expect(before.species).toBe("bee");
 		expect(mid.change).toMatchObject({ from: "bee", to: "octopus", style: "rise" });
 		const seqs = mid.individuals.map(item => item.seq);
@@ -362,7 +488,7 @@ describe("backgrounds and species changes (B3)", () => {
 		expect(Math.abs(piece(start).x - piece(before).x)).toBeLessThan(1);
 		expect(Math.abs(piece(start).y - piece(before).y)).toBeLessThan(1);
 		// After the handoff the octopus works in its own poses and no change is left.
-		const after = scene(7_000);
+		const after = scene(7_700);
 		expect(after.change).toBeUndefined();
 		expect(after.individuals.every(item => item.seq.startsWith("octopus/") && !item.seq.endsWith("/gather"))).toBe(true);
 	});
@@ -515,7 +641,7 @@ describe("pieces never cover the director", () => {
 	}
 });
 
-describe("the art holds every sequence the scene can ask for", () => {
+describe("the art holds exactly the sequences the scene can ask for", () => {
 	const index = (() => {
 		try {
 			return JSON.parse(readFileSync(new URL("../assets/stage/index.json", import.meta.url), "utf8")) as { sequences: Record<string, unknown> };
@@ -530,6 +656,12 @@ describe("the art holds every sequence the scene can ask for", () => {
 			expect(missing).toEqual([]);
 		});
 	}
+	// The other direction: the package ships no art the scene never draws.
+	test.skipIf(index === undefined)("nothing is baked that the scene cannot ask for", () => {
+		const requestable = new Set<string>((["octopus", "bee", "ant", "orca", "owl", "starling"] as const).flatMap(species => requestableSequences(species)));
+		const unused = Object.keys(index!.sequences).filter(id => !requestable.has(id));
+		expect(unused).toEqual([]);
+	});
 	test("the list is the scene's: a species' ids all name it, and the owl and starlings have no lane workers' poses", () => {
 		for (const species of ["octopus", "bee", "ant", "orca", "owl", "starling"] as const) {
 			expect(requestableSequences(species).every(id => id.startsWith(`${species}/`))).toBe(true);

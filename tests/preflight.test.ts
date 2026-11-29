@@ -10,9 +10,9 @@ import * as path from "node:path";
 import { clearLastTeam, lastTeamPath, loadLastTeam, ONBOARDING_NOTICE, onboardOnce, saveLastTeam } from "../src/approval/last-team.ts";
 import { configHash } from "../src/config/canonical.ts";
 import { approveAndSave, type FlowEnv, hubFlow, LAST_TEAM, resetFlow, statusText } from "../src/flows.ts";
-import { decideSpawn } from "../src/policy/spawn.ts";
+import { CREDENTIAL_LATE, decideSpawn } from "../src/policy/spawn.ts";
 import { APPROVE, CANCEL } from "../src/proposals/present.ts";
-import { type PreflightHost, type PreflightInput, type PreflightReport, preflightReport } from "../src/report/preflight.ts";
+import { LOGIN_COMMAND, type PreflightHost, type PreflightInput, type PreflightReport, preflightReport } from "../src/report/preflight.ts";
 import { PLAN_MODE_START_REFUSAL } from "../src/runtime/controller.ts";
 import { batchWriteNeed } from "../src/runtime/lanes.ts";
 import { isApproved, loadProjectState } from "../src/state.ts";
@@ -20,6 +20,8 @@ import type { ConfigLoad, PlanLane, RunPlan, SpawnRuntime, SpawnState, StormConf
 import { fakeModes, fakeSession } from "./fake-session.ts";
 import { approvalRecord, teamOf } from "./fixtures.ts";
 import { makeProject, pick, scriptedUi, TEAM, type TestProject, withSession } from "./support.ts";
+import { preflightItemLines } from "../src/report/preflight-text.ts";
+import { STORM_MARK } from "../src/view/appearance.ts";
 
 const HASH = `jcs-sha256:${"ab12".repeat(16)}`;
 const approved = (config: StormConfig): SpawnState => {
@@ -76,7 +78,44 @@ describe("O1: the preflight report and the start refusal answer the same inputs 
 			if (refusedRoles.length === 0 && logged.length < 4) expect(auth?.status).toBe("notice");
 		}
 		const none = item(preflightReport(input(approved(team), { credentials: { ok: new Set(), slow: new Set() } })), "auth");
-		expect(none?.command).toBe("/login a · /login b");
+		expect(none?.command).toBe(LOGIN_COMMAND);
+	});
+
+	test("login: the command runs as it is, and the sentence names the providers", () => {
+		const team = teamOf({ implementer: "openai/gpt-x", explorer: ["google/gem", "amazon-bedrock/claude"] });
+		const auth = item(preflightReport(input(approved(team), { credentials: { ok: new Set(), slow: new Set() } })), "auth");
+		expect(auth?.status).toBe("blocked");
+		// omp's `/login <x>` knows only its OAuth ids; a selector's provider is not one, and a joined span is not a command.
+		expect(auth?.command).toBe("/login");
+		expect(auth?.detail).toContain("openai, google, amazon-bedrock");
+		expect(preflightItemLines(auth!).join("\n")).not.toContain("/login openai");
+	});
+
+	test("a lookup that only answered late is said as late, in the gate's words, with no login command", () => {
+		const team = teamOf({ implementer: "a/i", explorer: "b/x" });
+		const all = new Set(["a/i", "b/x"]);
+		const auth = item(preflightReport(input(approved(team), { credentials: { ok: new Set(), slow: all } })), "auth");
+		const runtime: SpawnRuntime = { now: 0, quotaMarks: [], trials: {}, run: { runId: "run-1", costUsd: 0 } };
+		const gate = decideSpawn({ agent: "storm-implementer", invocationKind: "task", patterns: [], spawnKey: "k" }, approved(team), runtime, { authenticated: new Set(), slow: all });
+		expect(gate.record?.reason).toContain(CREDENTIAL_LATE);
+		expect(auth?.status).toBe("blocked");
+		expect(auth?.detail).toContain(CREDENTIAL_LATE);
+		expect(auth?.detail).not.toContain("로그인하거나");
+		expect(auth?.command).toBeUndefined();
+	});
+
+	test("isolation on omp defaults: both settings block at once, each with its own command", () => {
+		const isolated = teamOf({ implementer: "a/i" }, { isolation: "isolated" });
+		const report = preflightReport(input(approved(isolated), { isolation: { enabled: false, apply: true } }));
+		expect(blockedKeys(report)).toEqual(["task.isolation.enabled", "task.isolation.apply"]);
+		expect(report.items.filter(entry => entry.status === "blocked").map(entry => entry.command)).toEqual([
+			"omp config set task.isolation.enabled true",
+			"omp config set task.isolation.apply false",
+		]);
+		// A host that admits managed launches lists every integration setting that would refuse, not the first alone.
+		const managed = preflightReport(input(approved(isolated), { integration: true, platform: "darwin", isolation: { enabled: false, apply: true, merge: "branch", commits: "ai", backend: "auto" } }));
+		expect(blockedKeys(managed)).toEqual(["task.isolation.enabled", "task.isolation.apply", "task.isolation.merge", "task.isolation.commits", "isolation.backend"]);
+		expect(item(managed, "isolation.backend")?.command).toBe("omp config set isolation.backend apfs");
 	});
 
 	describe("omp modes", () => {
@@ -131,7 +170,7 @@ describe("O1: the preflight report and the start refusal answer the same inputs 
 });
 
 /** A host where every model logs in unless `missing` names it, and omp's plan mode is `plan`. */
-function host(opts: { missing?: readonly string[]; plan?: boolean } = {}): PreflightHost {
+function host(opts: { missing?: readonly string[]; slow?: readonly string[]; plan?: boolean } = {}): PreflightHost {
 	const modes = fakeModes();
 	if (opts.plan) modes.state.plan.status = "active";
 	return {
@@ -139,10 +178,29 @@ function host(opts: { missing?: readonly string[]; plan?: boolean } = {}): Prefl
 		isolation: async () => ({ enabled: true, apply: false }),
 		maxConcurrency: () => 4,
 		workerThreads: () => 0,
-		credentials: async selectors => ({ ok: new Set(selectors.filter(s => !opts.missing?.includes(s)).map(s => s.toLowerCase())), slow: new Set() }),
+		credentials: async selectors => ({
+			ok: new Set(selectors.filter(s => !opts.missing?.includes(s) && !opts.slow?.includes(s)).map(s => s.toLowerCase())),
+			slow: new Set((opts.slow ?? []).map(s => s.toLowerCase())),
+		}),
 		integration: false,
 	};
 }
+
+/** A catalog the recommender can build a team from (the fixture profile has none). */
+const catalogRow = (provider: string, id: string, input: number, int: number) => ({
+	provider,
+	id,
+	name: id,
+	kind: "chat",
+	cost: { input, output: input * 4, cacheRead: input / 10, cacheWrite: input },
+	contextWindow: 200_000,
+	thinking: { efforts: ["low", "medium", "high"] },
+	supportsTools: true,
+	int,
+	tps: 80,
+	identity: { class: id.split("-")[0] },
+});
+const CATALOG = [catalogRow("pa", "alpha-big", 5, 70), catalogRow("pb", "beta-mid", 1, 55), catalogRow("pa", "alpha-mini", 0.3, 42)];
 
 describe("O2: the last approved team of a target", () => {
 	let project: TestProject;
@@ -205,14 +263,39 @@ describe("O2: the last approved team of a target", () => {
 
 	test("models that do not log in now are a warning, and the recommendation is one choice away", async () => {
 		await saveLastTeam(env.agentDir, (await loadProjectState(env)).store.targetKey, TEAM);
-		const f = scriptedUi([LAST_TEAM.recommend, pick(-1), pick(-1), pick(-1)]);
-		await hubFlow({ ...env, preflightHost: () => host({ missing: ["a/x", "b/r"] }) }, f.ui);
+		const f = scriptedUi([LAST_TEAM.recommend, CANCEL]);
+		const withCatalog: FlowEnv = { ...env, registry: { getAll: () => CATALOG, getAvailable: () => CATALOG }, preflightHost: () => host({ missing: ["a/x", "b/r"] }) };
+		await hubFlow(withCatalog, f.ui);
 		expect(f.selects[0]?.markdown).toContain("지금 인증되지 않는 모델: a/x, b/r");
 		expect(f.selects[0]?.options).toContain(LAST_TEAM.recommend);
-		// Picking the recommendation leaves the saved team: what follows is the recommendation, never the saved team again.
-		expect(f.selects.slice(1).every(s => !s.markdown?.includes("지난번에 승인한 팀"))).toBe(true);
+		// Picking the recommendation leaves the saved team: the second dialog is the recommendation's approval.
+		expect(f.selects).toHaveLength(2);
+		expect(f.selects[1]?.markdown).toContain("Storm 추천 팀");
+		expect(f.selects[1]?.markdown).not.toContain("지난번에 승인한 팀");
+		expect(f.selects[1]?.options[0]).toBe(APPROVE);
+		expect(f.left()).toBe(0);
 		const state = await loadProjectState(env);
-		expect(state.config.status === "ok" && state.config.hash === configHash(TEAM) && isApproved(state)).toBe(false);
+		expect(state.config.status).toBe("missing");
+	});
+
+	test("a lookup that only answered late is not named as a lost login in the last-team dialog", async () => {
+		await saveLastTeam(env.agentDir, (await loadProjectState(env)).store.targetKey, TEAM);
+		const f = scriptedUi([CANCEL]);
+		await hubFlow({ ...env, preflightHost: () => host({ slow: ["a/x", "b/r"] }) }, f.ui);
+		expect(f.selects[0]?.markdown).not.toContain("지금 인증되지 않는 모델");
+	});
+
+	test("the approval dialog reads disclosures, then warnings, then the start check, then the team", async () => {
+		await saveLastTeam(env.agentDir, (await loadProjectState(env)).store.targetKey, TEAM);
+		const f = scriptedUi([CANCEL]);
+		await hubFlow({ ...env, preflightHost: () => host({ missing: ["a/x"], plan: true }) }, f.ui);
+		const markdown = f.selects[0]?.markdown ?? "";
+		const warnings = markdown.indexOf("### 경고");
+		const check = markdown.indexOf("시작 전 점검");
+		const team = markdown.indexOf(`### ${STORM_MARK}`);
+		expect(warnings).toBeGreaterThan(-1);
+		expect(check).toBeGreaterThan(warnings);
+		expect(team).toBeGreaterThan(check);
 	});
 
 	test("reset removes the target's suggestion, even from a session that holds nothing else", async () => {

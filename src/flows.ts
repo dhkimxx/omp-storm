@@ -21,29 +21,31 @@ import { isoText, renderStatus, renderStatusBrief, renderTrial, resumeRunLine, t
 import { runRollback } from "./view/review.ts";
 import { recommendedConfig } from "./view/setup.ts";
 import { buildTrialEnd, modelWarnings } from "./proposals/build.ts";
-import { type DecideHost, type Decision, decideProposal, movedSince } from "./proposals/decide.ts";
+import { type DecideHost, type Decision, decideProposal, movedSince, unattestedRefusal } from "./proposals/decide.ts";
 import { APPROVE, CANCEL, renderApproval } from "./proposals/present.ts";
 import { agentRows, renderAgentReport } from "./report/agents.ts";
-import { modelStopLabel, newestModelStop, type ModelStop } from "./report/model-stop.ts";
+import { modelStopApproved, modelStopLabel, newestModelStop, stillRefused, type ModelStop } from "./report/model-stop.ts";
 import { renderModelCheck } from "./report/models.ts";
 import { gatherPreflight, type PreflightHost } from "./report/preflight.ts";
 import { preflightApprovalText } from "./report/preflight-text.ts";
-import { clearLastTeam, lastTeamPath, loadLastTeam } from "./approval/last-team.ts";
+import { clearLastTeam, lastTeamPath, loadLastTeam, saveLastTeam } from "./approval/last-team.ts";
+import { unapprovedShadows } from "./approval/shadow.ts";
 import { teamSelectors } from "./policy/model-check.ts";
 import { roleTitle } from "./roles.ts";
 import { closeoutHandoff } from "./runtime/closeout.ts";
 import { acquireSessionLease } from "./runtime/lease.ts";
 import { lastRun, runsDir } from "./runtime/run.ts";
+import { noteRunNotice } from "./runtime/controller.ts";
 import { stopWords } from "./runtime/rounds.ts";
 import { findResumeCandidate, resumeSpec, trustedResume } from "./runtime/resume.ts";
 import { formatStorage, readStorage, storageDetailLines } from "./runtime/janitor.ts";
 import { readRunIndex } from "./runtime/run-index.ts";
 import { readQuotaMarks } from "./runtime/state-files.ts";
 import { trialViews } from "./runtime/views.ts";
-import { assertSessionStoreSafe, sessionStoreDir } from "./session-scope.ts";
+import { assertSessionStoreSafe, sessionStateDir, sessionStoreDir } from "./session-scope.ts";
 import { BROWSE, commonSettingsForm, effortForm, FIELD, type FormRetry, interviewRoles, pickedEntry, readRoleChoices, recommendationNotes, type RoleAnswers, roleForm, type SetupFormInput, setupConfig, subagentShares } from "./setup/form.ts";
 import { applySlotPick, entryForPick, modelSlotRows, slotCurrent } from "./setup/model-draft.ts";
-import { type ModelEntry } from "./selector.ts";
+import { type ModelEntry, parseModelEntry } from "./selector.ts";
 import { isApproved, loadProjectState, type ProjectEnv, type ProjectState } from "./state.ts";
 import type { RunRequestResult } from "./tool/host.ts";
 import type { AgentEntry, AnalysisContext, ApprovalScope, ConfigLoad, ExplicitSettings, FormData, InfoLine, ModelInfo, Proposal, ProposalKind, RoleId, RollbackOption, RunRecord, RunSpec, StatusView, StormConfig, TrialView, UiChoiceRow, UiContext, UiPort } from "./types.ts";
@@ -63,6 +65,8 @@ export interface FlowEnv extends ProjectEnv {
 	autoModeProblem?: () => string | undefined;
 	/** Subagents under this session, for status. */
 	agents?: () => AgentEntry[];
+	/** This session has omp's agent hub (the TUI); absent or false in RPC and print, where no row offers it. */
+	hasHub?: boolean;
 	/** The host's own transcript/artifact folder for this session, used only by the storage inventory; absent/empty → unnamed. */
 	ompSessionDir?: string;
 	/** omp settings as configured (concurrency, fallbacks, isolation); fields are undefined when unreadable. */
@@ -103,15 +107,19 @@ function stopIfStale(env: FlowEnv, ui: UiPort): boolean {
 	return true;
 }
 
-/** Writes the approval first, then the session config, so the file never exists unapproved after a successful save. */
+/** Saves the config and records consent under the same store lock; a refused config save is not an approval. */
 export async function approveAndSave(state: ProjectState, config: StormConfig, scope: ApprovalScope, live?: () => boolean): Promise<string> {
 	const hash = configHash(config);
-	await assertSessionStoreSafe(state.sessionDir, state.repo.root);
 	if (live !== undefined && !live()) throw new StaleOwnerError();
-	await state.store.approve({ configHash: hash, config, scope });
-	// A switch while the approval was being written must not add a config for an owner that is already gone.
-	if (live !== undefined && !live()) throw new StaleOwnerError();
-	await writeConfig(state.sessionDir, config);
+	await state.store.approve(
+		{ configHash: hash, config, scope },
+		{
+			saveConfig: true,
+			beforePublish: () => {
+				if (live !== undefined && !live()) throw new StaleOwnerError();
+			},
+		},
+	);
 	return hash;
 }
 
@@ -161,8 +169,7 @@ async function decideOwned(
 	}
 	try {
 		const preflight = await preflightContext(env, state, proposal.config);
-		const context = [opts.context, preflight].filter(Boolean).join("\n\n");
-		return await decideProposal(decideHost(env, ui), state, proposal, { ...opts, ...(context ? { context } : {}) });
+		return await decideProposal(decideHost(env, ui), state, proposal, { ...opts, ...(preflight ? { preflight } : {}) });
 	} catch (error) {
 		if (!(error instanceof StaleOwnerError)) throw error;
 		ui.notify(STALE_ACTION, "warning");
@@ -219,7 +226,7 @@ type AutoChoice = "on" | "off" | "unset" | "invalid";
 const AUTO_DISCLOSURE = [
 	"승인하면 이 세션의 자동 위임이 켜집니다",
 	"",
-	"- 승인한 팀이 이 작업 대상의 작업을 맡습니다. 메인 세션은 프로젝트 도구를 직접 쓰지 않고, 작은 수정도 팀 작업으로 넘깁니다.",
+	"- 승인한 팀이 이 작업 대상의 작업을 맡습니다. 메인 세션은 읽고 검색하는 일을 직접 하고, 실행이 열린 뒤에는 한 줄 수정 같은 파일 편집도 직접 합니다(쓰는 워커와는 순서가 정해집니다). 큰 수정이나 명령을 돌리는 작업은 팀에 넘깁니다.",
 	"- 일반 대화는 지금처럼 메인 세션에서 이어집니다. 역할별 워커 수, 실행 한도, OMP의 승인 절차는 바뀌지 않습니다.",
 	"- 이 OMP 세션에만 적용됩니다. 다른 세션이나 다른 작업 트리에는 적용되지 않으며, 끄려면 `/storm auto`를 실행하세요.",
 ].join("\n");
@@ -290,7 +297,7 @@ function autoDelegationDoc(state: { enabled: boolean; approved: boolean }, targe
 		"- 같은 프로필의 다른 세션과 다른 작업 트리는 각자의 선택과 승인을 따로 씁니다. 대상을 바꾸면 팀 설정은 남지만 다시 승인해야 합니다.",
 		"",
 		"### 켜면",
-		"- 메인 세션은 이 대상의 프로젝트 도구를 직접 쓰지 않습니다. 작은 수정도 Storm 팀 작업으로 넘깁니다.",
+		"- 메인 세션은 이 대상의 파일을 읽고 검색하는 일을 직접 하고, 실행이 열린 뒤에는 한 줄 수정 같은 파일 편집도 직접 합니다(쓰는 워커와는 순서가 정해집니다). 큰 수정이나 명령을 돌리는 작업은 Storm 팀에 넘깁니다.",
 		"- 프로젝트와 무관한 일반 대화는 지금처럼 메인 세션에서 이어집니다.",
 		"- 역할별 워커 수와 실행 한도, OMP의 승인 절차는 바뀌지 않습니다.",
 		"- 승인을 기다리는 동안 메인 세션이 직접 처리하는 식으로 대신하지 않습니다.",
@@ -437,7 +444,7 @@ interface SlotEditOptions {
 	context: string;
 	/** Model warnings for the draft; the hub's one-slot edit has no analysis context to check against. */
 	warnings?: (config: StormConfig) => readonly string[];
-	/** I3: open straight on the stopped role's primary slot with what the worker ran on preselected in the picker. */
+	/** A hub model stop: open straight on the stopped role's slot that holds that model (else its primary slot), with what the worker ran on preselected in the picker. */
 	prefill?: ModelStop;
 }
 
@@ -460,8 +467,10 @@ async function editModelSlots(env: FlowEnv, ui: UiPort, base: StormConfig, opts:
 			ui.notify("바꿀 모델 슬롯이 없습니다.", "warning");
 			return false;
 		}
-		// A prefilled edit opens once on its role's primary slot; afterwards (keep editing, a cancelled picker) it is the plain list.
-		const preset = prefill === undefined ? undefined : slots.find((candidate) => candidate.roleId === prefill?.roleId && candidate.index === 0);
+		// A prefilled edit opens once, on the role's slot that already holds the stopped model (an effort-only stop), else on
+		// its primary slot; afterwards (keep editing, a cancelled picker) it is the plain list.
+		const held = prefill === undefined ? -1 : (draft.roles[prefill.roleId]?.models ?? []).findIndex((entry) => parseModelEntry(entry).selector === prefill?.model);
+		const preset = prefill === undefined ? undefined : slots.find((candidate) => candidate.roleId === prefill?.roleId && candidate.index === Math.max(held, 0));
 		const ran = preset === undefined ? undefined : prefill;
 		prefill = undefined;
 		let slot = preset;
@@ -514,12 +523,18 @@ async function editModelSlots(env: FlowEnv, ui: UiPort, base: StormConfig, opts:
 /**
  * Setup and re-setup, without the model: Storm computes the recommended team (what the user chose before carries
  * over) and shows it in the approval dialog. "승인" saves it; where the host draws forms, "역할별로 고르기" opens the
- * interview instead. The first approval on this machine turns automatic delegation on, after the team is saved.
+ * interview instead. The first approval for this target in this session turns automatic delegation on after the team is saved.
  * Nothing reaches the main session.
  */
 export async function setupFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 	const state = await loadProjectState(env);
 	if (stopIfStale(env, ui)) return;
+	// No route may offer "승인" for a definition nobody can attest: say why once, before any analysis or form.
+	const unattested = unattestedRefusal(state.shadows);
+	if (unattested !== undefined) {
+		ui.notify(unattested, "warning");
+		return;
+	}
 	/** Not "missing config": re-setup after a deleted config is still a later approval when an approval exists. */
 	const firstApproval = await firstLocalApproval(state);
 	const ctx = await prepareAnalysis(env, ui);
@@ -547,7 +562,7 @@ export async function setupFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 			if (stopIfStale(env, ui)) return;
 			if (choice === PICK_BY_ROLE && (await pickByRole(env, ui, form, state, ctx, input, firstApproval))) {
 				await activateAutoAfterApproval(env, state, ui, firstApproval);
-			}
+			} else if (choice !== PICK_BY_ROLE) notifySetup(ui, { outcome: "cancelled" });
 		} else {
 			ui.notify(`지금 쓸 수 있는 모델로는 팀을 추천할 수 없습니다(${checked.errors.join("; ")}). omp에서 Provider에 로그인한 뒤 다시 /storm 을 실행하세요.`, "warning");
 		}
@@ -792,7 +807,7 @@ export async function statusFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 /** The subagents of this session with their context and follow-up state. */
 export async function agentsFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 	const info: InfoLine[] = [];
-	const markdown = renderAgentReport(agentRows(env.agents?.() ?? []), env.now(), info);
+	const markdown = renderAgentReport(agentRows(env.agents?.() ?? []), env.now(), info, env.hasHub === true);
 	await ui.report("서브에이전트", markdown, info);
 }
 
@@ -858,12 +873,16 @@ async function approvedSnapshot(state: ProjectState, hash: string): Promise<Stor
 	return config && configHash(config) === hash ? config : undefined;
 }
 
-/** Earlier approvals that can still be restored, newest first, without the current config. */
+/**
+ * Earlier approvals that can still be restored, newest first, without the current config. A record that does not cover
+ * today's shadowing definitions is left out: restoring its config would leave the team unapproved.
+ */
 async function rollbackOptions(state: ProjectState): Promise<RollbackOption[]> {
 	const currentHash = state.config.status === "ok" ? state.config.hash : null;
 	const options: RollbackOption[] = [];
 	for (const record of await state.store.list()) {
 		if (record.configHash === currentHash) continue;
+		if (unapprovedShadows(record, state.shadows).length > 0) continue;
 		const config = await approvedSnapshot(state, record.configHash);
 		if (config) options.push({ hash: record.configHash, approvedAt: record.approvedAt, config });
 	}
@@ -898,6 +917,8 @@ async function rollbackFlow(env: FlowEnv, ui: UiPort, state: ProjectState, optio
 	}
 	if (stopIfStale(env, ui)) return;
 	await writeConfig(state.sessionDir, option.config);
+	// The suggestion for the next session is the team now in force, not the one the user backed out of.
+	await saveLastTeam(env.agentDir, state.store.targetKey, option.config).catch(() => undefined);
 	ui.notify(`이전에 승인한 팀 설정으로 되돌렸습니다(${shortHash(option.hash)}).`);
 }
 
@@ -978,6 +999,7 @@ async function invalidFlow(env: FlowEnv, ui: UiPort, state: ProjectState, errors
 	if (stopIfStale(env, ui)) return;
 	if (choice === MENU.rollback) await rollbackFlow(env, ui, state, rollbacks);
 	else if (choice === MENU.setup) await setupFlow(env, ui);
+	else ui.notify("바뀐 것이 없습니다. 팀 설정 오류가 있는 동안 Storm 스폰은 막힙니다.");
 }
 
 /**
@@ -987,15 +1009,22 @@ async function invalidFlow(env: FlowEnv, ui: UiPort, state: ProjectState, errors
  */
 async function unapprovedFlow(env: FlowEnv, ui: UiPort, state: OkState): Promise<void> {
 	const { config, hash, warnings } = state.config;
+	// A definition nobody can attest cannot be approved on this route either: say why once, offer nothing.
+	const unattested = unattestedRefusal(state.shadows);
+	if (unattested !== undefined) {
+		ui.notify(unattested, "warning");
+		return;
+	}
 	const [records, rollbacks, ctx, firstApproval] = await Promise.all([state.store.list(), rollbackOptions(state), prepareAnalysis(env, ui), firstLocalApproval(state)]);
 	if (stopIfStale(env, ui)) return;
 	// A snapshot that no longer validates is not diffed against: the whole team is shown instead.
 	const previous = records[0] ? await approvedSnapshot(state, records[0].configHash) : undefined;
 	const info: InfoLine[] = [];
 	const markdown = renderApproval(undefined, previous, config, {
-		context: [...(firstApproval ? [AUTO_DISCLOSURE] : []), targetScopeLine(state.repo.root), await preflightContext(env, state, config)].filter(Boolean).join("\n\n"),
+		context: [...(firstApproval ? [AUTO_DISCLOSURE] : []), targetScopeLine(state.repo.root)].join("\n\n"),
 		warnings: [...warnings, ...modelWarnings(config, ctx)],
 		shadows: state.shadows,
+		preflight: await preflightContext(env, state, config),
 	}, info);
 	const choice = await ui.select("이 팀 설정을 승인할까요?", [APPROVE, ...(rollbacks.length ? [MENU.rollback] : []), MENU.setup, CANCEL], {
 		title: `승인할 팀 설정 · ${shortHash(hash)}`,
@@ -1025,7 +1054,20 @@ async function unapprovedFlow(env: FlowEnv, ui: UiPort, state: OkState): Promise
 		return;
 	}
 	if (stopIfStale(env, ui)) return;
-	await state.store.approve({ configHash: hash, config, scope: { shadowedAgents: state.shadows } });
+	try {
+		await state.store.approve(
+			{ configHash: hash, config, scope: { shadowedAgents: state.shadows } },
+			{
+				beforePublish: () => {
+					if (!env.stillOwner()) throw new StaleOwnerError();
+				},
+			},
+		);
+	} catch (error) {
+		if (!(error instanceof StaleOwnerError)) throw error;
+		ui.notify(STALE_ACTION, "warning");
+		return;
+	}
 	ui.notify(`승인했습니다(${shortHash(hash)}).`);
 	await activateAutoAfterApproval(env, state, ui, firstApproval);
 }
@@ -1053,7 +1095,8 @@ async function lastTeamFlow(env: FlowEnv, ui: UiPort, state: ProjectState): Prom
 	const selectors = teamSelectors(saved.config);
 	const probe = await env.preflightHost?.().credentials(selectors).catch(() => undefined);
 	if (stopIfStale(env, ui)) return;
-	const missing = probe === undefined ? [] : selectors.filter(selector => !probe.ok.has(selector.toLowerCase()));
+	// A lookup that only answered late is not a lost login: it is not named as one here.
+	const missing = probe === undefined ? [] : selectors.filter(selector => !probe.ok.has(selector.toLowerCase()) && !probe.slow.has(selector.toLowerCase()));
 	const missingLine = `지금 인증되지 않는 모델: ${missing.join(", ")}. 그 모델은 빼고 실행하고, 한 역할의 모델이 모두 인증되지 않으면 그 역할의 워커는 시작하지 않습니다. 「Storm 추천 팀 보기」로 지금 쓸 수 있는 모델의 추천 팀을 볼 수 있습니다.`;
 	const firstApproval = await firstLocalApproval(state);
 	const lastTeam = [
@@ -1105,14 +1148,15 @@ export async function hubFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 	const [view, rollbacks, resume] = await Promise.all([
 		statusView(env, state, { quota: false, user: true, ...(trials ? { trials } : {}) }),
 		rollbackOptions(state),
-		env.startRun ? findResumeCandidate(state.sessionDir, { repoId: state.repo.repoId, root: state.repo.root }) : undefined,
+		// A run in progress cannot be resumed: the row would only lead to a refusal.
+		env.startRun && env.activeRun?.() === undefined ? findResumeCandidate(state.sessionDir, { repoId: state.repo.repoId, root: state.repo.root }) : undefined,
 	]);
 	const rows: UiChoiceRow[] = [];
 	// The trusted candidate from the same read as the panel decides whether a resume row exists at all.
 	if (resume) rows.push({ value: HUB.resume, label: MENU.resume, description: resumeRunLine(resume).replace(/^- /, "") });
 	rows.push({ value: HUB.setup, label: MENU.setup });
 	if (ui.pickModel) rows.push({ value: HUB.editModels, label: EDIT_MODELS });
-	// I3: a worker the model check stopped ran on what its role does not approve; offer exactly that, through the approval.
+	// A worker the model check stopped ran on what its role does not approve; offer exactly that, through the approval.
 	const modelStop = ui.pickModel && state.config.status === "ok"
 		? await newestModelStop(state.sessionDir, state.config.config).catch(() => undefined)
 		: undefined;
@@ -1139,7 +1183,14 @@ export async function hubFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 		// The approved team as it is, never a recommendation: this change only replaces the picked slot.
 		await editModelSlots(env, ui, (state as OkState).config.config, { state, summary: EDIT_MODELS, context: targetScopeLine(state.repo.root) });
 	} else if (choice === HUB.approveStop && modelStop) {
-		await editModelSlots(env, ui, (state as OkState).config.config, { state, summary: modelStopLabel(modelStop), context: targetScopeLine(state.repo.root), prefill: modelStop });
+		const approved = await editModelSlots(env, ui, (state as OkState).config.config, { state, summary: modelStopLabel(modelStop), context: targetScopeLine(state.repo.root), prefill: modelStop });
+		// Only when what was approved really covers the stop (the user may have picked another model in the picker).
+		const now = approved ? await loadProjectState(env).catch(() => undefined) : undefined;
+		if (now?.config.status === "ok" && isApproved(now) && !stillRefused(modelStop, now.config.config)) {
+			const told = modelStopApproved(modelStop);
+			ui.notify(told.user);
+			if (modelStop.live) noteRunNotice(modelStop.runId, told.director);
+		}
 	} else if (choice === HUB.models) await modelsFlow(env, ui);
 	else if (choice === HUB.agents) await agentsFlow(env, ui);
 	else if (choice === HUB.auto) await autoDelegationFlow(env, ui);
@@ -1210,6 +1261,46 @@ async function hasEntries(dir: string): Promise<boolean> {
 	}
 }
 
+/** Approval records this session holds over all its targets: reset removes them all, not only the current target's. */
+async function sessionApprovals(sessionDir: string): Promise<{ records: number; targets: number }> {
+	const root = join(sessionDir, "approvals");
+	let names: string[];
+	try {
+		names = await readdir(root);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { records: 0, targets: 0 };
+		throw error;
+	}
+	let records = 0;
+	let targets = 0;
+	for (const name of names.filter(entry => /^[0-9a-f]{64}$/.test(entry))) {
+		const files = await readdir(join(root, name, "approved")).catch(() => []);
+		const count = files.filter(file => /^[0-9a-f]{64}\.json$/.test(file)).length;
+		if (count > 0) {
+			records += count;
+			targets++;
+		}
+	}
+	return { records, targets };
+}
+
+/** Entries of the session store and its state dir that reset lists by name; anything else is "그 밖의 작업 파일". */
+const SESSION_LISTED: readonly string[] = ["config.json", "auto-delegation.json", "approvals", "state"];
+const STATE_LISTED: readonly string[] = ["runs", "runs.jsonl", "trials.json", "quota-marks.json", "resume.json"];
+
+/** The small state markers present in this session, by what the user knows them as. */
+async function sessionMarkers(sessionDir: string): Promise<{ markers: string[]; other: boolean }> {
+	const state = sessionStateDir(sessionDir);
+	const [top, inState] = await Promise.all([readdir(sessionDir).catch((): string[] => []), readdir(state).catch((): string[] => [])]);
+	const markers = [
+		...(inState.includes("trials.json") ? ["시험 사용 카운터"] : []),
+		...(inState.includes("quota-marks.json") ? ["쿼터 소진 표시"] : []),
+		...(inState.includes("resume.json") ? ["이어 가기 표시"] : []),
+	];
+	const other = top.some(name => !SESSION_LISTED.includes(name)) || inState.some(name => !STATE_LISTED.includes(name));
+	return { markers, other };
+}
+
 /**
  * `/storm reset`: deletes only this native session's Storm store below the profile, after one exact "초기화". It
  * never reads, edits or removes the target's `.omp/storm/`, another session's store, the OMP transcript, project
@@ -1233,19 +1324,22 @@ export async function resetFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 	};
 	if (blockedByRun()) return false;
 	const sessionDir = state.sessionDir;
-	// The target's last-team suggestion is reset's too, even in a session that holds nothing else yet.
+	// The target's last-team suggestion is reset's too, even in a session that holds nothing else yet. It lives in the
+	// profile, not in this session, so it is listed apart from the session's own data.
 	const suggested = await pathExists(lastTeamPath(env.agentDir, state.store.targetKey));
-	if (!suggested && !(await hasEntries(sessionDir))) {
+	const session = await hasEntries(sessionDir);
+	if (!suggested && !session) {
 		ui.notify("초기화할 Storm 세션 데이터가 없습니다.");
 		return false;
 	}
-	const [hasConfig, approvals, autoChoice, runs, index] = await Promise.all([
+	const [hasConfig, approvals, autoChoice, runs, index, found] = await Promise.all([
 		pathExists(configPath(sessionDir)),
-		state.store.list(),
+		sessionApprovals(sessionDir),
 		savedAutoChoice(state),
 		countJson(runsDir(sessionDir)),
 		// A damaged index must not block removing the session it belongs to; the whole store goes anyway.
 		readRunIndex(sessionDir).catch(() => []),
+		sessionMarkers(sessionDir),
 	]);
 	const c = state.config;
 	const configLine =
@@ -1254,14 +1348,24 @@ export async function resetFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 			: c.status === "invalid"
 				? "팀 설정(오류)"
 				: "팀 설정 없음";
-	const lines = ["### 지울 것 (이 OMP 세션만)"];
-	if (hasConfig) lines.push(`- ${configLine}`);
-	if (approvals.length) lines.push(`- 이 대상의 승인 기록 ${approvals.length}건과 승인한 팀 설정 사본`);
-	if (runs) lines.push(`- 실행 기록 ${runs}개`);
-	if (index.length) lines.push(`- 실행 요약 색인 ${index.length}줄`);
-	lines.push("- 시험 사용 카운터, 쿼터 소진 표시, 이어 가기 표시");
-	if (autoChoice !== "unset") lines.push("- 자동 위임 선택");
-	if (suggested) lines.push("- 이 작업 대상의 지난번 팀 추천(프로필에 저장되어 새 세션이 먼저 내놓는 팀)");
+	// Only what is there: each line names a thing that exists, counted over the whole session store.
+	const deleted: string[] = [];
+	if (hasConfig) deleted.push(configLine);
+	if (approvals.records > 0) deleted.push(`승인 기록 ${approvals.records}건(작업 대상 ${approvals.targets}곳)과 승인한 팀 설정 사본`);
+	if (runs) deleted.push(`실행 기록 ${runs}개`);
+	if (index.length) deleted.push(`실행 요약 색인 ${index.length}줄`);
+	if (found.markers.length) deleted.push(found.markers.join(", "));
+	if (autoChoice !== "unset") deleted.push("자동 위임 선택");
+	if (found.other || (session && deleted.length === 0)) deleted.push("그 밖의 이 세션 Storm 작업 파일");
+	const lines: string[] = [];
+	if (session) lines.push("### 지울 것 (이 OMP 세션만)", ...deleted.map(line => `- ${line}`));
+	if (suggested) {
+		if (lines.length) lines.push("");
+		lines.push(
+			"### 지울 것 (프로필의 지난번 팀 추천)",
+			"- 이 작업 대상의 지난번 팀 추천: 새 세션이 이 대상에서 먼저 내놓는 팀 설정과 저장 시각. 이 세션의 데이터가 아니라 같은 프로필에서 이 대상을 여는 다른 세션도 읽는 추천입니다.",
+		);
+	}
 	lines.push(
 		"",
 		"### 그대로 두는 것",
@@ -1271,7 +1375,8 @@ export async function resetFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 		"",
 		`대상: ${visible(state.repo.root)}`,
 	);
-	const choice = await ui.select("이 Storm 세션의 팀 설정과 기록을 지울까요? 되돌릴 수 없습니다.", ["초기화", CANCEL], {
+	const question = session ? "이 Storm 세션의 팀 설정과 기록을 지울까요? 되돌릴 수 없습니다." : "이 작업 대상의 지난번 팀 추천을 지울까요? 되돌릴 수 없습니다.";
+	const choice = await ui.select(question, ["초기화", CANCEL], {
 		title: "Storm 초기화",
 		markdown: lines.join("\n"),
 		consent: ["초기화"],
@@ -1307,7 +1412,11 @@ export async function resetFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 		if (stopIfStale(env, ui)) return false;
 		await rm(sessionDir, { recursive: true, force: true });
 		await clearLastTeam(env.agentDir, state.store.targetKey);
-		ui.notify("이 OMP 세션의 Storm 팀 설정과 기록을 지웠습니다. 다른 세션과 이 작업 트리의 예전 `.omp/storm/` 파일은 그대로입니다. 다시 쓰려면 /storm 으로 팀을 설정하세요.");
+		const what = [
+			...(session ? [`이 OMP 세션의 Storm 데이터(${deleted.join(", ")})를 지웠습니다.`] : []),
+			...(suggested ? [session ? "이 작업 대상의 지난번 팀 추천도 지웠습니다." : "이 작업 대상의 지난번 팀 추천을 지웠습니다."] : []),
+		];
+		ui.notify(`${what.join(" ")} 다른 세션과 이 작업 트리의 예전 \`.omp/storm/\` 파일은 그대로입니다. 다시 쓰려면 /storm 으로 팀을 설정하세요.`);
 		return true;
 	} finally {
 		await ownership.lease.release();

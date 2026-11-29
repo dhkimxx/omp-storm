@@ -1,5 +1,5 @@
 /**
- * B4 accessibility: the stage reads without motion and without colour.
+ * Accessibility (`docs/stage.md` "검수 기준"): the stage reads without motion and without colour.
  *
  * - Motion off: one still frame per moment, independent of time, and the still frame of every species and of every
  *   state (work, waiting for the user, finale, lights out, a blocked lane, an accepted lane) differs from the others

@@ -1228,15 +1228,35 @@ describe("the live run widget in lane mode", () => {
 		expect(lane.component().render(120)).toHaveLength(LANE_RUN_ROWS);
 	});
 
-	test("one row of the picture is never wider than the terminal, with wide characters, in both colour modes", () => {
-		for (const columns of [60, 63, 80, 117]) {
-			const lane = laneSetup({ rows: 60 });
-			lane.show(laneRun());
-			const rows = lane.component().render(columns);
-			expect(rows).toHaveLength(LANE_RUN_ROWS);
-			expect(rows.every(row => visibleWidth(row) <= columns)).toBe(true);
-			lane.live.clear();
+	test("every lane row is exactly the terminal's width, with wide characters, emoji and bidi controls in lane names, in both colour modes", () => {
+		const names = [LONG_LANE, "✅ tests", "⚡fast-path", "⭐core", "docs ✨", "rtl\u202ename\u2066x\u2069", "👍🏽 ok\u200b\ufeff", "🇰🇷 지역"];
+		const base = laneRun();
+		const run: RunRecord = {
+			...base,
+			plan: { ...base.plan!, lanes: names.map(name => ({ name, kind: "code" as const, role: "implementer" })) },
+			agents: names.map((_, at) => agentEntry({ id: `w${at}`, state: "running", startedAt: NOW - 120_000, lastActivityAt: NOW - 1_000 })),
+			spawns: names.map((name, at) => spawnRecord({ spawnKey: `w${at}`, lane: name })),
+		};
+		for (const depth of ["truecolor", "256"] as const) {
+			setCurrentTheme(loadThemeSync("dark", { depth }));
+			for (const columns of [60, 63, 80, 89, 100, 117, 120]) {
+				const lane = laneSetup({ rows: 60 });
+				lane.show(run);
+				const rows = lane.component().render(columns);
+				// The status row, the trunk and one row for each lane.
+				expect(rows).toHaveLength(names.length + 2);
+				expect(visibleWidth(rows[0]!)).toBeLessThanOrEqual(columns);
+				expect(rows.slice(1).map(row => visibleWidth(row))).toEqual(rows.slice(1).map(() => columns));
+				expect(rows.join("\n")).toMatch(depth === "256" ? /\x1b\[38;5;\d+m/ : /\x1b\[38;2;\d+;\d+;\d+m/);
+				// A direction override in a name never reaches the terminal.
+				expect(rows.join("\n")).not.toMatch(/[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/);
+				lane.live.clear();
+			}
 		}
+		const lane = laneSetup({ rows: 60 });
+		lane.show(run);
+		const text = plain(lane.component().render(120)).join("\n");
+		for (const shown of ["✅ tests", "⚡fast-path", "⭐core", "docs ✨", "rtlnamex", "👍🏽 ok", "🇰🇷 지역"]) expect(text).toContain(shown);
 	});
 
 	test("the animation ticks at 85 ms, 120 ms over SSH, and about four frames a second while it only breathes", () => {

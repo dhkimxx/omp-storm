@@ -1,6 +1,6 @@
 /**
  * The few PNG operations the stage needs, with no dependency beyond `node:zlib`: an indexed (colour type 3) encoder
- * for T1 frames (4x4 ordered dither through an RGB565 lookup table, B0), an RGBA encoder for the one transparent frame
+ * for T1 frames (4x4 ordered dither through an RGB565 lookup table, the encoding `docs/spikes.md` S0 measured), an RGBA encoder for the one transparent frame
  * that clears a stage, and a decoder for the baked sheets (8-bit, not interlaced; grey, grey+alpha, RGB, RGBA or
  * indexed). The encoders are deterministic: the same pixels and palette give the same bytes.
  */
@@ -40,38 +40,81 @@ function concat(parts: readonly Uint8Array[]): Uint8Array {
 	return out;
 }
 
-/** RGB565 key -> nearest palette index, weighted like the eye (64 KiB; built once per palette). */
-export function paletteLut(plte: Uint8Array): Uint8Array {
-	const lut = new Uint8Array(65536);
+/**
+ * A palette's lookup. Searching all 65536 RGB565 keys in a palette takes about 60 ms, so nothing is searched ahead: a
+ * key is looked up the first time a frame has it, and the search walks the palette outward from the key's green, so
+ * it stops after the few entries that can still be nearer.
+ */
+export interface PaletteLookup {
+	/** RGB565 key -> palette index; -1 until a frame meets the key (128 KiB). */
+	index: Int16Array;
+	/** The palette's indices by ascending green. */
+	byGreen: Uint8Array;
+	/** For each green 0..256, the first position in `byGreen` at or above it. */
+	from: Uint16Array;
+}
+
+/** The empty lookup of a palette (at most 256 colours); `indexedPng` fills in the keys its frames meet. */
+export function paletteLut(plte: Uint8Array): PaletteLookup {
 	const n = plte.length / 3;
-	for (let key = 0; key < 65536; key++) {
-		const r = ((key >> 11) << 3) | 4;
-		const g = (((key >> 5) & 63) << 2) | 2;
-		const b = ((key & 31) << 3) | 4;
-		let best = 0;
-		let bestD = Number.POSITIVE_INFINITY;
-		for (let i = 0; i < n; i++) {
-			const dr = plte[i * 3]! - r;
+	const byGreen = Uint8Array.from({ length: n }, (_, i) => i).sort((a, b) => plte[a * 3 + 1]! - plte[b * 3 + 1]! || a - b);
+	const from = new Uint16Array(257);
+	for (let green = 0, at = 0; green <= 256; green++) {
+		while (at < n && plte[byGreen[at]! * 3 + 1]! < green) at++;
+		from[green] = at;
+	}
+	return { index: new Int16Array(65536).fill(-1), byGreen, from };
+}
+
+/** The palette index nearest to an RGB565 key, weighted like the eye; of equally near entries the first. */
+function nearest(plte: Uint8Array, lookup: PaletteLookup, key: number): number {
+	const r = ((key >> 11) << 3) | 4;
+	const g = (((key >> 5) & 63) << 2) | 2;
+	const b = ((key & 31) << 3) | 4;
+	const { byGreen } = lookup;
+	const n = byGreen.length;
+	let best = 0;
+	let bestD = Number.POSITIVE_INFINITY;
+	// Upward and downward in green by turns; a side ends where the green distance alone exceeds the best so far.
+	let up = lookup.from[g]!;
+	let down = up - 1;
+	while (up < n || down >= 0) {
+		for (let side = 0; side < 2; side++) {
+			const at = side === 0 ? up : down;
+			if (at < 0 || at >= n) continue;
+			const i = byGreen[at]!;
 			const dg = plte[i * 3 + 1]! - g;
+			const green = dg * dg * 4;
+			if (green > bestD) {
+				if (side === 0) up = n;
+				else down = -1;
+				continue;
+			}
+			const dr = plte[i * 3]! - r;
 			const db = plte[i * 3 + 2]! - b;
-			const d = dr * dr * 3 + dg * dg * 4 + db * db * 2;
-			if (d < bestD) {
+			const d = dr * dr * 3 + green + db * db * 2;
+			if (d < bestD || (d === bestD && i < best)) {
 				bestD = d;
 				best = i;
 			}
+			if (side === 0) up++;
+			else down--;
 		}
-		lut[key] = best;
 	}
-	return lut;
+	return best;
 }
 
 const BAYER4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
 const byte = (v: number): number => (v < 0 ? 0 : v > 255 ? 255 : v | 0);
 
-/** An indexed PNG of an opaque RGB frame (`w*h*3` bytes): ordered dither, palette lookup, no filter. */
-export function indexedPng(rgb: Uint8Array, w: number, h: number, plte: Uint8Array, lut: Uint8Array): Uint8Array {
+/**
+ * An indexed PNG of an opaque RGB frame (`w*h*3` bytes): ordered dither, palette lookup, no filter. `lookup` is the
+ * palette's own (`paletteLut`): a new palette costs a frame only the colours that frame shows.
+ */
+export function indexedPng(rgb: Uint8Array, w: number, h: number, plte: Uint8Array, lookup: PaletteLookup): Uint8Array {
 	const raw = new Uint8Array((w + 1) * h);
+	const lut = lookup.index;
 	for (let y = 0; y < h; y++) {
 		const at = y * (w + 1);
 		for (let x = 0; x < w; x++) {
@@ -80,7 +123,10 @@ export function indexedPng(rgb: Uint8Array, w: number, h: number, plte: Uint8Arr
 			const r = byte(rgb[i]! + d);
 			const g = byte(rgb[i + 1]! + d * 0.5);
 			const b = byte(rgb[i + 2]! + d);
-			raw[at + 1 + x] = lut[((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)]!;
+			const key = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+			let index = lut[key]!;
+			if (index < 0) lut[key] = index = nearest(plte, lookup, key);
+			raw[at + 1 + x] = index;
 		}
 	}
 	return concat([SIGNATURE, chunk("IHDR", header(w, h, 3)), chunk("PLTE", plte), chunk("IDAT", deflateSync(raw, { level: 3 })), chunk("IEND", new Uint8Array(0))]);

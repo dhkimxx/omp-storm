@@ -10,8 +10,8 @@
  * run clock, how lively the renderer says the picture is, the stage's tier and art, and its one-line phrase. The stage
  * shows from 89 columns. The colour mode follows the environment (`COLORTERM`,
  * `TERM`, `NO_COLOR`); `--colour` forces one, `--light` draws for a light terminal. `--tier` picks the stage's text
- * tier: `t3` braille (default) or `t2` half blocks. The art is the baked art when `assets/stage/index.json` exists
- * (sequences not baked yet fall back to the placeholder shapes), else the placeholder. `--still MS` prints the one frame
+ * tier: `t3` braille (default) or `t2` half blocks. The art is the baked art in `assets/stage/index.json`; without it
+ * the stage draws no individuals. `--still MS` prints the one frame
  * the scenario shows at MS milliseconds and exits: without colour codes unless `--colour` is given. `--svg FILE` (with
  * `--still`) writes the frame as an SVG picture instead: one glyph per cell in its colour, on the terminal background
  * colour (truecolor unless `--colour` says otherwise), and prints the two commands that turn it into a PNG. `--png FILE`
@@ -215,18 +215,18 @@ export function svgOf(lines: readonly string[], cols: number, dark: boolean): st
 // Player
 // ---------------------------------------------------------------------------------------------------------------
 
-/** Which art the stage draws with: the baked index's sequence count, or the placeholder shapes. */
+/** Which art the stage draws with: the baked index's sequence count. */
 function artName(): string {
 	const index = new URL("index.json", STAGE_ASSETS_DIR);
-	if (!existsSync(index)) return "placeholder art";
+	if (!existsSync(index)) return "no baked art (index missing)";
 	try {
 		const parsed: unknown = JSON.parse(readFileSync(index, "utf8"));
 		const sequences = typeof parsed === "object" && parsed !== null && "sequences" in parsed && typeof parsed.sequences === "object" && parsed.sequences !== null
 			? Object.keys(parsed.sequences).length
 			: 0;
-		return `baked art (${sequences} sequences, the rest placeholder)`;
+		return `baked art (${sequences} sequences)`;
 	} catch {
-		return "placeholder art (unreadable index)";
+		return "no baked art (unreadable index)";
 	}
 }
 
@@ -279,7 +279,7 @@ function main(): void {
 		const t = (Date.now() - startedAt) * args.speed;
 		const snapshot = snapshotAt(t, args.scenario);
 		const lines = [...laneViewFrame(snapshot, columns(), t, options(colour), args.tier)];
-		const phrase = castLine(stageAt(snapshot).cast);
+		const phrase = castLine(stageAt(snapshot).caption);
 		lines.push(`\x1b[2m${(snapshot.now / 1000).toFixed(1).padStart(4)}s / ${length / 1000}s  ×${args.speed}  ${args.scenario}  ${laneViewLiveliness(snapshot, columns(), args.rows)}  ${args.tier} ${art}  ${phrase}  (Ctrl+C: 종료)\x1b[0m`);
 		let out = drawn > 0 ? `\x1b[${drawn}A\r` : "";
 		out += lines.map((line) => `${line}\x1b[K`).join("\n") + "\n";

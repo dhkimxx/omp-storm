@@ -1,14 +1,24 @@
 /**
- * `bake.ts --check`, CI's guard that the baked stage art matches its sources. Each case runs the check on a copy of the
- * bake script and `assets/stage` in a temp folder: it passes as baked, and names the sequence whose sources changed,
- * appeared or went away, a missing sheet, and a changed bake tool.
+ * `bake.ts --check`, CI's guard that the baked stage art is what a bake of its sources wrote. Each case runs the check on
+ * a copy of the bake script and `assets/stage` in a temp folder: it passes as baked, and names the sequence whose
+ * sources changed, appeared or went away, a missing, swapped, truncated or wrongly sized sheet, an index entry that
+ * disagrees with its spec, a PNG nothing names, and a changed bake tool.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { appendFileSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const REPO = join(import.meta.dir, "..");
+
+interface Index { sequences: Record<string, { frames: number; sheets: Record<string, string> }> }
+function editIndex(dir: string, edit: (index: Index) => void): void {
+	const path = join(dir, "assets/stage/index.json");
+	const index = JSON.parse(readFileSync(path, "utf8")) as Index;
+	edit(index);
+	writeFileSync(path, JSON.stringify(index));
+}
 const copies: string[] = [];
 
 /** A temp folder holding the bake script, its encoder and `assets/stage`, with the repo's node_modules linked in. */
@@ -63,6 +73,46 @@ describe("bake --check", () => {
 		const result = check(dir);
 		expect(result.code).toBe(1);
 		expect(result.out).toContain("octopus/worker/rest: octopus/worker/rest.t2.png is missing");
+	});
+
+	test("names a sheet that is not the one the bake wrote: another sequence's, or truncated", () => {
+		const dir = copy();
+		copyFileSync(join(dir, "assets/stage/octopus/worker/ready.t1.png"), join(dir, "assets/stage/octopus/worker/rest.t1.png"));
+		truncateSync(join(dir, "assets/stage/bee/worker/work.t1.png"), 100);
+		const result = check(dir);
+		expect(result.code).toBe(1);
+		expect(result.out).toContain("octopus/worker/rest: octopus/worker/rest.t1.png is not the sheet the bake wrote");
+		expect(result.out).toContain("bee/worker/work: bee/worker/work.t1.png is not the sheet the bake wrote");
+	});
+
+	test("names a sheet whose pixels cannot hold the sequence's frames, even with its hash recorded", () => {
+		const dir = copy();
+		const sheet = (id: string): string => join(dir, `assets/stage/${id}.t1.png`);
+		copyFileSync(sheet("octopus/worker/work"), sheet("octopus/worker/rest"));
+		editIndex(dir, index => {
+			index.sequences["octopus/worker/rest"]!.sheets["octopus/worker/rest.t1.png"] = createHash("sha256").update(readFileSync(sheet("octopus/worker/rest"))).digest("hex");
+		});
+		const result = check(dir);
+		expect(result.code).toBe(1);
+		expect(result.out).toMatch(/octopus\/worker\/rest: octopus\/worker\/rest\.t1\.png is \d+x45, 20 frames need 720x45/);
+	});
+
+	test("names an index entry that disagrees with its spec", () => {
+		const dir = copy();
+		editIndex(dir, index => {
+			index.sequences["octopus/worker/rest"]!.frames = 999;
+		});
+		const result = check(dir);
+		expect(result.code).toBe(1);
+		expect(result.out).toContain("octopus/worker/rest: index.json has frames 999, its sources give 20");
+	});
+
+	test("names a PNG the index does not name", () => {
+		const dir = copy();
+		writeFileSync(join(dir, "assets/stage/octopus/worker/stray.t1.png"), Buffer.alloc(5 * 1024 * 1024));
+		const result = check(dir);
+		expect(result.code).toBe(1);
+		expect(result.out).toContain("octopus/worker/stray.t1.png: a PNG index.json does not name");
 	});
 
 	test("asks for a rebake when the bake tool changed", () => {

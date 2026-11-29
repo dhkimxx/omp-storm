@@ -67,7 +67,7 @@ export interface StagePicture {
 	w: number;
 	h: number;
 	rgb: Uint8Array;
-	/** The phrase row's text: the cast's line, and how many lanes the swarm holds. */
+	/** The phrase row's text, fitted to the stage's columns: the cast's line, and how many lanes the swarm holds. */
 	phrase: string;
 }
 
@@ -84,17 +84,20 @@ export function stagePicture(
 	const moment = stageAt(snapshot, snapshot.now, options.motion);
 	const scene = stageScene({ snapshot, moment, cols, rows, t, motion: options.motion });
 	const picture = rasterStage({ scene, snapshot, tier, cols, rows, dark: options.dark, liveT: t, motion: options.motion, assets });
-	return { ...picture, phrase: phraseOf(moment.cast, scene.swarm?.count) };
+	return { ...picture, phrase: phraseOf(moment.caption, scene.swarm?.count, cols) };
 }
 
-function phraseOf(cast: Parameters<typeof castLine>[0], swarm: number | undefined): string {
-	return `${castLine(cast)}${swarm === undefined ? "" : ` +${swarm}`}`;
+/** The cast's line and the swarm's count in `cols` cells: a line too long is the one that is cut, never the count. */
+function phraseOf(cast: Parameters<typeof castLine>[0], swarm: number | undefined, cols: number): string {
+	if (swarm === undefined) return clip(castLine(cast), cols);
+	const count = ` +${swarm}`;
+	return `${clip(castLine(cast), cols - textWidth(count))}${count}`;
 }
 
 /** The phrase row's text for a stage of `cols` by `rows` picture cells: the cast's line and the swarm's count. */
 export function stagePhrase(snapshot: LaneSnapshot, cols: number, rows: number, motion: boolean): string {
 	const moment = stageAt(snapshot, snapshot.now, motion);
-	return phraseOf(moment.cast, stageScene({ snapshot, moment, cols, rows, t: 0, motion: false }).swarm?.count);
+	return phraseOf(moment.caption, stageScene({ snapshot, moment, cols, rows, t: 0, motion: false }).swarm?.count, cols);
 }
 
 /** The lane colours that can be on stage, in slot order: they pick the T1 palette. */

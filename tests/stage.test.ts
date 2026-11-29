@@ -13,7 +13,7 @@ import { sequenceId } from "../src/view/stage/assets.ts";
 import { FAKE_ART } from "./stage-fake-art.ts";
 import { CAST_PHRASE, castAt, castLine, GATHER_MS, SPECIES_NAME, type Species } from "../src/view/stage/cast.ts";
 import { stageScene } from "../src/view/stage/scene.ts";
-import { ACTS, BIG_GAP_MS, CROSSFADE_MS, HANDOFF_MS, stageAt, stagePlan } from "../src/view/stage/sequencer.ts";
+import { ACTS, BIG_GAP_MS, CAST_DWELL_MS, CROSSFADE_MS, HANDOFF_MS, stageAt, stagePlan } from "../src/view/stage/sequencer.ts";
 
 const ANSI = /\x1b\[[0-9;]*m/g;
 const plain = (rows: readonly string[]): string[] => rows.map(row => row.replace(ANSI, ""));
@@ -69,7 +69,8 @@ function snap(
 const lane = (intent: LaneIntent, state: LaneState, extra: Partial<LaneSpec> = {}): LaneSpec => ({ intent, steps: [[0, state]], ...extra });
 
 describe("choosing the species", () => {
-	// One row per line of the plan's table, plus the edges each row's wording implies. The first match wins.
+	// One row per line of the species table (`docs/stage.md` "종 고르기"), plus the edges each row's wording implies. The
+	// first match wins.
 	const rows: Array<[string, LaneSnapshot, Species | undefined, string]> = [
 		["busy readers only", snap([lane("read", "running"), lane("read", "quiet")]), "bee", CAST_PHRASE.survey],
 		["a reader and a writer", snap([lane("read", "running"), lane("write", "running")]), "octopus", CAST_PHRASE.split],
@@ -132,7 +133,7 @@ describe("choosing the species", () => {
 
 describe("the sequencer", () => {
 	test("a species that stood more than three seconds hands over; a shorter one crossfades", () => {
-		// Bee for 5 s, octopus for 1 s, then ant.
+		// Bee for 5 s, octopus for 1 s, then ant: each work cast reaches the stage after its 0.7 s dwell.
 		const snapshot = snap([
 			{ intent: "read", steps: [[0, "running"]] },
 			{ intent: "write", steps: [[0, "reserved"], [5_000, "running"], [6_000, "submitted"]] },
@@ -140,19 +141,24 @@ describe("the sequencer", () => {
 		], { now: 10_000 });
 		const { transitions } = stagePlan(snapshot);
 		expect(transitions.map(item => [item.from, item.to, item.kind, item.at])).toEqual([
-			["bee", "octopus", "handoff", 5_000],
-			// The octopus stood only one second (counted from the end of the handoff into it): a crossfade, queued after it.
-			["octopus", "ant", "crossfade", 6_200],
+			["bee", "octopus", "handoff", 5_000 + CAST_DWELL_MS],
+			// The octopus stood no time of its own (counted from the end of the handoff into it): a crossfade, queued after it.
+			["octopus", "ant", "crossfade", 5_000 + CAST_DWELL_MS + HANDOFF_MS],
 		]);
 		expect(transitions[0]!.ms).toBe(HANDOFF_MS);
 		expect(transitions[1]!.ms).toBe(CROSSFADE_MS);
-		// While the handoff plays the stage shows it; once it is over the new species stands.
-		expect(stageAt(snapshot, 5_600).transition).toMatchObject({ from: "bee", to: "octopus", kind: "handoff" });
-		expect(stageAt(snapshot, 6_100)).toMatchObject({ species: "octopus" });
-		// The record says ant from 6 s; the phrase follows the record even while the picture catches up.
-		expect(stageAt(snapshot, 6_100).cast.species).toBe("ant");
-		expect(stageAt(snapshot, 7_000).species).toBe("ant");
-		expect(stageAt(snapshot, 7_000).transition).toBeUndefined();
+		// Until the dwell is over the bee stands and the phrase names it.
+		expect(stageAt(snapshot, 5_600)).toMatchObject({ species: "bee", caption: { species: "bee" } });
+		expect(stageAt(snapshot, 5_600).transition).toBeUndefined();
+		// While the handoff plays the stage shows it; the phrase flips at its middle.
+		expect(stageAt(snapshot, 6_200).transition).toMatchObject({ from: "bee", to: "octopus", kind: "handoff" });
+		expect(stageAt(snapshot, 6_200).caption.species).toBe("bee");
+		expect(stageAt(snapshot, 6_400).caption.species).toBe("octopus");
+		// The ant was recorded at 6 s and stood its dwell by 6.7 s; its crossfade waits for the handoff and the phrase for
+		// the crossfade's middle.
+		expect(stageAt(snapshot, 6_950).caption.species).toBe("octopus");
+		expect(stageAt(snapshot, 7_100)).toMatchObject({ species: "ant", caption: { species: "ant" } });
+		expect(stageAt(snapshot, 7_200).transition).toBeUndefined();
 	});
 
 	test("same-kind events within half a second play as one act, and a big accent waits for the 1.5 s budget", () => {
@@ -183,19 +189,19 @@ describe("the sequencer", () => {
 		expect(big).toEqual([["accept", 10_000, [0]], ["blocked", 11_500, [2]], ["accept", 13_000, [1]]]);
 	});
 
-	test("an act that arrives during a transition plays after it; waiting for the user cuts in, stops what plays and drops what waited", () => {
+	test("an act that arrives during a transition or a dwell plays after it; waiting for the user cuts in, stops what plays and drops what waited", () => {
 		const lanes: LaneSpec[] = [
 			{ intent: "read", steps: [[0, "running"], [9_000, "submitted"]] },
 			{ intent: "write", steps: [[0, "reserved"], [9_000, "running"], [9_200, "submitted"]] },
 		];
 		const plan = stagePlan(snap(lanes, { now: 20_000 }));
-		// Bee -> octopus at 9 s, a full handoff until 10.2 s; octopus -> owl queued behind it, a crossfade to 10.45 s.
-		expect(plan.transitions.map(item => [item.to, item.at, item.kind])).toEqual([["octopus", 9_000, "handoff"], ["owl", 10_200, "crossfade"]]);
-		// Both submissions (0.2 s apart: one act) and lane 1's start wait for the transitions.
-		expect(plan.acts.filter(act => act.kind === "submit").map(act => [act.at, act.lanes])).toEqual([[10_450, [0, 1]]]);
-		expect(plan.acts.filter(act => act.kind === "start").map(act => [act.at, act.lanes])).toEqual([[0, [0]], [10_450, [1]]]);
+		// The octopus the record held for 0.2 s never shows; the owl stands its dwell and hands over at 9.9 s, to 11.1 s.
+		expect(plan.transitions.map(item => [item.to, item.at, item.kind])).toEqual([["owl", 9_900, "handoff"]]);
+		// Both submissions (0.2 s apart: one act) and lane 1's start wait for the owl to be on stage.
+		expect(plan.acts.filter(act => act.kind === "submit").map(act => [act.at, act.lanes])).toEqual([[11_100, [0, 1]]]);
+		expect(plan.acts.filter(act => act.kind === "start").map(act => [act.at, act.lanes])).toEqual([[0, [0]], [11_100, [1]]]);
 
-		// The same record with a wait for the user at 9.4 s: what waited behind the transitions never plays.
+		// The same record with a wait for the user at 9.4 s: what waited behind the dwell never plays.
 		const waited = stagePlan(snap(lanes, { now: 20_000, phases: [[0, "workers"], [9_400, "waiting-user"]] }));
 		expect(waited.acts.map(act => [act.kind, act.at])).toEqual([["start", 0], ["waiting", 9_400]]);
 
@@ -205,7 +211,7 @@ describe("the sequencer", () => {
 			lane("write", "running"),
 			{ intent: "write", steps: [[0, "running"], [9_000, "blocked"]] },
 		], { now: 20_000, phases: [[0, "workers"], [9_200, "waiting-user"]] }));
-		expect(cut.acts.find(act => act.kind === "blocked")).toMatchObject({ at: 9_000, ms: 200 });
+		expect(cut.acts.find(act => act.kind === "blocked")).toMatchObject({ at: 9_000, until: 9_200 });
 	});
 
 	test("a lane first seen already accepted plays no acceptance; a refusal plays from its first stretch", () => {
@@ -238,7 +244,8 @@ describe("the sequencer", () => {
 		const b = stageAt(make(), 14_200);
 		expect(b).toEqual(a);
 		// Motion off: one still moment with the cast and no act or transition.
-		expect(stageAt(make(), 9_100, false)).toEqual({ cast: castAt(make(), 9_100), species: castAt(make(), 9_100).species, acts: [], dim: false });
+		const still = castAt(make(), 9_100);
+		expect(stageAt(make(), 9_100, false)).toEqual({ cast: still, caption: still, species: still.species, acts: [], dim: false, awaiting: [], offStage: [] });
 	});
 });
 

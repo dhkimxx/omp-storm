@@ -66,9 +66,10 @@ export async function writeConfig(
 	sessionDir: string,
 	config: StormConfig,
 	targetRoot?: string,
+	beforePublish?: () => void,
 ): Promise<{ path: string; hash: string }> {
 	await assertSessionStoreSafe(sessionDir, targetRoot);
 	const file = configPath(sessionDir);
-	await writeTextAtomic(file, serializeConfig(config));
+	await writeTextAtomic(file, serializeConfig(config), beforePublish);
 	return { path: file, hash: configHash(config) };
 }

@@ -1,6 +1,6 @@
 /**
- * The T1 stage: one picture per frame, sent as a 256-colour indexed PNG through the host's inline images (B0), and
- * which tier the stage draws in.
+ * The T1 stage: one picture per frame, sent as a 256-colour indexed PNG through the host's inline images (the path
+ * the image spike measured, `docs/spikes.md` S0), and which tier the stage draws in.
  *
  * - One key per stage. The host's image store replaces a keyed picture in place (delete, then transmit under the same
  *   number); a fresh key per frame would leave earlier placements on screen in direct-placement terminals.
@@ -172,9 +172,14 @@ export class StageImageChannel {
 export interface StageImageRows { rows: readonly string[]; columns: number }
 
 /**
- * The view's rows: each stage image row, then the graph's row beside it. A row that measures 0 cells is a placement:
- * the cursor steps over the stage (spaces would erase the pixels) and, on odd frames, carries the toggle. The phrase
- * row and any row the picture does not reach are text.
+ * The view's rows: each stage image row, then the graph's row beside it. Direct placements erase the old text in
+ * their box before drawing, then step the cursor over the picture (spaces afterward would erase the pixels).
+ * The gap column and any stage cell the picture does not cover are written as spaces. The phrase row and any row
+ * the picture does not reach are text.
+ *
+ * The host's writer measures a placement row without the cells the cursor stepped over and ends it with an erase to
+ * the end of the line, which clears the cell the cursor rests on: the caller lays such rows out one column short of
+ * the terminal (`graphCols`), so the erase lands on a spare cell.
  */
 export function joinStageRows(
 	image: StageImageRows,
@@ -187,6 +192,8 @@ export function joinStageRows(
 	toggle: boolean,
 ): string[] {
 	const blank = " ".repeat(graphCols);
+	const covered = Math.min(stageCols, Math.max(0, Math.floor(image.columns)));
+	const erase = covered > 0 ? `\x1b[${covered}X` : "";
 	const out: string[] = [];
 	for (let i = 0; i < pictureRows + 1; i++) {
 		const right = graph[i] ?? blank;
@@ -200,9 +207,26 @@ export function joinStageRows(
 			continue;
 		}
 		const width = measure(cell);
-		const mark = toggle && cell.includes("\x1b_G") ? PLACEMENT_TOGGLE : "";
-		const skip = width === 0 ? `\x1b[${stageCols + 1}C` : " ".repeat(Math.max(1, stageCols + 1 - width));
-		out.push(`${cell}${mark}${skip}${right}`);
+		const kitty = cell.includes("\x1b_G");
+		const mark = toggle && kitty ? PLACEMENT_TOGGLE : "";
+		if (width !== 0) {
+			out.push(`${cell}${mark}${" ".repeat(Math.max(1, stageCols + 1 - width))}${right}`);
+			continue;
+		}
+		// The host sends kitty's pixels before the rows, but each band's placement is in its own row. iTerm2/SIXEL
+		// ride on the last row, with a saved cursor and a move to the top. Clear all their rows with that same write:
+		// the writer can repaint a reserved row's graph without repainting the image.
+		let draw = cell;
+		if (cell.startsWith("\x1b7")) {
+			if (erase !== "") draw = `\x1b7${erase}${`\x1b[A${erase}`.repeat(i)}\x1b8${cell}`;
+		} else if (cell.startsWith("\x1b]1337;") || cell.startsWith("\x1bP")) {
+			// The host leaves one-row sequences bare; iTerm2 can advance the cursor even for these.
+			draw = `${erase}\x1b7${cell}\x1b8`;
+		} else if (kitty) {
+			draw = erase + cell;
+		}
+		const skip = covered > 0 ? `\x1b[${covered}C` : "";
+		out.push(`${draw}${mark}${skip}${" ".repeat(stageCols + 1 - covered)}${right}`);
 	}
 	return out;
 }

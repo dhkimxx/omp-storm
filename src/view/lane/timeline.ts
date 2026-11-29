@@ -65,7 +65,7 @@ interface Derived {
 	/** Hub-visible name of the lane's running (else latest) worker. */
 	readonly agent: string | undefined;
 	readonly pieces: readonly LanePiece[];
-	/** Turns the user sent to the lane's workers directly (I2), and stops the user made (I4), summed over its workers. */
+	/** Turns the user sent to the lane's workers directly from the hub, and stops the user made there, summed over its workers. */
 	readonly userTurns: number;
 	readonly userStops: number;
 	/** Each row's latest judgment (see `piecesByLane`). */
@@ -436,6 +436,10 @@ export class LaneTimeline {
 	#rounds: number[] = [0];
 	#turns: number | undefined;
 	#lanes = new Map<string, History>();
+	/** Lanes the plan or the run dropped, closed where they left: the stage reads them, nothing draws them. */
+	#gone = new Map<string, History>();
+	/** Bumped whenever the snapshot's shared parts change: a still picture is drawn again exactly when it moves. */
+	#revision = 0;
 	#order: string[] = [];
 	/** Next colour slot; slots are handed out once per lane and never reused. */
 	#slots = 0;
@@ -448,6 +452,7 @@ export class LaneTimeline {
 				phases: readonly PhaseSpan[];
 				rounds: readonly number[];
 				lanes: readonly LaneTrack[];
+				gone: readonly LaneTrack[];
 				milestones: readonly LaneMilestone[];
 				live: boolean;
 		  }
@@ -564,8 +569,10 @@ export class LaneTimeline {
 			if (this.#apply(derived, first, start, at, epoch(spawn.ts))) changed = true;
 		}
 		// Excluding a lane takes it out of the plan but not out of the run: its results stay, all out of scope. Such a
-		// lane stays in the picture as excluded, in its previous order. Any other row the plan or the run dropped leaves
-		// with its history. One pass over the previous order keeps this linear in the number of workers.
+		// lane stays in the picture as excluded, in its previous order, with its pieces as the ledger now has them. Any
+		// other row the plan or the run dropped leaves the picture; its history closes where it left and stays with the
+		// stage, so what the record proved before the change stays true. One pass over the previous order keeps this
+		// linear in the number of workers.
 		const excluded: string[] = [];
 		for (const name of this.#order) {
 			if (seen.has(name)) continue;
@@ -573,14 +580,27 @@ export class LaneTimeline {
 			const history = this.#lanes.get(name);
 			if (history === undefined) continue;
 			if (tally === undefined || tally.rows === 0 || tally.inScope > 0) {
+				if (history.spans[history.spans.length - 1]!.state !== "excluded") this.#move(history, "excluded", at);
+				history.activityAt = undefined;
+				history.track = trackOf(history);
 				this.#lanes.delete(name);
+				this.#gone.set(name, history);
 				changed = true;
 				continue;
 			}
+			let moved = false;
 			if (history.spans[history.spans.length - 1]!.state !== "excluded") {
 				this.#move(history, "excluded", at);
 				history.activityAt = undefined;
 				history.progress = undefined;
+				moved = true;
+			}
+			const pieces = results.pieces.get(name);
+			if (pieces !== undefined && !samePieces(history.pieces, pieces)) {
+				history.pieces = pieces;
+				moved = true;
+			}
+			if (moved) {
 				history.track = trackOf(history);
 				changed = true;
 			}
@@ -614,12 +634,17 @@ export class LaneTimeline {
 			...(this.#budgetWarnAt === undefined ? {} : { budgetWarnAt: this.#budgetWarnAt }),
 			...(this.#directorEditing ? { directorEditing: true as const } : {}),
 		};
-		if (!base.live) return { now: at, phases: base.phases, rounds: base.rounds, lanes: base.lanes, complete: this.#complete, ...extra };
+		if (!base.live) return { now: at, phases: base.phases, rounds: base.rounds, lanes: base.lanes, ...(base.gone.length === 0 ? {} : { gone: base.gone }), complete: this.#complete, ...extra };
 		const lanes = base.lanes.map(track => {
 			const history = this.#lanes.get(track.name)!;
 			return isBusy(history) ? { ...track, activity: activityOf(history, now) } : track;
 		});
-		return { now: at, phases: base.phases, rounds: base.rounds, lanes, complete: this.#complete, ...extra };
+		return { now: at, phases: base.phases, rounds: base.rounds, lanes, ...(base.gone.length === 0 ? {} : { gone: base.gone }), complete: this.#complete, ...extra };
+	}
+
+	/** Bumped whenever what the picture is drawn from changed (not when only `now` advances). */
+	get revision(): number {
+		return this.#revision;
 	}
 
 	/** Milliseconds from run start, never earlier than anything already recorded. */
@@ -630,12 +655,20 @@ export class LaneTimeline {
 	/** Brings one lane's history up to its derived state; true when anything about the lane changed. */
 	#apply(derived: Derived, first: boolean, start: number, at: number, planned: number | undefined): boolean {
 		let history = this.#lanes.get(derived.name);
+		let returned = false;
 		if (history === undefined) {
-			history = this.#create(derived, first, start, at, planned);
+			// A lane the plan takes back continues its own history (and colour) from where it left.
+			history = this.#gone.get(derived.name);
+			if (history === undefined) {
+				history = this.#create(derived, first, start, at, planned);
+				this.#lanes.set(derived.name, history);
+				return true;
+			}
+			this.#gone.delete(derived.name);
 			this.#lanes.set(derived.name, history);
-			return true;
+			returned = true;
 		}
-		let changed = false;
+		let changed = returned;
 		const open = history.spans[history.spans.length - 1]!;
 		if (open.state !== derived.state) {
 			this.#move(history, derived.state, this.#transitionAt(open, derived, start, at));
@@ -654,7 +687,8 @@ export class LaneTimeline {
 		// acceptance plays when it completes the lane (every row in scope accepted), as the lane's acceptance.
 		for (const row of derived.judgments) {
 			const previous = history.judgmentKeys.get(row.id);
-			const counts = row.kind !== undefined && (row.kind !== "accept" || derived.state === "accepted");
+			// A retained acceptance kept its work outside the target: it is no integrated acceptance and is not one moment.
+			const counts = row.kind !== undefined && (row.kind !== "accept" || (derived.state === "accepted" && derived.retained !== true));
 			if (previous !== undefined && previous !== row.key && counts) {
 				history.judgedAt.push({ at, kind: row.kind! });
 				changed = true;
@@ -803,9 +837,11 @@ export class LaneTimeline {
 			phases: this.#phases.map(span => ({ ...span })),
 			rounds: this.#rounds.slice(),
 			lanes,
+			gone: [...this.#gone.values()].map(history => history.track),
 			milestones: this.#milestones.slice(),
 			live,
 		};
+		this.#revision++;
 	}
 }
 

@@ -3,7 +3,14 @@ import { describe, expect, test } from "bun:test";
 import { validatePlan } from "../src/plan/validate.ts";
 import type { PreflightReport } from "../src/report/preflight.ts";
 import type { AutoDelegationState, StormToolHost } from "../src/tool/host.ts";
-import { PLAN_PREVIEW_HEAD, PLAN_PREVIEW_TOGETHER, runStormTool } from "../src/tool/storm-tool.ts";
+import {
+	PLAN_PREVIEW_HEAD,
+	PLAN_PREVIEW_NEXT_AUTO,
+	PLAN_PREVIEW_NEXT_MANUAL,
+	PLAN_PREVIEW_NEXT_RUN,
+	PLAN_PREVIEW_TOGETHER,
+	runStormTool,
+} from "../src/tool/storm-tool.ts";
 import type { PlanRequest, RunPlan } from "../src/types.ts";
 import { fakeHost, NOW } from "./fake-host.ts";
 import { TEAM } from "./support.ts";
@@ -91,6 +98,66 @@ describe("plan preview in omp plan mode", () => {
 		expect(text).toContain("- 막힘: 팀 승인 필요 (/storm)");
 		expect(text).not.toContain("모델 인증 확인됨");
 		expect(text).not.toContain("omp 모드");
+	});
+
+	test("the line after the head says what this session's state leads to, not a run that will not open", async () => {
+		const second = async (host: StormToolHost) => (await runStormTool(host, { action: "plan", plan })).text.split("\n")[1];
+		expect(await second(autoHost(true).host)).toBe(PLAN_PREVIEW_NEXT_AUTO);
+		// Automatic delegation off and no run: storm plan alone only validates, so the user's /storm is the way in.
+		const manual = fakeHost();
+		expect(await second({ ...manual.host, planMode: () => true, runtime: { ...manual.host.runtime, runActive: () => false } })).toBe(PLAN_PREVIEW_NEXT_MANUAL);
+		// A run of this session is active: the plan would replace that run's plan, no run opens.
+		const { host } = autoHost(true);
+		expect(await second({ ...host, runtime: { ...host.runtime, runActive: () => true } })).toBe(PLAN_PREVIEW_NEXT_RUN);
+	});
+});
+
+describe("plan preview: isolated lanes", () => {
+	const isolatedPlan: PlanRequest = {
+		lanes: [
+			{
+				name: "probe",
+				kind: "code",
+				files: ["src/b.ts"],
+				isolationReason: "compare parser backends",
+				results: [{ id: "probe-change", kind: "change", criterion: "src/b.ts holds the second backend", path: "src/b.ts" }],
+			},
+		],
+	};
+	/** omp's defaults: isolation on, results applied to the parent tree; a shared team's report only notes these. */
+	const sharedReport: PreflightReport = {
+		blocked: 0,
+		items: [
+			{ key: "task.isolation.enabled", status: "ok", label: "격리 켜기 (task.isolation.enabled)", detail: "켜짐" },
+			{ key: "task.isolation.apply", status: "notice", label: "격리 결과 자동 적용 끄기 (task.isolation.apply)", detail: "켜짐", command: "omp config set task.isolation.apply false" },
+		],
+	};
+	const preview = async (extra: Partial<StormToolHost>) => (await runStormTool({ ...autoHost(true).host, ...extra }, { action: "plan", plan: isolatedPlan })).text;
+
+	test("apply=true is a blocker of this plan, with its command, and the isolation line reports apply", async () => {
+		const text = await preview({ isolation: () => ({ enabled: true, apply: true }), preflight: () => sharedReport });
+		expect(text).not.toContain("막힘 없음");
+		expect(text).toContain("- 막힘: 격리 결과 자동 적용 끄기 (task.isolation.apply) — 켜짐 (omp config set task.isolation.apply false)");
+		expect(text).toContain("enabled true, apply true");
+	});
+
+	test("without a report the spawn's own refusal is the blocker", async () => {
+		const text = await preview({ isolation: () => ({ enabled: true, apply: true }) });
+		expect(text).not.toContain("막힘 없음");
+		expect(text).toContain("- 막힘: 격리 레인 1개(probe)");
+		expect(text).toContain("task.isolation.apply=true");
+	});
+
+	test("an unread apply is treated as on, like the spawn does", async () => {
+		const text = await preview({ isolationEnabled: () => true });
+		expect(text).toContain("apply 확인하지 못함");
+		expect(text).toContain("- 막힘: 격리 레인 1개(probe)");
+	});
+
+	test("with enabled=true and apply=false nothing blocks", async () => {
+		const ok: PreflightReport = { blocked: 0, items: sharedReport.items.map(item => ({ ...item, status: "ok" as const })) };
+		const text = await preview({ isolation: () => ({ enabled: true, apply: false }), preflight: () => ok });
+		expect(text).toContain("시작 전 점검:\n- 막힘 없음.");
 	});
 });
 

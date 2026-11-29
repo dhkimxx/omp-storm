@@ -7,9 +7,12 @@
  *   1. I2 admitted: a writer that finished its turn is focused in the hub and told what to do. Its new turn runs under this
  *      run's approval and write place (it really changes a file), the ledger counts a user turn, and the director's next
  *      request carries the one line `사용자가 <lane>의 워커에게 직접 지시함`, never the prompt itself.
- *   2. I3: in the same focused view the user switches the worker to a model its role does not approve and
- *      prompts again. The request is stopped before it reaches the provider, the director is told both causes
- *      (`MODEL_CHANGE_CAUSES`), and `/storm` offers `역할 <R>에 <model> 승인`.
+ *   2. I3: in the same focused view the user switches the worker to a model its role does not approve (`/switch`) and
+ *      prompts again. The request is not sent to the provider, the worker's own view says why and the two ways on, and the
+ *      director is told both causes (`MODEL_CHANGE_CAUSES`). Switched back to an approved model, the same worker writes again
+ *      under the run's approval. `/storm` offers `역할 <R>에 <model> 승인`; the picker opens on the stopped model, the approval
+ *      dialog saves it, the user is told what happens next, the director gets one line, and the work it sends again runs on a
+ *      new worker on the newly approved model (a live planned run admits that spawn under the new approval).
  *   3. I2 read-only: another lane's shell-capable writer is running and holds the write place. The same prompt to the
  *      idle writer goes on read-only: its first write is refused with `[storm:user-turn]`, naming the lane that holds it.
  *   4. I4: that running writer is stopped from the hub with `x`. The ledger counts a user stop, the result is not
@@ -25,12 +28,14 @@
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { MODEL_CHANGE_CAUSES } from "../../src/policy/model-check.ts";
+import { MODEL_CHANGE_CAUSES, roleEntries } from "../../src/policy/model-check.ts";
+import { APPROVE } from "../../src/proposals/present.ts";
 import { modelStopLabel } from "../../src/report/model-stop.ts";
-import { parseModelEntry } from "../../src/selector.ts";
+import { roleTitle } from "../../src/roles.ts";
 import { USER_TURN_TAG, userStopDirectorNotice, userTurnDirectorNotice } from "../../src/runtime/user-turn.ts";
 import type { RunRecord } from "../../src/types.ts";
-import { KEY, laneSpawnKey, type LlmEntry, LlmCursor, prepare, startFakeLlm, type Step, StormFiles, Suite, TEAM_PROVIDERS, Tui, until } from "./harness.ts";
+import { FULL_VIEW } from "../../src/ui/common.ts";
+import { focused, KEY, laneSpawnKey, type LlmEntry, LlmCursor, prepare, startFakeLlm, type Step, StormFiles, Suite, TEAM_PROVIDERS, Tui, until } from "./harness.ts";
 import { installProfile, MAIN, Sessions } from "./phase1-kit.ts";
 
 const env = prepare("storm-e2e-hub-intervention", 18815);
@@ -43,6 +48,37 @@ const release = (name: string): void => writeFileSync(join(dirname(env.llmLog), 
 const fileText = (name: string): string | undefined => (existsSync(join(env.project, name)) ? readFileSync(join(env.project, name), "utf8") : undefined);
 /** A director request carries `text` anywhere in what reached the provider. */
 const directorHeard = (llm: LlmCursor, text: string): LlmEntry | undefined => llm.of("main").find(entry => JSON.stringify(entry).includes(text));
+/** Box edges and spaces removed, so a sentence the terminal wrapped across rows still matches. */
+const flat = (text: string): string => text.replace(/[│╭╮╰╯─█\s]/g, "");
+
+/** Moves the focus of a Storm menu down to the row that starts with `label` and confirms it (as scripts/e2e/tui.ts does). */
+async function pickMenuRow(tui: Tui, from: number, title: string, label: string): Promise<number> {
+	let current = await tui.seen(from, text => (text.includes(title) ? focused(text) : undefined), `the ${title} menu`, 15_000);
+	for (let move = 0; !current.startsWith(label); move++) {
+		if (move === 20) throw new Error(`${title} did not offer ${label}`);
+		const previous = current;
+		const mark = await tui.press(KEY.down, text => {
+			const next = focused(text);
+			return next !== undefined && next !== previous;
+		}, `the next row in ${title}`, 8_000);
+		current = focused(tui.text(mark))!;
+	}
+	return tui.send(KEY.enter);
+}
+
+/** Picks `label` in the approval dialog, through its full view when the dialog shows that first. */
+async function answerDialog(tui: Tui, from: number, label: string): Promise<number> {
+	let mark = from;
+	for (let round = 0; round < 3; round++) {
+		const offered = await tui.selector(mark);
+		if (offered.includes(label)) return tui.pick(offered, label);
+		if (!offered.includes(FULL_VIEW)) throw new Error(`the dialog offers neither ${label} nor its full view: ${offered.join(", ")}`);
+		const opened = await tui.pick(offered, FULL_VIEW);
+		await tui.shows("PgDn", opened);
+		mark = tui.send(KEY.enter);
+	}
+	throw new Error(`the dialog never offered ${label}`);
+}
 
 async function openHub(tui: Tui): Promise<void> {
 	tui.send("\x1ba");
@@ -102,6 +138,7 @@ async function main(): Promise<void> {
 			const llm = new LlmCursor(env);
 			const fixResult = [{ id: "fix-change", kind: "change", criterion: "hub-fix.txt holds the user's change", path: "hub-fix.txt", contains: "storm user change" }];
 			const holdResult = [{ id: "hold-answer", kind: "answer", criterion: "report when released" }];
+			// No closing text step: the director's turns end on `waiting` until the re-send's condition (the approval line) holds.
 			const steps: Step[] = [
 				{ storm: { action: "plan", plan: { lanes: [
 					{ name: "Fix", kind: "code", role: "implementer", files: ["hub-fix.txt"], goal: "edit hub-fix.txt", results: fixResult },
@@ -111,13 +148,18 @@ async function main(): Promise<void> {
 					{ name: "Fix", agent: "storm-implementer", task: "Look at hub-fix.txt", say: "E2E-CHILD-CLAIM FIX-FIRST" },
 					{ name: "Hold", agent: "storm-explorer", task: "Stay until released", say: "E2E-CHILD-UNTIL hold-one E2E-CHILD-CLAIM HOLD-DONE" },
 				] },
-				{ awaitChild: true },
+				// I3 last mile: once told the user approved the stopped model, the director sends the work to a new worker.
+				{ tasks: [{ name: "Fix", agent: "storm-implementer", task: "Do the Fix work again", say: "E2E-CHILD-CLAIM RESENT-DONE" }], after: "승인함" },
 			];
-			// I3 below: a fake model the approved team does not give the implementer role.
-			const approved = new Set((files.config().roles.implementer?.models ?? []).map(entry => parseModelEntry(entry).selector));
+			// I3 below: a fake model the approved team does not give the implementer role, and an approved entry to switch back to.
+			const entries = roleEntries(files.config(), "implementer");
+			const approved = new Set(entries.map(entry => entry.selector));
 			const outside = Object.entries(TEAM_PROVIDERS).flatMap(([provider, models]) => models.map(model => `${provider}/${model.id}`)).find(selector => !approved.has(selector));
 			if (outside === undefined) throw new Error(`every fake model is approved for the implementer: ${[...approved].join(", ")}`);
+			const home = entries[0];
+			if (home === undefined) throw new Error("the implementer role has no approved model");
 			const offer = modelStopLabel({ roleId: "implementer", model: outside }).replace(/ 승인$/u, "");
+			let fixId: string | undefined;
 			const before = files.runIds();
 			await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
 			try {
@@ -128,6 +170,7 @@ async function main(): Promise<void> {
 				const live = await until(() => files.runs().find(run => !before.has(run.runId) && run.status === "running"), 20_000, "the run to be live");
 				const fix = laneSpawnKey(live, "Fix");
 				if (fix === undefined) throw new Error(`no Fix worker: ${JSON.stringify(live.spawns)}`);
+				fixId = fix;
 
 				// 1. I2: focus the settled writer in the hub and tell it what to do.
 				const admitted = new LlmCursor(env);
@@ -152,21 +195,52 @@ async function main(): Promise<void> {
 				const sent = switched.of("child").filter(entry => entry.model === outside.split("/")[1] || entry.model === outside);
 				check("the request on the unapproved model never reached the provider", sent.length === 0, JSON.stringify(sent.map(entry => entry.model)));
 				check("and the worker changed nothing", fileText("hub-fix2.txt") === undefined);
+				// The reason is on the screen of the focused worker, not only in the director's context.
+				const reason = await until(() => (flat(tui.history().join("\n")).includes(flat("[storm:model-mismatch] 요청을 보내지 않았습니다")) ? true : undefined), 20_000, "the stop's reason in the focused view").catch(() => false);
+				check("the focused worker's view says why its request was not sent and the two ways on", reason, tui.screenText().slice(-1200));
+
+				// 2a. Switched back to the approved model, the same worker goes on: the next prompt writes under the run's approval.
+				const reverted = new LlmCursor(env);
+				const backMark = await tui.submit(`/switch ${home.selector}${home.effort === undefined ? "" : `:${home.effort}`}`);
+				await tui.shows(/model: \S*/u, backMark, 20_000);
+				await Bun.sleep(1_000);
+				await tui.submit("back again E2E-USER-WRITE hub-fix.txt");
+				const { answered: back } = await userWrite(reverted, "hub-fix.txt");
+				check("after switching back, the same worker writes again under the run's approval", !back.includes("[storm:"), back.slice(0, 300));
+				const backModels = new Set(reverted.of("child").map(entry => entry.model));
+				check("and its requests ran on the approved model", backModels.size > 0 && [...backModels].every(model => approved.has(model) || approved.has(`${home.selector.split("/")[0]}/${model}`)), JSON.stringify([...backModels]));
 				await unfocus(tui);
+
+				// 2b. The menu item for the stopped model, the picker, the approval dialog.
 				const menuMark = await tui.submit("/storm");
 				const label = await until(() => (tui.screenText().includes(offer) ? true : undefined), 60_000, "the /storm menu to offer approving the stopped model").catch(() => false);
 				check("/storm offers 역할 <R>에 <model> 승인 after the stop", label, `${offer} | ${tui.text(menuMark).slice(-600)}`);
-				tui.send("\x1b");
-				await Bun.sleep(1_000);
+				const chosen = await pickMenuRow(tui, menuMark, "Storm 메뉴", offer);
+				// The picker opens on the stopped model; Enter keeps it.
+				await tui.shows("Storm 모델 선택", chosen, 20_000);
+				await until(() => (tui.screenText().includes(outside.split("/")[1] ?? outside) ? true : undefined), 10_000, "the picker to show the stopped model");
+				await Bun.sleep(500);
+				const picked = tui.send(KEY.enter);
+				await answerDialog(tui, picked, APPROVE);
+				const saved = await until(() => (files.config().roles.implementer?.models.some(entry => entry.startsWith(outside)) ? files.config() : undefined), 30_000, "the approved team to name the stopped model").catch(() => undefined);
+				check("approving the item replaces the role's slot with the stopped model", saved !== undefined, JSON.stringify(files.config().roles.implementer));
+				const userLine = await until(() => (flat(tui.history().join("\n")).includes(flat("이제 새로 시작하는")) ? true : undefined), 20_000, "the user's confirmation").catch(() => false);
+				check("the user is told that new workers run on it and the stopped one does not", userLine, tui.screenText().slice(-800));
 			} finally {
 				release("hold-one");
 			}
 			const heard = await until(() => directorHeard(llm, MODEL_CHANGE_CAUSES), 120_000, "the director to be told why the worker stopped").catch(() => undefined);
 			check("the stop notice names both causes (hub /model or /effort, a later extension)", heard !== undefined);
+			const approvedLine = await until(() => llm.of("main").find(entry => {
+				const text = JSON.stringify(entry);
+				return text.includes(`사용자가 역할 ${roleTitle("implementer")}에 ${outside}`) && text.includes("승인함");
+			}), 120_000, "the director's line about the approval").catch(() => undefined);
+			check("the director's next request carries the one line about the approval", approvedLine !== undefined);
+			const resent = await until(() => llm.of("child").find(entry => entry.users.some(text => text.includes("RESENT-DONE"))), 120_000, "the re-sent work to reach a new worker").catch(() => undefined);
+			check("the re-sent work runs on the newly approved model", resent !== undefined && (resent.model === outside || outside.endsWith(`/${resent.model}`)), JSON.stringify(resent ? { model: resent.model, effort: resent.effort } : "no request"));
 			const run = await files.finishedRun(before, 180_000);
-			const fix = laneSpawnKey(run, "Fix");
-			check("the ledger counts the user's turns on that worker", (agentOf(run, fix)?.userTurns ?? 0) >= 1, JSON.stringify(agentOf(run, fix)));
-			check("the stop is recorded as a model outside the approval", run.spawns.some(spawn => spawn.spawnKey === fix && spawn.ran?.verdict === "mismatch" && spawn.ran.model === outside), JSON.stringify(run.spawns.map(spawn => spawn.ran)));
+			check("the ledger counts exactly the two admitted hub prompts, not the model-stopped prompt", agentOf(run, fixId)?.userTurns === 2, JSON.stringify(agentOf(run, fixId)));
+			check("the stop is recorded as a model outside the approval", run.spawns.some(spawn => spawn.spawnKey === fixId && spawn.ran?.verdict === "mismatch" && spawn.ran.model === outside), JSON.stringify(run.spawns.map(spawn => spawn.ran)));
 		} finally {
 			await tui.close();
 		}

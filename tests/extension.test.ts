@@ -28,10 +28,11 @@ import { DIRECTOR_EDIT_ENDS, DIRECTOR_EDITING, DIRECTOR_REWRITTEN, DIRECTOR_WRIT
 import { APPROVE } from "../src/proposals/present.ts";
 import { modelMismatchNotice } from "../src/policy/model-check.ts";
 import { listAgents, markAgentsCleaned, noteAgentEnd, resetAgents } from "../src/runtime/agents.ts";
+import { AttemptCollector } from "../src/runtime/attempt-collector.ts";
 import * as closeoutModule from "../src/runtime/closeout.ts";
 import { resetCloseoutChoices } from "../src/runtime/closeout.ts";
 import { CONTRACT_TAG, ISOLATED_SCOPE } from "../src/runtime/contract-text.ts";
-import { CONTINUE_SAME_TURN, lastRunEndAt, RunController, runSpawns } from "../src/runtime/controller.ts";
+import { CONTINUE_SAME_TURN, lastRunEndAt, RunController, runSpawns, UNDELIVERED_CHANGE_REASON } from "../src/runtime/controller.ts";
 import * as ledgerModule from "../src/runtime/ledger.ts";
 import { activeLedgerRun, bindLedgerChild, getLedgerRun, resetLedger, spendNote } from "../src/runtime/ledger.ts";
 import { DISCARDED_TURN_PURPOSE } from "../src/runtime/side-spend.ts";
@@ -40,7 +41,7 @@ import { processKey } from "../src/runtime/janitor.ts";
 import { LEDGER_READY_LEAD, noteLaneAgentEnd, onLaneReservationEnd, type ReservationEnd, WRITER_FREED_LEAD } from "../src/runtime/lanes.ts";
 import { PLANLESS_SAME_TURN } from "../src/runtime/planless.ts";
 import { endLabel, ROUND_DELAY_MS } from "../src/runtime/rounds.ts";
-import { SPEND_CLOSED_LEAD, SPEND_TAG } from "../src/policy/spend-close.ts";
+import { SPEND_CLOSED_LEAD, SPEND_SEND_REASON, SPEND_TAG } from "../src/policy/spend-close.ts";
 import { DIRECTOR_EDIT_RULE, lastRun, readRun, writeRun } from "../src/runtime/run.ts";
 import { CONTINUATION_HEAD, EARLIER_REQUEST_MARKER, noteResumePointer } from "../src/runtime/resume.ts";
 import { readTrialStates } from "../src/runtime/state-files.ts";
@@ -48,6 +49,7 @@ import { sharedMap } from "../src/runtime/thread-state.ts";
 import { resetTrialSpawns } from "../src/runtime/trials.ts";
 import { treeAgainst } from "../src/runtime/tree.ts";
 import { sessionStoreDir } from "../src/session-scope.ts";
+import { USER_TURN_LATE, USER_TURN_UNCHECKED, userTurnOverBudget, userTurnStopped } from "../src/runtime/user-turn.ts";
 import { PLAN_PREVIEW_HEAD } from "../src/tool/storm-tool.ts";
 import { loadProjectState } from "../src/state.ts";
 import { STORM_MARK } from "../src/view/appearance.ts";
@@ -4268,6 +4270,45 @@ describe("the lane view switch (command)", () => {
 	});
 });
 
+describe("/storm agents (command)", () => {
+	test("opens the agents report itself: no classifier turn and no run, offered as a completion", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		expect(omp.completions("ag")?.map(entry => entry.value)).toEqual(["agents"]);
+		expect(omp.completions("")?.find(entry => entry.value === "agents")?.description).toMatch(/[가-힣]/);
+		// The fake classifier answers every side turn with "run": a routed word would open a run with the task "agents".
+		const ephemeral = spyOn(main, "runEphemeralTurn");
+		await omp.command("agents", main);
+		expect(ephemeral).not.toHaveBeenCalled();
+		expect(activeLedgerRun(project.sessionDir)).toBeUndefined();
+		expect(JSON.stringify(omp.transcript)).toContain("### 서브에이전트");
+		await omp.emit("session_shutdown", {}, main);
+	});
+
+	test("each worker row names the lane its run placed it on; RPC rows offer no hub", async () => {
+		await pathOnlyImplementer();
+		await approveShadows(TEAM);
+		const omp = fakeOmp(project);
+		const child = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		await omp.emit("session_start", {}, main);
+		await omp.command("task", main);
+		await applyRunPlan(omp, main, { lanes: [{ ...fixLane, files: ["allowed.txt"] }] });
+		const placed = await omp.emit("tool_call", { toolName: "task", input: { agent: "storm-implementer", name: "fix", task: "edit" } }, main);
+		const fix = placedName(placed, "fix");
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", fix), main))).toBe("route:a/i");
+		await child.emit("before_agent_start", { systemPrompt: [] }, child.ctx(sub("fix")));
+		expect(listAgents().find(agent => agent.id === fix)?.lane).toBe("fix");
+		await omp.command("agents", main);
+		const report = JSON.stringify(omp.transcript);
+		expect(report).toContain(`${fix} · 레인 fix`);
+		// This host is RPC: there is no hub to point to.
+		expect(report).not.toContain("/hub");
+		await omp.emit("session_shutdown", {}, main);
+	});
+});
+
 describe("the lane view switch", () => {
 	/** A TUI host whose widget slot is kept, so a test can render what the run draws below the editor. */
 	function liveTui(main: ExtensionContext, terminalRows = 40) {
@@ -6014,10 +6055,50 @@ describe("hardening through the hooks: approved models and cost (G2, G3)", () =>
 		expect(high.aborted()).toBe(1);
 		expect(ranOf()).toMatchObject({ model: "a/x", effort: "xhigh", verdict: "mismatch" });
 		const told = (await omp.emit("context", { messages: [] }, main)) as { messages: Array<{ content: Array<{ text: string }> }> } | undefined;
-		expect(told?.messages.at(-1)?.content[0]?.text).toContain("storm-explorer 워커를 멈췄습니다");
+		expect(told?.messages.at(-1)?.content[0]?.text).toContain("storm-explorer 워커의 요청을 보내지 않았습니다");
 		// The stopped worker only reports.
 		expect(verdict(await child.emit("tool_call", { toolName: "read", input: { path: "a.txt" } }, worker))).toBe("model-mismatch");
 		expect(verdict(await child.emit("tool_call", { toolName: "yield", input: {} }, worker))).toBe("pass");
+		await omp.emit("session_shutdown", {}, main);
+	});
+
+	test("a model or effort stop lasts only while the worker is on that value: back on an approved one it goes on, and a retry is told once", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const child = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		await openRun(omp, main, { lanes: [{ name: "look", kind: "explore", role: "explorer", goal: "Read the tree", results: answerFor("look-answer") }], workers: { explorer: 1 } });
+		const worker = await startWorker(omp, child, main, "look", "storm-explorer");
+		const directorTold = async (): Promise<number> => {
+			const answer = (await omp.emit("context", { messages: [] }, main)) as { messages: Array<{ content: Array<{ text: string }> }> } | undefined;
+			return (answer?.messages.at(-1)?.content[0]?.text ?? "").split("storm-explorer 워커의 요청을 보내지 않았습니다").length - 1;
+		};
+		// The user raised the effort in the hub: the request is not sent, and its retries are not sent either.
+		child.thinking.level = "xhigh";
+		const high = asking(worker, "a", "x");
+		await child.emit("before_provider_request", { payload: {} }, high.ctx);
+		await child.emit("before_provider_request", { payload: {} }, high.ctx);
+		expect(high.aborted()).toBe(2);
+		// The director hears of it once, and the worker's own view says why and the two ways on.
+		expect(await directorTold()).toBe(1);
+		const shown = child.notices.filter(notice => notice.text.startsWith("[storm:model-mismatch]"));
+		expect(shown).toHaveLength(1);
+		expect(shown[0]?.level).toBe("warning");
+		expect(shown[0]?.text).toContain("/switch");
+		expect(shown[0]?.text).toContain("/storm");
+		expect(verdict(await child.emit("tool_call", { toolName: "read", input: { path: "a.txt" } }, worker))).toBe("model-mismatch");
+		// Switched back to the approved effort: the request is sent and the worker's tools work again.
+		child.thinking.level = "low";
+		const back = asking(worker, "a", "x");
+		await child.emit("before_provider_request", { payload: {} }, back.ctx);
+		expect(back.aborted()).toBe(0);
+		expect(verdict(await child.emit("tool_call", { toolName: "read", input: { path: "a.txt" } }, worker))).toBe("pass");
+		expect(await directorTold()).toBe(0);
+		// Off the approval again (another value): stopped again and told again.
+		const outsider = asking(worker, "fake9", "outsider-z");
+		await child.emit("before_provider_request", { payload: {} }, outsider.ctx);
+		expect(outsider.aborted()).toBe(1);
+		expect(await directorTold()).toBe(1);
 		await omp.emit("session_shutdown", {}, main);
 	});
 
@@ -7212,6 +7293,21 @@ describe("phase 2 through the hooks: the director's path edits", () => {
 			await omp.emit("session_shutdown", {}, main);
 		});
 
+		test("the backstop release repaints the run's status at once, so the view stops showing the director's edit", async () => {
+			const { omp, main } = await heldEdit();
+			await omp.emit("message_end", assistantEnd("toolUse", ["e-1"]), main);
+			expect(await holds(omp, main)).toBe(true);
+			const before = omp.statuses.length;
+			await omp.emit("message_end", assistantEnd(), main);
+			expect(await holds(omp, main)).toBe(false);
+			expect(omp.statuses.length).toBeGreaterThan(before);
+			// A completed message that releases nothing repaints nothing.
+			const after = omp.statuses.length;
+			await omp.emit("message_end", assistantEnd(), main);
+			expect(omp.statuses.length).toBe(after);
+			await omp.emit("session_shutdown", {}, main);
+		});
+
 		/** An edit that the host started (or not) and whose result it did (or did not) report, then the conversation switches. */
 		const switched = async (seen: { started: boolean; resulted: boolean }) => {
 			const { omp, main } = await heldEdit();
@@ -8125,6 +8221,11 @@ describe("phase 3 through the hooks: the plan-less team", () => {
 		const aborting = { ...worker, abort: () => { aborts += 1; } } as ExtensionContext;
 		await child.emit("before_provider_request", {}, aborting);
 		expect(aborts).toBe(1);
+		// A spend stop is final for the worker: an approved model does not lift it, and its tools stay refused.
+		const approvedModel = { ...aborting, model: { provider: "a", id: "i" } } as unknown as ExtensionContext;
+		await child.emit("before_provider_request", {}, approvedModel);
+		expect(aborts).toBe(2);
+		expect(verdict(await child.emit("tool_call", { toolName: "read", input: { path: "a.txt" } }, worker))).not.toBe("pass");
 		await omp.emit("session_shutdown", {}, main);
 	});
 
@@ -8342,21 +8443,43 @@ describe("native paid attempts through the hooks", () => {
 
 describe("direct user intervention through the hooks (I2, I4)", () => {
 	type ContextAnswer = { messages: Array<{ role: string; content: Array<{ type: string; text: string }> }> };
+	type Fake = ReturnType<typeof fakeOmp>;
 	/** A prompt the user typed to the worker focused in omp's hub: omp attributes it to the user. */
-	const typed = (content: string) => ({ role: "user", content, attribution: "user", timestamp: Date.now() });
+	const typed = (content: string, at = Date.now()) => ({ role: "user", content, attribution: "user", timestamp: at });
 	const answered = { role: "assistant", content: [], stopReason: "stop", timestamp: 1 };
-	const write = (child: ReturnType<typeof fakeOmp>, on: ExtensionContext, file: string) =>
+	/** How a turn ends: the user's hub stop (or Esc in the focused view), and a clean answer. */
+	const stoppedByUser = { messages: [{ role: "assistant", content: [], stopReason: "aborted", errorMessage: "Interrupted by user", timestamp: 3 }] };
+	const endedCleanly = { messages: [{ role: "assistant", content: [], stopReason: "stop", timestamp: 3 }] };
+	const write = (child: Fake, on: ExtensionContext, file: string) =>
 		child.emit("tool_call", { toolName: "write", input: { path: file, content: "x" } }, on) as Promise<{ block?: boolean; reason?: string } | undefined>;
+	const bash = (child: Fake, on: ExtensionContext) => child.emit("tool_call", { toolName: "bash", input: { command: "git checkout -- ." } }, on);
 	/** What the director's next request carries beyond its history. */
-	const directorReads = async (omp: ReturnType<typeof fakeOmp>, main: ExtensionContext): Promise<string> => {
+	const directorReads = async (omp: Fake, main: ExtensionContext): Promise<string> => {
 		const answer = (await omp.emit("context", { messages: [{ role: "user", content: "go on", timestamp: 1 }] }, main)) as ContextAnswer | undefined;
 		return JSON.stringify(answer ?? {});
 	};
+	/** The worker's persisted approval record, and whether its attempt is open (it may write). */
+	const record = async (id: string) => {
+		const read = await readWorkerAdmission({ agentDir: project.agentDir, artifactRoot: project.root, parentId: "Main", childId: id });
+		if (read.kind !== "record") throw new Error(`no admission record for ${id}`);
+		return read.record;
+	};
+	const open = (found: { endedAt?: number; revokedAt?: number }): boolean => found.endedAt === undefined && found.revokedAt === undefined;
+	const told = (child: Fake): string[] => child.notices.map(notice => notice.text);
+	const ledgerAgent = (id: string) => listAgents().find(agent => agent.id === id);
+	/** The worker's context as the request check sees it: the model the request runs on, and how often Storm aborted it. */
+	const asking = (ctx: ExtensionContext, provider: string, id: string): { ctx: ExtensionContext; aborted: () => number } => {
+		let aborted = 0;
+		return { ctx: { ...ctx, model: { provider, id }, abort: () => void aborted++ } as unknown as ExtensionContext, aborted: () => aborted };
+	};
+	const resultRows = async (runId: string) =>
+		(await readRun(project.sessionDir, runId))?.results?.map(row => ({ id: row.id, state: row.state, reason: row.reason, finalized: row.finalized }));
+	const spendRefusal = `${SPEND_TAG} ${SPEND_SEND_REASON}`;
 
-	/** A run with the path-only lane `fix`, its worker placed, run once and settled. */
-	async function settledFix() {
+	/** A run with the path-only lane `fix`, its worker placed and run once. `spent` is what that turn cost; `settle: false` leaves it running. */
+	async function settledFix(options: { budget?: { perRunUsd: number; onExceed: "block-spawns" | "stop" }; spent?: number; settle?: boolean } = {}) {
 		await pathOnlyImplementer();
-		await approveShadows(TEAM);
+		await approveShadows(options.budget === undefined ? TEAM : { ...TEAM, budget: options.budget });
 		const omp = fakeOmp(project);
 		const child = fakeOmp(project);
 		const main = omp.ctx(MAIN);
@@ -8367,12 +8490,82 @@ describe("direct user intervention through the hooks (I2, I4)", () => {
 		expect(verdict(placed)).toBe("pass");
 		const fix = placedName(placed, "fix");
 		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", fix), main))).toBe("route:a/i");
+		const runId = activeLedgerRun(project.sessionDir)?.runId as string;
 		const impl = child.ctx(sub("fix"));
 		await child.emit("before_agent_start", { systemPrompt: [] }, impl);
+		if (options.spent !== undefined) await child.emit("message_end", assistant("a", "i", 1_000, options.spent), impl);
+		if (options.settle !== false) {
+			await child.emit("agent_end", {}, impl);
+			// The settled turn ended its authority.
+			if (options.budget === undefined) expect(verdict(await write(child, impl, "allowed.txt"))).toBe("authority");
+		}
+		return { omp, child, main, impl, fix, runId };
+	}
+
+	/** Two shell-capable writers (an unknown write scope each) on their own lanes, placed, run once and settled. */
+	async function twoWriters(names: readonly [string, string] = ["A0", "B0"]) {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const child = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		await omp.command("manual task", main);
+		expect(await omp.tool({
+			action: "plan",
+			plan: {
+				lanes: names.map(name => ({ name, kind: "code", role: "implementer", files: [`${name.toLowerCase()}.txt`], goal: `Write ${name}`, results: changeFor(`${name.toLowerCase()}-change`) })),
+				workers: { implementer: 2 },
+			},
+		}, main)).toBe("ok");
+		const runId = activeLedgerRun(project.sessionDir)?.runId as string;
+		const idle: Record<string, ExtensionContext> = {};
+		for (const name of names) {
+			const placed = await omp.emit("tool_call", { toolName: "task", input: { agent: "storm-implementer", name, task: "Write" } }, main);
+			const handle = placedName(placed, name);
+			expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", handle), main))).toBe("route:a/i");
+			idle[name] = child.ctx(sub(handle));
+			await child.emit("before_agent_start", { systemPrompt: [] }, idle[name]!);
+			await child.emit("agent_end", {}, idle[name]!);
+		}
+		return { omp, child, main, idle, runId };
+	}
+
+	/** The lane `fix` delivered report.json and its one result (a path with the content it must hold) is accepted. */
+	async function acceptedReport() {
+		await pathOnlyImplementer();
+		await approveShadows(TEAM);
+		const omp = fakeOmp(project);
+		const child = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		await omp.emit("session_start", {}, main);
+		await omp.command("write the report", main);
+		await applyRunPlan(omp, main, {
+			lanes: [{ name: "fix", kind: "code", files: ["report.json"], results: [{ id: "report", kind: "change", criterion: "report.json holds the total", path: "report.json", contains: '"total": 42' }] }],
+			workers: { implementer: 1 },
+		});
+		const runId = activeLedgerRun(project.sessionDir)?.runId as string;
+		const placed = await omp.emit("tool_call", { toolName: "task", toolCallId: "call_1", input: { agent: "storm-implementer", name: "fix", task: "Write report.json" } }, main);
+		expect(verdict(placed)).toBe("pass");
+		const fix = placedName(placed, "fix");
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", fix), main))).toBe("route:a/i");
+		const impl = child.ctx(sub("fix"));
+		await child.emit("before_agent_start", { systemPrompt: [] }, impl);
+		await writeFile(path.join(project.root, "report.json"), '{\n  "total": 42\n}\n');
 		await child.emit("agent_end", {}, impl);
-		// The settled turn ended its authority.
-		expect(verdict(await write(child, impl, "allowed.txt"))).toBe("authority");
-		return { omp, child, main, impl, fix };
+		await omp.emit("tool_result", {
+			toolName: "task", toolCallId: "call_1", isError: false,
+			content: [{ type: "text", text: "wrote report.json" }],
+			details: { results: [{ id: "fix", exitCode: 0, output: "wrote report.json", structuredOutput: { status: "valid" } }] },
+		}, main);
+		await omp.emit("tool_execution_end", { toolName: "task", toolCallId: "call_1", isError: false }, main);
+		await until(async () => (await resultRows(runId))?.some(row => row.id === "report" && row.state === "accepted") === true);
+		/** The user asks the settled worker something in the hub: admitted, with a new attempt on the lane. */
+		const hubTurn = async (): Promise<void> => {
+			await child.emit("agent_start", {}, impl);
+			await child.emit("context", { messages: [answered, typed("what did you change?")] }, impl);
+			expect(ledgerAgent(fix)?.userTurns).toBe(1);
+			expect(open(await record(fix))).toBe(true);
+		};
+		return { omp, child, main, impl, fix, runId, hubTurn };
 	}
 
 	test("a hub prompt to a worker this run approved opens a new attempt under its approval and write place, and the director reads one line", async () => {
@@ -8385,7 +8578,8 @@ describe("direct user intervention through the hooks (I2, I4)", () => {
 		await child.emit("agent_end", {}, impl);
 
 		await child.emit("agent_start", {}, impl);
-		await child.emit("context", { messages: [answered, typed("please also handle the empty case")] }, impl);
+		const request = { messages: [answered, typed("please also handle the empty case")] };
+		await child.emit("context", request, impl);
 		const after = await readWorkerAdmission({ agentDir: project.agentDir, artifactRoot: project.root, parentId: "Main", childId: fix });
 		expect(after).toMatchObject({ kind: "record", record: { lane: "fix" } });
 		if (after.kind === "record") expect([after.record.endedAt, after.record.revokedAt]).toEqual([undefined, undefined]);
@@ -8396,7 +8590,7 @@ describe("direct user intervention through the hooks (I2, I4)", () => {
 		// The lane's own scope holds, nothing wider (G1).
 		expect(verdict(await write(child, impl, "allowed.txt"))).toBe("pass");
 		expect(verdict(await write(child, impl, "outside.txt"))).toBe("lane-scope");
-		expect(listAgents().find(agent => agent.id === fix)?.userTurns).toBe(1);
+		expect(ledgerAgent(fix)?.userTurns).toBe(1);
 
 		let read = "";
 		await until(async () => {
@@ -8406,62 +8600,52 @@ describe("direct user intervention through the hooks (I2, I4)", () => {
 		expect(read).toContain(`사용자가 fix의 워커에게 직접 지시함 (history://${fix})`);
 		// No body copy.
 		expect(read).not.toContain("empty case");
-		// The same request again (a retry) asks nothing twice.
-		await child.emit("context", { messages: [answered, typed("please also handle the empty case")].map((message, index) => index === 1 ? { ...message, timestamp: 0 } : message) }, impl);
-		expect(listAgents().find(agent => agent.id === fix)?.userTurns).toBe(1);
+		// The same request again (omp retries with the very same messages) asks nothing twice.
+		await child.emit("context", request, impl);
+		expect(ledgerAgent(fix)?.userTurns).toBe(1);
+		expect((await record(fix)).attempt).toBe(after.record.attempt);
+		expect(await directorReads(omp, main)).not.toContain("직접 지시함");
 	});
 
 	test("a hub prompt to a worker whose write place another lane holds goes on read-only, and its first refused write names the holder", async () => {
-		await approve(TEAM);
-		const omp = fakeOmp(project);
-		const child = fakeOmp(project);
-		const main = omp.ctx(MAIN);
-		await omp.command("manual task", main);
-		expect(await omp.tool({
-			action: "plan",
-			plan: {
-				lanes: [
-					{ name: "A0", kind: "code", role: "implementer", files: ["a.txt"], goal: "Write a.txt", results: changeFor("a0-change") },
-					{ name: "B0", kind: "code", role: "implementer", files: ["b.txt"], goal: "Write b.txt", results: changeFor("b0-change") },
-				],
-				workers: { implementer: 2 },
-			},
-		}, main)).toBe("ok");
-		const idle: Record<string, ExtensionContext> = {};
-		for (const name of ["A0", "B0"]) {
-			const placed = await omp.emit("tool_call", { toolName: "task", input: { agent: "storm-implementer", name, task: "Write" } }, main);
-			const handle = placedName(placed, name);
-			expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", handle), main))).toBe("route:a/i");
-			idle[name] = child.ctx(sub(handle));
-			await child.emit("before_agent_start", { systemPrompt: [] }, idle[name]!);
-			await child.emit("agent_end", {}, idle[name]!);
-		}
+		const { omp, child, main, idle } = await twoWriters();
 		// The director's follow-up makes B0 the live writer (bash: an unknown scope).
 		expect(verdict(await omp.emit("tool_call", { toolName: "write", input: { path: "agent://B0", content: "more work" } }, main))).toBe("pass");
 		await child.emit("agent_start", {}, idle.B0!);
 
-		await child.emit("agent_start", {}, idle.A0!);
-		await child.emit("context", { messages: [answered, typed("write a.txt now")] }, idle.A0!);
-		const refused = await write(child, idle.A0!, "a.txt");
+		const a0 = asking(idle.A0!, "a", "i");
+		await child.emit("agent_start", {}, a0.ctx);
+		await child.emit("context", { messages: [answered, typed("write a.txt now")] }, a0.ctx);
+		// "Read-only" is said of a turn whose request is sent.
+		await child.emit("before_provider_request", { payload: {} }, a0.ctx);
+		expect(a0.aborted()).toBe(0);
+		const refused = await write(child, idle.A0!, "a0.txt");
 		expect(verdict(refused)).toBe("user-turn");
 		expect(refused?.reason).toContain("읽기 전용");
 		expect(refused?.reason).toContain("B0");
 		// Only the first refusal carries the reason; the authority refusal itself is unchanged.
-		expect(verdict(await write(child, idle.A0!, "a.txt"))).toBe("authority");
+		expect(verdict(await write(child, idle.A0!, "a0.txt"))).toBe("authority");
 		expect(child.notices.some(notice => notice.text.includes("[storm:user-turn]"))).toBe(true);
-		// Read-only is not a user-directed attempt.
-		expect(listAgents().find(agent => agent.id === idle.A0!.agent.id)?.userTurns).toBeUndefined();
+		// Read-only is not a user-directed attempt, and nothing was reopened for it.
+		expect(ledgerAgent(idle.A0!.agent.id)?.userTurns).toBeUndefined();
+		expect(open(await record(idle.A0!.agent.id))).toBe(false);
 	});
 
-	test("a hub prompt to a worker the run has no approval record for stays read-only and points to /storm or a new worker", async () => {
-		const { child, impl } = await settledFix();
-		const stray = child.ctx(sub("Stray", "unrelated"));
-		await child.emit("agent_start", {}, stray);
-		await child.emit("context", { messages: [answered, typed("change stray.txt")] }, stray);
-		const refused = await write(child, stray, "stray.txt");
-		expect(verdict(refused)).toBe("user-turn");
-		expect(refused?.reason).toContain("승인한 기록이 없어");
-		expect(refused?.reason).toContain("/storm");
+	test("C: a hub prompt to a child of the live run with no approval record is told it is stopped, not read-only, and its request is not sent", async () => {
+		const { omp, child, main, impl, runId } = await settledFix();
+		child.notices.length = 0;
+		const stray = asking(child.ctx(sub("Stray", "unrelated")), "a", "i");
+		bindLedgerChild(runId, "Stray", "Main", project.root);
+		await child.emit("agent_start", {}, stray.ctx);
+		await child.emit("context", { messages: [answered, typed("change stray.txt")] }, stray.ctx);
+		expect(told(child)).toEqual([USER_TURN_UNCHECKED]);
+		expect(USER_TURN_UNCHECKED).not.toContain("읽기 전용");
+		expect(USER_TURN_UNCHECKED).toContain("/storm");
+		// The request check stops exactly that turn: what the worker's view was told is what happens.
+		await child.emit("before_provider_request", { payload: {} }, stray.ctx);
+		expect(stray.aborted()).toBe(1);
+		expect(ledgerAgent("Stray")?.userTurns).toBeUndefined();
+		expect(await directorReads(omp, main)).not.toContain("직접 지시함");
 		// The approved worker is untouched by another worker's turn.
 		expect(verdict(await write(child, impl, "allowed.txt"))).toBe("authority");
 	});
@@ -8470,16 +8654,635 @@ describe("direct user intervention through the hooks (I2, I4)", () => {
 		const { omp, child, main, impl, fix } = await settledFix();
 		await child.emit("agent_start", {}, impl);
 		await child.emit("agent_end", { messages: [{ role: "assistant", content: [], stopReason: "aborted", errorMessage: "Request was aborted", timestamp: 2 }] }, impl);
-		expect(listAgents().find(agent => agent.id === fix)?.userStops).toBeUndefined();
+		expect(ledgerAgent(fix)?.userStops).toBeUndefined();
 
 		await child.emit("agent_start", {}, impl);
-		await child.emit("agent_end", { messages: [{ role: "assistant", content: [], stopReason: "aborted", errorMessage: "Interrupted by user", timestamp: 3 }] }, impl);
-		expect(listAgents().find(agent => agent.id === fix)?.userStops).toBe(1);
+		await child.emit("agent_end", stoppedByUser, impl);
+		expect(ledgerAgent(fix)?.userStops).toBe(1);
 		let read = "";
 		await until(async () => {
 			read = await directorReads(omp, main);
 			return read.includes("허브에서");
 		});
 		expect(read).toContain(`사용자가 허브에서 fix의 워커를 멈춤`);
+	});
+
+	describe("a turn that is not admitted leaves no open record and no write authority (G1)", () => {
+		const writerLane = (name: string, file: string) => ({ name, kind: "code" as const, role: "implementer", files: [file], goal: `Write ${file}`, results: changeFor(`${name}-change`) });
+		const taskCall = (name: string, callId: string) => ({ toolName: "task", toolCallId: callId, input: { agent: "storm-implementer", name, task: `work ${name}` } });
+		/** A manual run with the shell-capable writer lanes A and B. */
+		const openRun = async () => {
+			await approve(TEAM);
+			const omp = fakeOmp(project);
+			const child = fakeOmp(project);
+			const main = omp.ctx(MAIN);
+			await omp.command("manual task", main);
+			expect(await omp.tool({ action: "plan", plan: { lanes: [writerLane("A", "a.txt"), writerLane("B", "b.txt")], workers: { implementer: 2 } } }, main)).toBe("ok");
+			return { omp, child, main, runId: activeLedgerRun(project.sessionDir)?.runId as string };
+		};
+		const startWorker = async (omp: Fake, child: Fake, main: ExtensionContext, name: string, callId: string): Promise<ExtensionContext> => {
+			const placed = await omp.emit("tool_call", taskCall(name, callId), main);
+			expect(verdict(placed)).toBe("pass");
+			const handle = placedName(placed, name);
+			expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", handle), main))).toBe("route:a/i");
+			const worker = child.ctx(sub(handle));
+			await child.emit("before_agent_start", { systemPrompt: [] }, worker);
+			return worker;
+		};
+		const callEnded = (omp: Fake, main: ExtensionContext, callId: string) => omp.emit("tool_execution_end", { toolName: "task", toolCallId: callId, isError: false }, main);
+		/** The worker runs once, settles and its synchronous call returns. */
+		const settle = async (omp: Fake, child: Fake, main: ExtensionContext, name: string, callId: string): Promise<ExtensionContext> => {
+			const worker = await startWorker(omp, child, main, name, callId);
+			await child.emit("agent_end", {}, worker);
+			await omp.emit("tool_result", { ...taskCall(name, callId), isError: false, content: [], details: { results: [{ id: name, exitCode: 0 }] } }, main);
+			await callEnded(omp, main, callId);
+			return worker;
+		};
+
+		test("G: the lane's attempt cannot be prepared (its retry route is used up): the reopened record is withdrawn, and the worker cannot write beside another writer", async () => {
+			const { omp, child, main, runId } = await openRun();
+			const a = await startWorker(omp, child, main, "A", "sync-a");
+			await child.emit("agent_end", {}, a);
+			await omp.emit("tool_execution_update", {
+				toolName: "task", toolCallId: "sync-a",
+				partialResult: { details: { progress: [{ id: a.agent.id, status: "running", retryFailure: { attempt: 2 } }] } },
+			}, main);
+			await omp.emit("tool_result", { ...taskCall("A", "sync-a"), isError: true, content: [], details: { results: [{ id: "A", exitCode: 1, error: "provider failed", retryFailure: { attempt: 2 } }] } }, main);
+			await callEnded(omp, main, "sync-a");
+			await until(async () => (await readRun(project.sessionDir, runId))?.results?.some(row => row.id === "A-change" && row.remedy === "retry") === true);
+			const before = await record(a.agent.id);
+
+			// The user focuses A in the hub and tells it to try again.
+			await child.emit("agent_start", {}, a);
+			await child.emit("context", { messages: [answered, typed("try again")] }, a);
+			expect(told(child).at(-1)).toContain("읽기 전용");
+			expect(told(child).at(-1)).toContain("소진");
+			// The record was reopened for the turn and taken back when the attempt was refused: exactly that attempt.
+			const after = await record(a.agent.id);
+			expect(after.attempt).not.toBe(before.attempt);
+			expect(after.revokedAt).toBeDefined();
+			expect(verdict(await write(child, a, "a.txt"))).toBe("user-turn");
+			expect(verdict(await bash(child, a))).toBe("authority");
+			expect(ledgerAgent(a.agent.id)?.userTurns).toBeUndefined();
+			// A holds no place, so the director may start B; A still cannot run a command beside it.
+			const b = await startWorker(omp, child, main, "B", "sync-b");
+			expect(verdict(await bash(child, b))).toBe("pass");
+			expect(verdict(await bash(child, a))).toBe("authority");
+		});
+
+		test("F: while a finished worker's authority could not be withdrawn, a hub turn is refused the write place like every other placement", async () => {
+			const { omp, child, main } = await openRun();
+			const b = await settle(omp, child, main, "B", "sync-b");
+			const failing = spyOn(admissionModule, "revokeWorkerAdmissions").mockRejectedValue(new Error("store unreadable"));
+			try {
+				await settle(omp, child, main, "A", "sync-a");
+				await child.emit("agent_start", {}, b);
+				await child.emit("context", { messages: [answered, typed("write b.txt now")] }, b);
+				const refused = await write(child, b, "b.txt");
+				expect(verdict(refused)).toBe("user-turn");
+				expect(refused?.reason).toContain("[storm:revoke]");
+				expect(verdict(await bash(child, b))).toBe("authority");
+				expect(open(await record(b.agent.id))).toBe(false);
+				expect(ledgerAgent(b.agent.id)?.userTurns).toBeUndefined();
+				await child.emit("agent_end", {}, b);
+				// The director's own follow-up meets the same refusal.
+				expect(verdict(await omp.emit("tool_call", { toolName: "write", toolCallId: "f-1", input: { path: "agent://B", content: "more" } }, main))).toBe("revoke");
+			} finally {
+				failing.mockRestore();
+			}
+		});
+
+		test("T3c: a run that is ending (the director was interrupted while another worker still runs) admits nothing", async () => {
+			await pathOnlyImplementer();
+			await approveShadows(TEAM);
+			const omp = fakeOmp(project);
+			const child = fakeOmp(project);
+			const main = omp.ctx(MAIN);
+			await omp.emit("session_start", {}, main);
+			await omp.command("task", main);
+			await applyRunPlan(omp, main, { lanes: [
+				{ name: "A0", kind: "code", role: "implementer", files: ["a.txt"], goal: "Write a.txt", results: changeFor("a0-change") },
+				{ name: "B0", kind: "code", role: "implementer", files: ["b.txt"], goal: "Write b.txt", results: changeFor("b0-change") },
+			], workers: { implementer: 2 } });
+			const idle: Record<string, ExtensionContext> = {};
+			for (const name of ["A0", "B0"]) {
+				const placed = await omp.emit("tool_call", { toolName: "task", input: { agent: "storm-implementer", name, task: "Write" } }, main);
+				expect(verdict(placed)).toBe("pass");
+				const handle = placedName(placed, name);
+				expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", handle), main))).toBe("route:a/i");
+				idle[name] = child.ctx(sub(handle));
+				await child.emit("before_agent_start", { systemPrompt: [] }, idle[name]!);
+				if (name === "A0") await child.emit("agent_end", {}, idle[name]!);
+			}
+			const runId = activeLedgerRun(project.sessionDir)?.runId as string;
+			const a0 = idle.A0!;
+			const before = await record(a0.agent.id);
+			// Esc in the main view: the run ends, and drains while B0 is still running.
+			await omp.emit("agent_start", {}, main);
+			await omp.emit("agent_end", stoppedByUser, main);
+			expect(getLedgerRun(runId)?.closing).toBe(true);
+			await child.emit("agent_start", {}, a0);
+			await child.emit("context", { messages: [answered, typed("write a.txt now")] }, a0);
+			// Nothing was reopened: the record is the one the settled turn ended.
+			const after = await record(a0.agent.id);
+			expect(after.attempt).toBe(before.attempt);
+			expect(open(after)).toBe(false);
+			const refused = await write(child, a0, "a.txt");
+			expect(verdict(refused)).toBe("user-turn");
+			expect(refused?.reason).toContain("읽기 전용");
+			expect(ledgerAgent(a0.agent.id)?.userTurns).toBeUndefined();
+		});
+
+		test("T3d: in a run that is ending, hub prompts to two shell-capable workers start no writer at all", async () => {
+			await approve(TEAM);
+			const omp = fakeOmp(project);
+			const child = fakeOmp(project);
+			const main = omp.ctx(MAIN);
+			await omp.command("manual task", main);
+			expect(await omp.tool({ action: "plan", plan: { lanes: [
+				{ name: "A0", kind: "code", role: "implementer", files: ["a.txt"], goal: "Write a.txt", results: changeFor("a0-change") },
+				{ name: "C0", kind: "code", role: "implementer", files: ["c.txt"], goal: "Write c.txt", results: changeFor("c0-change") },
+				{ name: "R0", kind: "explore", role: "explorer", goal: "Read", results: answerFor("r0-answer") },
+			], workers: { implementer: 2, explorer: 1 } } }, main)).toBe("ok");
+			const workers: Record<string, ExtensionContext> = {};
+			for (const [name, agent] of [["A0", "storm-implementer"], ["C0", "storm-implementer"], ["R0", "storm-explorer"]] as const) {
+				const placed = await omp.emit("tool_call", { toolName: "task", input: { agent, name, task: "Work" } }, main);
+				expect(verdict(placed)).toBe("pass");
+				const handle = placedName(placed, name);
+				expect(verdict(await omp.emit("before_subagent_spawn", spawnOf(agent, handle), main))).toMatch(/^route:/);
+				workers[name] = child.ctx(sub(handle, agent));
+				await child.emit("before_agent_start", { systemPrompt: [] }, workers[name]!);
+				// The reader keeps running; the two writers settle one after the other.
+				if (name !== "R0") await child.emit("agent_end", {}, workers[name]!);
+			}
+			const runId = activeLedgerRun(project.sessionDir)?.runId as string;
+			await omp.emit("agent_start", {}, main);
+			await omp.emit("agent_end", stoppedByUser, main);
+			expect(getLedgerRun(runId)?.closing).toBe(true);
+			for (const name of ["A0", "C0"]) {
+				await child.emit("agent_start", {}, workers[name]!);
+				await child.emit("context", { messages: [answered, typed(`fix ${name}`)] }, workers[name]!);
+			}
+			expect(verdict(await bash(child, workers.A0!))).toBe("user-turn");
+			expect(verdict(await bash(child, workers.C0!))).toBe("user-turn");
+			expect(verdict(await bash(child, workers.A0!))).toBe("authority");
+			expect(open(await record(workers.A0!.agent.id))).toBe(false);
+			expect(open(await record(workers.C0!.agent.id))).toBe(false);
+			expect(listAgents().map(agent => agent.userTurns)).toEqual([undefined, undefined, undefined]);
+		});
+
+		test("T2: the conversation changes while the turn's record is being written: the record that lands is withdrawn", async () => {
+			const { omp, child, main, idle } = await twoWriters();
+			const a0 = idle.A0!;
+			const before = await record(a0.agent.id);
+			const real = persistWorkerAdmission;
+			const gate = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			const slow = spyOn(admissionModule, "persistWorkerAdmission").mockImplementation(async (...args: Parameters<typeof real>) => {
+				entered.resolve();
+				await gate.promise;
+				return real(...args);
+			});
+			try {
+				await child.emit("agent_start", {}, a0);
+				const asked = child.emit("context", { messages: [answered, typed("write a.txt now")] }, a0);
+				await entered.promise;
+				// /new in the main session: every admission of the run is revoked, before this one is written.
+				await omp.emit("session_switch", {}, main);
+				gate.resolve();
+				await asked;
+			} finally {
+				gate.resolve();
+				slow.mockRestore();
+			}
+			const after = await record(a0.agent.id);
+			expect(after.attempt).not.toBe(before.attempt);
+			expect(open(after)).toBe(false);
+			expect(verdict(await bash(child, a0))).not.toBe("pass");
+			expect(ledgerAgent(a0.agent.id)?.userTurns).toBeUndefined();
+		});
+
+		test("E: an admission that outlives the worker's own wait backs out: the turn is read-only, nothing stays open and nothing is counted", async () => {
+			const { omp, child, main, impl, fix } = await settledFix();
+			const before = await record(fix);
+			const real = persistWorkerAdmission;
+			const gate = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			const slow = spyOn(admissionModule, "persistWorkerAdmission").mockImplementation(async (...args: Parameters<typeof real>) => {
+				entered.resolve();
+				await gate.promise;
+				return real(...args);
+			});
+			try {
+				child.notices.length = 0;
+				await child.emit("agent_start", {}, impl);
+				vi.useFakeTimers();
+				const asked = child.emit("context", { messages: [answered, typed("please also handle the empty case")] }, impl);
+				await entered.promise;
+				// The worker's wait (10 s) runs out while the director's side is still writing the record.
+				vi.advanceTimersByTime(10_000);
+				await asked;
+				vi.useRealTimers();
+				// What it is told is true: the run is live, the answer was late, and the turn goes on read-only.
+				expect(told(child)).toEqual([USER_TURN_LATE]);
+				expect(verdict(await write(child, impl, "allowed.txt"))).toBe("user-turn");
+				await child.emit("agent_end", endedCleanly, impl);
+				// The director's side finishes after the worker gave up waiting.
+				gate.resolve();
+				await until(async () => {
+					const now = await record(fix);
+					return now.attempt !== before.attempt && now.revokedAt !== undefined;
+				});
+			} finally {
+				gate.resolve();
+				slow.mockRestore();
+				vi.useRealTimers();
+			}
+			expect(ledgerAgent(fix)?.userTurns).toBeUndefined();
+			expect(await directorReads(omp, main)).not.toContain("직접 지시함");
+			// A later turn the user did not start finds no authority left behind.
+			await child.emit("agent_start", {}, impl);
+			await child.emit("context", { messages: [answered, { role: "user", content: "peer", attribution: "agent", timestamp: Date.now() }] }, impl);
+			expect(verdict(await write(child, impl, "allowed.txt"))).toBe("authority");
+		});
+	});
+
+	describe("a turn Storm itself stops is not the user's attempt", () => {
+		test("T1: a hub prompt on a model the worker's record does not approve reopens nothing and is not counted; switched back, the same worker is admitted", async () => {
+			const { omp, child, main, idle } = await twoWriters();
+			const a0 = idle.A0!;
+			const id = a0.agent.id;
+			const before = await record(id);
+			const outside = asking(a0, "fake9", "outsider");
+			const modelStops = (): string[] => told(child).filter(text => text.startsWith("[storm:model-mismatch] 요청을 보내지 않았습니다"));
+			child.thinking.level = "high";
+			child.notices.length = 0;
+			for (const [round, stamp] of [[1, 1_000], [2, 2_000]] as const) {
+				await child.emit("agent_start", {}, outside.ctx);
+				await child.emit("context", { messages: [answered, typed(`again ${round}`, stamp)] }, outside.ctx);
+				// The record is untouched: no new attempt for a turn whose request will not be sent.
+				expect((await record(id)).attempt).toBe(before.attempt);
+				await child.emit("before_provider_request", { payload: {} }, outside.ctx);
+				expect(outside.aborted()).toBe(round);
+				// The worker's view gets the reason for each prompt, once.
+				expect(modelStops()).toHaveLength(round);
+				await child.emit("agent_end", stoppedByUser, outside.ctx);
+			}
+			expect(ledgerAgent(id)?.userTurns).toBeUndefined();
+			// Storm's own abort is not the user's stop either.
+			expect(ledgerAgent(id)?.userStops).toBeUndefined();
+			const read = await directorReads(omp, main);
+			expect(read).not.toContain("직접 지시함");
+			expect(read).toContain("fake9/outsider");
+
+			// Switched back in the hub: the standing stop refuses nothing by itself, this request's model decides.
+			const home = asking(a0, "a", "i");
+			await child.emit("agent_start", {}, home.ctx);
+			await child.emit("context", { messages: [answered, typed("back again", 3_000)] }, home.ctx);
+			const reopened = await record(id);
+			expect(reopened.attempt).not.toBe(before.attempt);
+			expect(open(reopened)).toBe(true);
+			await child.emit("before_provider_request", { payload: {} }, home.ctx);
+			expect(home.aborted()).toBe(0);
+			expect(verdict(await bash(child, a0))).toBe("pass");
+			expect(ledgerAgent(id)?.userTurns).toBe(1);
+			expect(await directorReads(omp, main)).toContain("A0의 워커에게 직접 지시함");
+		});
+
+		test("T6: an accepted result survives a hub prompt that Storm stopped before any request", async () => {
+			const { omp, child, main, impl, fix, runId } = await acceptedReport();
+			const outside = asking(impl, "fake9", "outsider");
+			child.thinking.level = "medium";
+			await child.emit("agent_start", {}, outside.ctx);
+			await child.emit("context", { messages: [answered, typed("looks good, thanks")] }, outside.ctx);
+			await child.emit("before_provider_request", { payload: {} }, outside.ctx);
+			await child.emit("agent_end", stoppedByUser, outside.ctx);
+			expect(outside.aborted()).toBe(1);
+			expect(ledgerAgent(fix)?.userTurns).toBeUndefined();
+			await omp.emit("session_shutdown", {}, main);
+			expect(await resultRows(runId)).toEqual([{ id: "report", state: "accepted", reason: undefined, finalized: undefined }]);
+		});
+
+		test("a hub prompt to a worker Storm already stopped is told that stop's reason and reopens nothing", async () => {
+			const { omp, child, main, impl, fix } = await settledFix();
+			const before = await record(fix);
+			const stop = "fix 워커를 멈췄습니다. 시험용 정지 사유입니다.";
+			const stopped = sharedMap<string, string>("storm.extension.stoppedChildren");
+			const key = `${project.root}\0${fix}`;
+			// The stop map is shared by extension copies and keyed by artifact root and native worker id.
+			const strayStop = asking(impl, "a", "i");
+			stopped.set(key, stop);
+			try {
+				child.notices.length = 0;
+				await child.emit("agent_start", {}, strayStop.ctx);
+				await child.emit("context", { messages: [answered, typed("go on")] }, strayStop.ctx);
+				await child.emit("before_provider_request", { payload: {} }, strayStop.ctx);
+				expect(strayStop.aborted()).toBe(1);
+				expect(told(child)).toEqual([userTurnStopped(stop)]);
+				expect((await record(fix)).attempt).toBe(before.attempt);
+				expect(ledgerAgent(fix)?.userTurns).toBeUndefined();
+				expect(await directorReads(omp, main)).not.toContain("직접 지시함");
+			} finally {
+				stopped.delete(key);
+			}
+		});
+	});
+
+	describe("after the run's spend closed (G3)", () => {
+		for (const onExceed of ["block-spawns", "stop"] as const) {
+			test(`B-${onExceed}: a hub prompt to an idle worker starts no request, counts nothing, latches nothing, and the view shows the budget reason`, async () => {
+				const { omp, child, main, impl, fix } = await settledFix({ budget: { perRunUsd: 0.1, onExceed }, spent: 0.25 });
+				child.notices.length = 0;
+				child.thinking.level = "off";
+				const request = asking(impl, "a", "i");
+				await child.emit("agent_start", {}, request.ctx);
+				await child.emit("context", { messages: [answered, typed("please also handle the empty case")] }, request.ctx);
+				await child.emit("before_provider_request", { payload: {} }, request.ctx);
+				expect(request.aborted()).toBe(1);
+				// The budget reason, in the words the director's own follow-up is refused with.
+				expect(told(child)).toEqual([userTurnStopped(spendRefusal)]);
+				expect(ledgerAgent(fix)?.userTurns).toBeUndefined();
+				expect(await directorReads(omp, main)).not.toContain("직접 지시함");
+				// Storm's abort carries the user's interrupt label; it is not the user's stop.
+				await child.emit("agent_end", stoppedByUser, request.ctx);
+				expect(ledgerAgent(fix)?.userStops).toBeUndefined();
+				// Nothing is latched for the session: the user may raise the budget and prompt again.
+				expect([...sharedMap<string, string>("storm.extension.stoppedChildren").keys()].filter(key => key.includes(fix))).toEqual([]);
+				if (onExceed === "block-spawns") {
+					// The refusal ended with that turn: a later turn the user did not start is not cut by it.
+					await child.emit("agent_start", {}, request.ctx);
+					await child.emit("before_provider_request", { payload: {} }, request.ctx);
+					expect(request.aborted()).toBe(1);
+				}
+			});
+		}
+
+		test("T5: the same for a shell-capable worker of a manual run under block-spawns, where the director's own follow-up is refused", async () => {
+			await approve({ ...TEAM, budget: { perRunUsd: 1, onExceed: "block-spawns" } });
+			const omp = fakeOmp(project);
+			const child = fakeOmp(project);
+			const main = omp.ctx(MAIN);
+			await omp.command("manual task", main);
+			expect(await omp.tool({ action: "plan", plan: { lanes: [{ name: "A0", kind: "code", role: "implementer", files: ["a.txt"], goal: "Write a.txt", results: changeFor("a0-change") }], workers: { implementer: 1 } } }, main)).toBe("ok");
+			const placed = await omp.emit("tool_call", { toolName: "task", input: { agent: "storm-implementer", name: "A0", task: "Write" } }, main);
+			const handle = placedName(placed, "A0");
+			expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", handle), main))).toBe("route:a/i");
+			const a0 = child.ctx(sub(handle));
+			await child.emit("before_agent_start", { systemPrompt: [] }, a0);
+			await child.emit("message_end", assistant("a", "i", 30_000, 2), a0);
+			await child.emit("agent_end", {}, a0);
+			const runId = activeLedgerRun(project.sessionDir)?.runId as string;
+			expect(getLedgerRun(runId)?.exceeded).toBe(true);
+			expect(verdict(await omp.emit("tool_call", { toolName: "write", input: { path: `agent://${handle}`, content: "more" } }, main))).toBe("spend");
+			child.notices.length = 0;
+			child.thinking.level = "low";
+			const request = asking(a0, "a", "i");
+			await child.emit("agent_start", {}, request.ctx);
+			await child.emit("context", { messages: [answered, typed("please continue")] }, request.ctx);
+			await child.emit("before_provider_request", { payload: {} }, request.ctx);
+			expect(request.aborted()).toBe(1);
+			expect(told(child)).toEqual([userTurnStopped(spendRefusal)]);
+			expect(open(await record(handle))).toBe(false);
+			expect(ledgerAgent(handle)?.userTurns).toBeUndefined();
+			expect(await directorReads(omp, main)).not.toContain("직접 지시함");
+		});
+
+		test("a message typed into a turn that was already running under block-spawns does not cut it, counts nothing and tells the director nothing", async () => {
+			const { omp, child, main, impl, fix } = await settledFix({ budget: { perRunUsd: 0.1, onExceed: "block-spawns" }, spent: 0.25, settle: false });
+			child.notices.length = 0;
+			child.thinking.level = "off";
+			const request = asking(impl, "a", "i");
+			await child.emit("context", { messages: [answered, typed("also handle the empty case")] }, request.ctx);
+			await child.emit("before_provider_request", { payload: {} }, request.ctx);
+			expect(request.aborted()).toBe(0);
+			expect(told(child)).toEqual([userTurnOverBudget(spendRefusal)]);
+			expect(ledgerAgent(fix)?.userTurns).toBeUndefined();
+			expect(await directorReads(omp, main)).not.toContain("직접 지시함");
+			// The running turn keeps the authority it was started with.
+			expect(verdict(await write(child, impl, "allowed.txt"))).toBe("pass");
+		});
+
+		test("spend closing during attempt preparation takes the staged grant back before the request, even if dispatch cleanup fails", async () => {
+			const { omp, child, main, impl, fix, runId } = await settledFix({ budget: { perRunUsd: 0.1, onExceed: "block-spawns" } });
+			const before = await record(fix);
+			const preparing = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const prepare = RunController.prototype.prepareAttempt;
+			const close = AttemptCollector.prototype.closeUserTurn;
+			const paused = spyOn(RunController.prototype, "prepareAttempt").mockImplementation(async function (this: RunController, input) {
+				const result = await prepare.call(this, input);
+				preparing.resolve();
+				await resume.promise;
+				return result;
+			});
+			const cleanup = spyOn(AttemptCollector.prototype, "closeUserTurn").mockImplementation(async function (this: AttemptCollector, input) {
+				const result = await close.call(this, input);
+				if (input.how === "withdrawn") throw new Error("dispatch cleanup failed");
+				return result;
+			});
+			const worker = asking(impl, "a", "i");
+			child.notices.length = 0;
+			await child.emit("agent_start", {}, worker.ctx);
+			const asked = child.emit("context", { messages: [answered, typed("handle the empty case")] }, worker.ctx);
+			try {
+				await preparing.promise;
+				expect(open(await record(fix))).toBe(true);
+				expect(verdict(await write(child, impl, "allowed.txt"))).toBe("authority");
+				await child.emit("message_end", assistant("a", "i", 1_000, 0.25), worker.ctx);
+				expect(getLedgerRun(runId)?.exceeded).toBe(true);
+				resume.resolve();
+				await asked;
+				const after = await record(fix);
+				expect(after.attempt).not.toBe(before.attempt);
+				expect(after.revokedAt).toBeDefined();
+				expect(cleanup.mock.calls[0]?.[0].how).toBe("withdrawn");
+				await child.emit("before_provider_request", { payload: {} }, worker.ctx);
+				expect(worker.aborted()).toBe(1);
+				expect(told(child)).toEqual([userTurnStopped(spendRefusal)]);
+				expect(ledgerAgent(fix)?.userTurns).toBeUndefined();
+				expect(await directorReads(omp, main)).not.toContain("직접 지시함");
+			} finally {
+				resume.resolve();
+				await asked;
+				paused.mockRestore();
+				cleanup.mockRestore();
+			}
+		});
+	});
+
+	describe("the attempt a hub turn opened on its lane is closed when the turn ends", () => {
+		/** omp registers the worker's completed job before delivering its answer. */
+		const registerJob = (omp: Fake, agentId: string) => {
+			const now = Date.now();
+			const row = { id: `${agentId}-2`, type: "task", status: "completed", agentId, startTime: now, endTime: now };
+			omp.jobs.running.push(row);
+			return { jobId: row.id, agentId, status: row.status, startTime: now, endTime: now };
+		};
+		const deliver = async (omp: Fake, main: ExtensionContext, job: { jobId: string; agentId: string; status: string; startTime: number; endTime: number }, text: string): Promise<void> => {
+			const message = { role: "custom", customType: "async-result", content: text, timestamp: Date.now(), details: { jobs: [job] } };
+			await omp.emit("message_end", { message }, main);
+			await omp.emit("context", { messages: [{ role: "user", content: "go", timestamp: 1 }, message] }, main);
+		};
+
+		test("A1: the user stops it and it changed nothing: closed before the director is told, and the accepted result stands", async () => {
+			const { omp, child, main, impl, fix, runId, hubTurn } = await acceptedReport();
+			const closing = spyOn(RunController.prototype, "closeUndeliveredAttempt");
+			try {
+				await hubTurn();
+				expect(closing).toHaveBeenCalledTimes(0);
+				await child.emit("agent_end", stoppedByUser, impl);
+				// Closed inside the turn's end, before the line below could be read: "ended before judgment" is true when sent.
+				expect(closing).toHaveBeenCalledTimes(1);
+			} finally {
+				closing.mockRestore();
+			}
+			expect(ledgerAgent(fix)?.userStops).toBe(1);
+			const read = await directorReads(omp, main);
+			expect(read).toContain("사용자가 허브에서 fix의 워커를 멈춤. 그 시도는 판정 전에 끝났습니다");
+			// The earlier verdict stands, during the run and after it.
+			expect(await resultRows(runId)).toEqual([{ id: "report", state: "accepted", reason: undefined, finalized: undefined }]);
+			// A delivery that comes for the worker now finds no attempt waiting: it is an unplanned fact, never a result.
+			await deliver(omp, main, registerJob(omp, fix), "nothing to report");
+			await omp.emit("session_shutdown", {}, main);
+			expect(await resultRows(runId)).toEqual([{ id: "report", state: "accepted", reason: undefined, finalized: undefined }]);
+		});
+
+		test("A2: it ends cleanly and omp delivers nothing: the accepted result stands, whether the run ends at once or goes on", async () => {
+			const { omp, child, main, impl, runId, hubTurn } = await acceptedReport();
+			await hubTurn();
+			await child.emit("agent_end", endedCleanly, impl);
+			// The run ends right away, before the wait for a delivery is over.
+			await omp.emit("session_shutdown", {}, main);
+			expect(await resultRows(runId)).toEqual([{ id: "report", state: "accepted", reason: undefined, finalized: undefined }]);
+		});
+
+		test("A2: it ends cleanly while the run goes on: the next director context closes it if no delivery is owed", async () => {
+			const { omp, child, main, impl, runId, hubTurn } = await acceptedReport();
+			const closing = spyOn(RunController.prototype, "closeUndeliveredAttempt");
+			try {
+				await hubTurn();
+				await child.emit("agent_end", endedCleanly, impl);
+				expect(closing).toHaveBeenCalledTimes(0);
+				await directorReads(omp, main);
+				expect(closing).toHaveBeenCalledTimes(1);
+			} finally {
+				closing.mockRestore();
+			}
+			expect(await resultRows(runId)).toEqual([{ id: "report", state: "accepted", reason: undefined, finalized: undefined }]);
+			await omp.emit("session_shutdown", {}, main);
+			expect(await resultRows(runId)).toEqual([{ id: "report", state: "accepted", reason: undefined, finalized: undefined }]);
+		});
+
+		test("it changed the lane's file and was stopped with nothing delivered: the result does not stay accepted on the earlier evidence, and the director reads why", async () => {
+			const { omp, child, main, impl, runId, hubTurn } = await acceptedReport();
+			await hubTurn();
+			await writeFile(path.join(project.root, "report.json"), '{\n  "total": 42,\n  "note": "edited in the user\'s turn"\n}\n');
+			await child.emit("agent_end", stoppedByUser, impl);
+			// Reopened when the turn ended, not at the end of the run: the reason names the cause and nothing marks a finalization.
+			await until(async () => (await resultRows(runId))?.[0]?.state === "unmet");
+			expect(await resultRows(runId)).toEqual([{ id: "report", state: "unmet", reason: UNDELIVERED_CHANGE_REASON, finalized: undefined }]);
+			const read = await directorReads(omp, main);
+			expect(read).toContain("'fix' 레인의 결과를 수용하지 않았습니다");
+			expect(read).toContain("사용자가 허브에서 fix의 워커를 멈춤");
+			await omp.emit("session_shutdown", {}, main);
+			expect((await resultRows(runId))?.[0]).toMatchObject({ id: "report", state: "unmet", reason: UNDELIVERED_CHANGE_REASON });
+		});
+
+		test("it changed the lane's file and ended cleanly with nothing delivered: the director's next request reopens the result", async () => {
+			const { omp, child, main, impl, runId, hubTurn } = await acceptedReport();
+			await hubTurn();
+			await writeFile(path.join(project.root, "report.json"), '{\n  "total": 42,\n  "note": "edited in the user\'s turn"\n}\n');
+			await child.emit("agent_end", endedCleanly, impl);
+			expect((await resultRows(runId))?.[0]?.state).toBe("accepted");
+			await directorReads(omp, main);
+			await until(async () => (await resultRows(runId))?.[0]?.state === "unmet");
+			expect(await resultRows(runId)).toEqual([{ id: "report", state: "unmet", reason: UNDELIVERED_CHANGE_REASON, finalized: undefined }]);
+		});
+
+		test("it changed the lane's file and its answer is delivered: judged by that delivery as before, never closed as undelivered", async () => {
+			const { omp, child, main, impl, fix, runId, hubTurn } = await acceptedReport();
+			const closing = spyOn(RunController.prototype, "closeUndeliveredAttempt");
+			try {
+				await hubTurn();
+				await writeFile(path.join(project.root, "report.json"), '{\n  "total": 43\n}\n');
+				await child.emit("agent_end", endedCleanly, impl);
+				const job = registerJob(omp, fix);
+				await directorReads(omp, main);
+				expect(closing).toHaveBeenCalledTimes(0);
+				await deliver(omp, main, job, "I changed the total to 43");
+				await until(async () => (await resultRows(runId))?.[0]?.state === "unmet");
+				// The director has observed the completed job and its delivery; a later request still has nothing to close.
+				await directorReads(omp, main);
+				expect(closing).toHaveBeenCalledTimes(0);
+			} finally {
+				closing.mockRestore();
+			}
+			const row = (await resultRows(runId))?.[0];
+			expect(row?.state).toBe("unmet");
+			expect(row?.reason).not.toBe(UNDELIVERED_CHANGE_REASON);
+		});
+	});
+
+	describe("what counts as the user's turn, and what the director reads", () => {
+		test("the user's continue directive is a user turn; continuing after an interrupt replays the same message and is asked about again; a skill prompt is not one", async () => {
+			const { child, impl, fix } = await settledFix();
+			// `.`/`c` with nothing unanswered: omp's synthetic developer message marked as the user's.
+			await child.emit("agent_start", {}, impl);
+			await child.emit("context", { messages: [answered, { role: "developer", content: [{ type: "text", text: "continue" }], attribution: "agent", synthetic: true, userInitiated: true, timestamp: Date.now() }] }, impl);
+			expect(ledgerAgent(fix)?.userTurns).toBe(1);
+			expect(verdict(await write(child, impl, "allowed.txt"))).toBe("pass");
+			await child.emit("agent_end", endedCleanly, impl);
+			expect(verdict(await write(child, impl, "allowed.txt"))).toBe("authority");
+
+			// A typed prompt cut off before any answer, then `.`: omp drops the cut-off turn and replays the same message object.
+			const prompt = typed("do the rest");
+			await child.emit("agent_start", {}, impl);
+			await child.emit("context", { messages: [answered, prompt] }, impl);
+			expect(ledgerAgent(fix)?.userTurns).toBe(2);
+			await child.emit("agent_end", stoppedByUser, impl);
+			expect(verdict(await write(child, impl, "allowed.txt"))).toBe("authority");
+			await child.emit("agent_start", {}, impl);
+			await child.emit("context", { messages: [answered, prompt] }, impl);
+			expect(ledgerAgent(fix)?.userTurns).toBe(3);
+			expect(verdict(await write(child, impl, "allowed.txt"))).toBe("pass");
+			await child.emit("agent_end", endedCleanly, impl);
+
+			// A skill prompt is a custom message: omp does not read it as the operator driving the agent, and neither does Storm.
+			await child.emit("agent_start", {}, impl);
+			await child.emit("context", { messages: [answered, { role: "custom", customType: "skill-prompt", content: "do the skill", attribution: "user", display: true, timestamp: Date.now() }] }, impl);
+			expect(ledgerAgent(fix)?.userTurns).toBe(3);
+			expect(verdict(await write(child, impl, "allowed.txt"))).toBe("authority");
+		});
+
+		test("T7: many prompts into one turn queue the director's line once, and a later hub stop of another worker is still read", async () => {
+			const { omp, child, main, idle } = await twoWriters();
+			const a0 = idle.A0!;
+			const b0 = idle.B0!;
+			await child.emit("agent_start", {}, a0);
+			for (let i = 0; i < 14; i++) await child.emit("context", { messages: [answered, typed(`msg ${i}`, 10_000 + i)] }, a0);
+			// Each message is the user's; the line about them is one fact until the director has read it.
+			expect(ledgerAgent(a0.agent.id)?.userTurns).toBe(14);
+			await child.emit("agent_start", {}, b0);
+			await child.emit("agent_end", stoppedByUser, b0);
+			expect(ledgerAgent(b0.agent.id)?.userStops).toBe(1);
+			const answer = JSON.parse(await directorReads(omp, main)) as ContextAnswer;
+			const text = answer.messages.at(-1)?.content[0]?.text ?? "";
+			expect(text.split("직접 지시함").length - 1).toBe(1);
+			expect(text).toContain("사용자가 허브에서 B0의 워커를 멈춤");
+			// Read once: the next request does not carry them again.
+			expect(await directorReads(omp, main)).not.toContain("직접 지시함");
+		});
+
+		test("the run's director is registered once per run, not per tool call, and is gone with the run", async () => {
+			const { omp, main, runId } = await settledFix();
+			const directors = sharedMap<string, unknown>("storm.userTurn.directors");
+			const first = directors.get(runId);
+			expect(first).toBeDefined();
+			await omp.emit("tool_call", { toolName: "read", toolCallId: "r-1", input: { path: "allowed.txt" } }, main);
+			await directorReads(omp, main);
+			expect(directors.get(runId)).toBe(first);
+			await omp.emit("session_shutdown", {}, main);
+			expect(directors.has(runId)).toBe(false);
+		});
 	});
 });

@@ -183,7 +183,7 @@ export function stageFrame(snapshot: LaneSnapshot, cols: number, rows: number, t
 	else canvas.clear();
 	const tint: Tint = { dark: options.dark, bg: look.background };
 	const moment = stageAt(snapshot, snapshot.now, options.motion);
-	canvas.text(0, height - 1, clip(castLine(moment.cast), width), textGrey(tint), 1);
+	canvas.text(0, height - 1, clip(castLine(moment.caption), width), textGrey(tint), 1);
 	const scene = stageScene({ snapshot, moment, cols: width, rows: height - 1, t, motion: options.motion });
 	paintStage(scene, snapshot, canvas, tint, t, options.motion, assets);
 	const lines = canvas.rows(options.colour);

@@ -199,8 +199,12 @@ async function aSwappedAnswerNeverReachesTheProvider(): Promise<void> {
 				JSON.stringify(spawn?.ran),
 			);
 			check("no request of the worker reached the provider, on the outside model or any other: aborting in the hook stops it before it is sent", kids.length === 0, JSON.stringify(kids.map(entry => [entry.model, entry.effort])));
-			const told = rpc.frames.some(frame => frame.type === "message_end" && JSON.stringify(frame.message ?? {}).includes("워커를 멈췄습니다"));
-			check("the director was told the worker was stopped, and why", told, "no message");
+			const approved = spawn?.models ?? [];
+			// The provider receives the director's injected context as a user-text message.
+			const notice = llm.of("main").flatMap(entry => entry.users).find(text =>
+				approved.length > 0 && text.includes("storm-explorer") && text.includes(OUTSIDER) &&
+				approved.every(model => text.includes(model)));
+			check("the director reads the worker's attempted model and its approved alternatives", notice !== undefined, notice ?? "no notice at the provider");
 			check("the answer was not accepted: nothing ran to produce it", run.results?.some(row => row.id === "probe-answer" && row.state === "accepted") !== true, JSON.stringify(run.results));
 		}, ["-e", swap]);
 	}, 300_000);

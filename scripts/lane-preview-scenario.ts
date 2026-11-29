@@ -12,9 +12,9 @@
  *   waiting for its turn. `orca`: submissions under review. `owl`: no worker busy, the director alone.
  * - `tour`: every species and transition in one loop: a start, bee to octopus to ant to orca to owl, a replan, a wait
  *   for the user, a blocked lane and a complete finish.
- * - `handoffs`: every handoff of the plan's species-change table, each species standing longer than three seconds so
- *   the change plays in full: bee to octopus (water rises), octopus to ant (sinks into soil), ant to orca (water
- *   rises), orca to octopus, octopus to owl (lights dim), owl to bee (the owl's light spreads).
+ * - `handoffs`: every handoff of the species-change table (`docs/stage.md` "종 전환"), each species standing longer
+ *   than three seconds so the change plays in full: bee to octopus (water rises), octopus to ant (sinks into soil), ant
+ *   to orca (water rises), orca to octopus, octopus to owl (lights dim), owl to bee (the owl's light spreads).
  */
 import type { LaneIntent, LaneMilestone, LaneSnapshot, LaneSpan, LaneState, LaneTrack, PhaseSpan } from "../src/view/lane/model.ts";
 import type { RunPhase } from "../src/view/appearance.ts";

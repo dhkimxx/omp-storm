@@ -15,13 +15,14 @@
  * `storm.stage-assets/v1`). The bake fails past the size caps and gives the same bytes for the same sources. The caps
  * count what ships (index.json and the sheets); the package leaves `assets/stage/src` out.
  *
- * index.json also records what each sequence was baked from: `source`, the sha256 of its spec and key SVGs, and at the
- * top `baker`, the sha256 of this script and the PNG encoder with the resvg version. `--check` compares those with the
- * sources as they are now, without rendering (rendered bytes can differ by an antialiasing bit across platforms, so CI
- * compares sources, not sheets), and checks that every sheet exists within the caps.
+ * index.json also records what each sequence was baked from and into: `source`, the sha256 of its spec and key SVGs;
+ * `sheets`, the sha256 of each sheet written; and at the top `baker`, the sha256 of this script and the PNG encoder with
+ * the resvg version. `--check` compares those with the tree as it is, without rendering (rendered bytes can differ by an
+ * antialiasing bit across platforms, so CI never re-renders): sources against `source`, each committed sheet against its
+ * recorded hash and against the frames its spec gives, and fails on a PNG the index does not name or past the caps.
  *
  *   bun scripts/stage/bake.ts                       # bake assets/stage (index.json and every sheet)
- *   bun scripts/stage/bake.ts --check               # fail if any sequence is unbaked, stale, orphaned or over a cap
+ *   bun scripts/stage/bake.ts --check               # fail unless assets/stage is what a bake of the sources wrote
  *   bun scripts/stage/bake.ts --contact DIR         # also write a contact sheet per sequence and per actor
  *   bun scripts/stage/bake.ts --only SPECIES --no-write --contact DIR   # preview one species, write no assets
  *
@@ -33,7 +34,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { createRequire } from "node:module";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { encodePng } from "./png.ts";
+import { encodePng, pngHeader } from "./png.ts";
 
 const require = createRequire(import.meta.url);
 let resvgClass: typeof ResvgClass | undefined;
@@ -368,7 +369,9 @@ function bakeSequence(file: string): Baked {
 
 function indexOf(baked: readonly Baked[]): string {
 	const sequences: Record<string, unknown> = {};
-	for (const { id, spec, frames, accent, source } of baked) {
+	for (const { id, spec, frames, accent, source, files } of baked) {
+		const sheets: Record<string, string> = {};
+		for (const [path, bytes] of files) sheets[path] = createHash("sha256").update(bytes).digest("hex");
 		sequences[id] = {
 			w: spec.w,
 			h: spec.h,
@@ -380,20 +383,54 @@ function indexOf(baked: readonly Baked[]): string {
 			t2: `${id}.t2.png`,
 			...(accent === undefined ? {} : { accent: { t1: `${id}.accent.t1.png`, t2: `${id}.accent.t2.png` } }),
 			source,
+			sheets,
 		};
 	}
 	return `${JSON.stringify({ schema: SCHEMA, cell: CELL, baker: bakerVersion(), sequences }, null, "\t")}\n`;
 }
 
-/** The parts of index.json `--check` reads. */
+/** An index.json entry as `--check` reads it: nothing is trusted to be there. */
+interface IndexEntry {
+	w?: unknown;
+	h?: unknown;
+	anchor?: { x?: unknown; y?: unknown };
+	frameMs?: unknown;
+	frames?: unknown;
+	loop?: unknown;
+	t1?: unknown;
+	t2?: unknown;
+	accent?: { t1?: unknown; t2?: unknown };
+	source?: unknown;
+	/** Sheet path → sha256 of the bytes the bake wrote. */
+	sheets?: Record<string, unknown>;
+}
 interface IndexRecord {
-	baker?: { sha256?: string; resvg?: string };
-	sequences?: Record<string, { source?: string; t1?: string; t2?: string; accent?: { t1?: string; t2?: string } }>;
+	baker?: { sha256?: unknown; resvg?: unknown };
+	sequences?: Record<string, IndexEntry>;
+}
+
+/** Every PNG under assets/stage outside the sources, as paths relative to assets/stage. */
+function bakedPngs(): string[] {
+	const out: string[] = [];
+	const walk = (dir: string): void => {
+		for (const entry of readdirSync(dir).sort()) {
+			const path = join(dir, entry);
+			if (path === SRC) continue;
+			if (statSync(path).isDirectory()) walk(path);
+			else if (entry.endsWith(".png")) out.push(relative(ROOT, path).replace(/\\/g, "/"));
+		}
+	};
+	walk(ROOT);
+	return out;
 }
 
 /**
- * Fails unless index.json matches the sources as they are: the same bake tool, every sequence with sources baked from
- * exactly those sources, no baked sequence without sources, every sheet present and within the caps. No rendering.
+ * Fails unless assets/stage is what a bake of the current sources wrote, without rendering (resvg's bytes can differ by
+ * an antialiasing bit across platforms, so this compares what can be compared exactly):
+ * - the same bake tool, and every sequence with sources baked from exactly those sources, none without;
+ * - each index entry's geometry (size, anchor, frame time, frame count, loop, sheet names) as its spec gives it;
+ * - each named sheet present, byte for byte the one the bake recorded, a grey+alpha PNG holding the stated frames;
+ * - no PNG the index does not name; the size caps.
  */
 function check(): void {
 	if (!existsSync(INDEX)) throw new BakeError(`${relative(process.cwd(), INDEX)} is missing: run bun scripts/stage/bake.ts`);
@@ -407,36 +444,76 @@ function check(): void {
 	const problems: string[] = [];
 	const baker = bakerVersion();
 	if (index.baker?.sha256 !== baker.sha256 || index.baker?.resvg !== baker.resvg) {
-		problems.push(`the bake tool changed since the last bake (bake.ts, png.ts or resvg ${index.baker?.resvg ?? "?"} → ${baker.resvg}): rebake needed`);
+		problems.push(`the bake tool changed since the last bake (bake.ts, png.ts or resvg ${String(index.baker?.resvg ?? "?")} → ${baker.resvg}): rebake needed`);
 	}
-	const sourced = new Set<string>();
+	const specs = new Map<string, SequenceSpec>();
 	for (const file of sequenceFiles()) {
 		try {
 			const id = sequenceId(file);
-			sourced.add(id);
-			const source = sourceHash(file, readSpec(file));
+			const spec = readSpec(file);
+			specs.set(id, spec);
 			const entry = baked[id];
 			if (entry === undefined) problems.push(`${id}: has sources but is not baked`);
-			else if (entry.source !== source) problems.push(`${id}: sources changed since the last bake`);
+			else if (entry.source !== sourceHash(file, spec)) problems.push(`${id}: sources changed since the last bake`);
 		} catch (error) {
 			if (!(error instanceof BakeError)) throw error;
 			problems.push(error.message);
 		}
 	}
+	const named = new Set<string>();
 	let total = statSync(INDEX).size;
 	for (const [id, entry] of Object.entries(baked)) {
-		if (!sourced.has(id)) problems.push(`${id}: baked, but its sources are gone`);
-		let bytes = 0;
-		for (const sheet of [entry.t1, entry.t2, entry.accent?.t1, entry.accent?.t2]) {
-			if (sheet === undefined) continue;
-			const path = join(ROOT, sheet);
-			if (existsSync(path)) bytes += statSync(path).size;
-			else problems.push(`${id}: ${sheet} is missing`);
+		const spec = specs.get(id);
+		if (spec === undefined) {
+			problems.push(`${id}: baked, but its sources are gone`);
+			for (const path of [entry.t1, entry.t2, entry.accent?.t1, entry.accent?.t2]) if (typeof path === "string") named.add(path);
+			continue;
 		}
-		if (entry.t1 === undefined || entry.t2 === undefined) problems.push(`${id}: index.json names no t1 or t2 sheet`);
+		const frames = frameTimes(spec).length;
+		const expected: Record<string, unknown> = {
+			w: spec.w, h: spec.h, "anchor.x": spec.anchor.x, "anchor.y": spec.anchor.y, frameMs: spec.frameMs, frames, loop: spec.loop,
+			t1: `${id}.t1.png`, t2: `${id}.t2.png`,
+		};
+		const actual: Record<string, unknown> = {
+			w: entry.w, h: entry.h, "anchor.x": entry.anchor?.x, "anchor.y": entry.anchor?.y, frameMs: entry.frameMs, frames: entry.frames, loop: entry.loop,
+			t1: entry.t1, t2: entry.t2,
+		};
+		for (const [field, value] of Object.entries(expected)) {
+			if (actual[field] !== value) problems.push(`${id}: index.json has ${field} ${JSON.stringify(actual[field])}, its sources give ${JSON.stringify(value)}`);
+		}
+		const sheets: { path: string; w: number; h: number }[] = [
+			{ path: `${id}.t1.png`, w: spec.w * frames, h: spec.h },
+			{ path: `${id}.t2.png`, w: (spec.w / HALF) * frames, h: spec.h / HALF },
+		];
+		if (entry.accent !== undefined) {
+			if (entry.accent.t1 !== `${id}.accent.t1.png` || entry.accent.t2 !== `${id}.accent.t2.png`) problems.push(`${id}: index.json names unexpected accent sheets`);
+			sheets.push({ path: `${id}.accent.t1.png`, w: spec.w * frames, h: spec.h }, { path: `${id}.accent.t2.png`, w: (spec.w / HALF) * frames, h: spec.h / HALF });
+		}
+		if (Object.keys(entry.sheets ?? {}).length !== sheets.length) problems.push(`${id}: index.json records ${Object.keys(entry.sheets ?? {}).length} sheet hashes for ${sheets.length} sheets`);
+		let bytes = 0;
+		for (const sheet of sheets) {
+			named.add(sheet.path);
+			const path = join(ROOT, sheet.path);
+			if (!existsSync(path)) {
+				problems.push(`${id}: ${sheet.path} is missing`);
+				continue;
+			}
+			const data = readFileSync(path);
+			bytes += data.length;
+			const recorded = entry.sheets?.[sheet.path];
+			if (recorded === undefined) problems.push(`${id}: index.json records no hash for ${sheet.path}`);
+			else if (createHash("sha256").update(data).digest("hex") !== recorded) problems.push(`${id}: ${sheet.path} is not the sheet the bake wrote`);
+			const header = pngHeader(data);
+			if (header === undefined) problems.push(`${id}: ${sheet.path} is not a PNG`);
+			else if (header.depth !== 8 || header.colourType !== 4) problems.push(`${id}: ${sheet.path} is not 8-bit grey+alpha`);
+			else if (header.w !== sheet.w || header.h !== sheet.h) {
+				problems.push(`${id}: ${sheet.path} is ${header.w}x${header.h}, ${frames} frames need ${sheet.w}x${sheet.h}`);
+			}
+		}
 		if (bytes > CAP_SEQUENCE) problems.push(`${id} is ${kib(bytes)} (cap ${kib(CAP_SEQUENCE)})`);
 		total += bytes;
 	}
+	for (const path of bakedPngs()) if (!named.has(path)) problems.push(`${path}: a PNG index.json does not name`);
 	if (total > CAP_TOTAL) problems.push(`the baked assets are ${kib(total)} (cap ${kib(CAP_TOTAL)})`);
 	if (problems.length > 0) throw new BakeError(`stage assets out of date; rebake with bun scripts/stage/bake.ts:\n  ${problems.join("\n  ")}`);
 	console.log(`stage assets match their sources: ${Object.keys(baked).length} sequences, ${kib(total)}`);

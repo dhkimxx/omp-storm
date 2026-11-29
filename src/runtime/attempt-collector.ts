@@ -68,6 +68,8 @@ export interface AttemptSettlementPort {
 	settle(input: AttemptSettlement): Promise<void>;
 	/** Drop a prepared dispatch whose follow-up write never reached the worker; no settlement will come for it. */
 	discard?(input: { runId: string; dispatch: string }): Promise<void>;
+	/** Close a prepared dispatch whose turn ended with nothing delivered; the controller decides what its rows keep. */
+	close?(input: { runId: string; dispatch: string }): Promise<void>;
 	/** A delivery that answers no declared result. Recorded and shown; it never touches a result row. */
 	unplanned?(input: AttemptUnplannedDelivery): void | Promise<void>;
 }
@@ -1002,7 +1004,7 @@ export class AttemptCollector {
 	 * its own start that it began after this admission. A host process that was restarted knows no worker of the
 	 * earlier process at all (the agent ledger and the run ledger live in memory), so no write reaches this method.
 	 */
-	async admitFollowUp(input: AttemptFollowUpInput): Promise<AttemptAdmission> {
+	async admitFollowUp(input: AttemptFollowUpInput): Promise<AttemptAdmission & { dispatch?: string }> {
 		const previous = this.#tracked.get(input.spawnKey);
 		const lane = input.lane !== undefined && input.lane.results !== undefined && input.lane.results.length > 0 ? input.lane : undefined;
 		if (lane === undefined) return { ok: true };
@@ -1044,7 +1046,7 @@ export class AttemptCollector {
 		const prepared = await this.#prepare(tracked);
 		if (!prepared.ok) return prepared;
 		this.#tracked.set(input.spawnKey, tracked);
-		return { ok: true };
+		return { ok: true, dispatch };
 	}
 
 	/** Whether another worker of this run has an unsettled dispatch on `lane` (its first turn or a follow-up). */
@@ -1084,6 +1086,59 @@ export class AttemptCollector {
 		} catch {
 			// The collector never throws into an omp event handler; a dispatch left open is the old behavior.
 		}
+	}
+
+	/**
+	 * Ends the dispatch that a turn the user started in omp's hub opened. No director call carries such a turn, so no
+	 * call's failure or result ends it (`abandonFollowUp` needs the call id); the dispatch id names it, wherever it
+	 * stands in the chain of unsettled follow-ups, and the worker goes back to its predecessor as there.
+	 * - `withdrawn`: the admission was taken back before the worker was told. The turn never ran under it, so it is
+	 *   dropped like a failed write's.
+	 * - `ended`: the worker's turn is over. `owed` when the host still owes this turn a delivery, which settles it as
+	 *   usual: one was already seen for it (held for its patch, or bound), or the parent's job rows hold a job of this
+	 *   worker that is running or started at or after the admission (omp registers a turn's job when the turn yields
+	 *   and publishes a plain answer as a completed job; both are in the rows before the delivery is read). Otherwise
+	 *   nothing will come: the controller closes it (`close`), and a late delivery finds no dispatch waiting.
+	 * `gone`: no such open dispatch (settled by its delivery, replaced by a settlement, or another run's).
+	 */
+	async closeUserTurn(input: {
+		runId: string;
+		spawnKey: string;
+		dispatch: string;
+		how: "withdrawn" | "ended";
+		jobs?: readonly AttemptHostJob[];
+	}): Promise<"owed" | "closed" | "gone"> {
+		const head = this.#tracked.get(input.spawnKey);
+		if (head === undefined || head.runId !== input.runId) return "gone";
+		let newer: TrackedAttempt | undefined;
+		let tracked: TrackedAttempt | undefined = head;
+		while (tracked !== undefined && tracked.dispatch !== input.dispatch) {
+			newer = tracked;
+			tracked = tracked.previous;
+		}
+		if (tracked === undefined || tracked.settled || !tracked.followUp) return "gone";
+		const startedAt = tracked.startedAt;
+		// Only the worker's newest dispatch can be owed a delivery: an older one is settled or cut by the newer one's.
+		if (input.how === "ended" && newer === undefined && (
+			tracked.pending !== undefined ||
+			tracked.expectedAttemptId !== undefined ||
+			input.jobs?.some(job => job.agentId === input.spawnKey &&
+				(job.status === "running" || (typeof job.startTime === "number" && job.startTime >= startedAt))) === true
+		)) return "owed";
+		this.#clearPending(tracked);
+		if (newer !== undefined) {
+			if (tracked.previous === undefined) delete newer.previous;
+			else newer.previous = tracked.previous;
+		} else if (tracked.previous === undefined) this.#tracked.delete(input.spawnKey);
+		else this.#tracked.set(input.spawnKey, tracked.previous);
+		const port = this.#deps.port;
+		try {
+			if (input.how === "ended" && port.close !== undefined) await port.close({ runId: tracked.runId, dispatch: tracked.dispatch });
+			else await port.discard?.({ runId: tracked.runId, dispatch: tracked.dispatch });
+		} catch {
+			// The collector never throws into an omp event handler; the end of the run closes what this could not.
+		}
+		return "closed";
 	}
 
 	/**

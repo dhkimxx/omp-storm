@@ -23,7 +23,10 @@ import type { FormData, RunRecord, RunSpec, StormConfig, TrialConfig, UiChoiceRo
 import { APPROVE, CANCEL } from "../src/proposals/present.ts";
 import { agentEntry, runRecord } from "./fixtures.ts";
 import { type Answer, git, gitRepo, makeProject, model, pick, type ScriptedUi, scriptedUi, TEAM, type TestProject, withSession } from "./support.ts";
+import { modelStopApproved, modelStopLabel } from "../src/report/model-stop.ts";
 import { TEAM_08, TEAM_08_HASH, writeStore08 } from "./team-08.ts";
+import { loadLastTeam, saveLastTeam } from "../src/approval/last-team.ts";
+import { decideProposal } from "../src/proposals/decide.ts";
 
 const NOW = Date.parse("2026-11-20T09:30:00Z");
 /**
@@ -257,7 +260,7 @@ describe("/storm without an approved team", () => {
 		expect(await fileText()).toBe(text);
 	});
 
-	test("the approval is written before the file: when it cannot be, no unapproved config is left behind", async () => {
+	test("an unusable session store is refused without saving the team", async () => {
 		const state = await load();
 		// The approval store's parent is a file: nothing can be written below it.
 		await mkdir(env.agentDir, { recursive: true });
@@ -376,6 +379,33 @@ describe("model slot edit", () => {
 		const saved = state.config.status === "ok" ? state.config.config : undefined;
 		// The other fallbacks keep their order and the role-level effort; only the picked slot gets a suffix.
 		expect(saved?.roles.explorer).toEqual({ agent: "storm-explorer", models: ["a/x", "b/z", "d/m:high"], effort: "low" });
+	});
+
+	test("I3: the menu item for a stopped worker opens on the slot that already holds its model, and says what happens next", async () => {
+		const multi: StormConfig = { ...TEAM, roles: { ...TEAM.roles, explorer: { agent: "storm-explorer", models: ["a/x", "b/z", "c/k"], effort: "low" } } };
+		await approve(multi);
+		const state = await load();
+		// An effort-only stop on the first fallback, in a run that has ended.
+		const stopped = { ts: "2026-11-28T00:00:00Z", agent: "storm-explorer", invocationKind: "task" as const, requested: [], outcome: "routed" as const, role: "explorer", ran: { model: "b/z", effort: "high", verdict: "mismatch" as const } };
+		await writeRun(state.sessionDir, runRecord({ runId: "run-20261128-100000-aaaa", status: "done", spawns: [stopped] }));
+		const label = modelStopLabel({ roleId: "explorer", model: "b/z", effort: "high" });
+		const f = scriptedUi([label, APPROVE]);
+		const calls: Array<{ title: string; current?: { selector: string; effort?: string } }> = [];
+		f.ui.pickModel = async (title, current) => {
+			calls.push({ title, ...(current ? { current } : {}) });
+			return { model: model("b/z"), effort: "high" };
+		};
+		await hubFlow(env, f.ui);
+		// Not the primary slot: replacing it with b/z would put the same model in the role twice.
+		expect(calls).toEqual([{ title: "탐색 · 폴백 1", current: { selector: "b/z", effort: "high" } }]);
+		const saved = await load();
+		expect(saved.config.status === "ok" && saved.config.config.roles.explorer?.models).toEqual(["a/x", "b/z:high", "c/k"]);
+		expect(isApproved(saved)).toBe(true);
+		expect(f.notices.map(notice => notice.text)).toContain(modelStopApproved({ roleId: "explorer", model: "b/z", effort: "high" }).user);
+		// Approved now: the item is gone.
+		const again = scriptedUi([CANCEL]);
+		await hubFlow(env, again.ui);
+		expect(again.selects[0]?.options).not.toContain(label);
 	});
 
 	test("reverting a staged slot to the approved value keeps the draft honest", async () => {
@@ -554,7 +584,8 @@ describe("setup", () => {
 		// One brand heading, after the first-approval disclosure, replaces the summary row rather than pushing it down.
 		expect(f.selects[0]?.markdown?.split(STORM_MARK)).toHaveLength(2);
 		expect(f.selects[0]!.markdown!.indexOf(STORM_MARK)).toBeGreaterThan(f.selects[0]!.markdown!.indexOf(AUTO_DISCLOSURE));
-		for (const part of ["이 OMP 세션에만", "프로젝트 도구를 직접 쓰지 않", "작은 수정도", "일반 대화", "/storm auto"]) {
+		// What the director does in its own hands is said as it is: it reads and searches, edits once a run is open, and hands commands to the team.
+		for (const part of ["이 OMP 세션에만", "읽고 검색하는 일을 직접", "실행이 열린 뒤에는", "명령을 돌리는 작업은 팀에", "일반 대화", "/storm auto"]) {
 			expect(f.selects[0]?.markdown).toContain(part);
 		}
 		const state = await load();
@@ -815,6 +846,29 @@ describe("automatic delegation", () => {
 		expect(await autoChoice()).toBe("on");
 		expect(isApproved(await load())).toBe(true);
 	});
+
+	for (const refusal of ["owner moves before publish", "config path cannot be replaced"]) {
+		test(`a refused first save (${refusal}) leaves consent pending for the next approval`, async () => {
+			const state = await load();
+			const file = configPath(state.sessionDir);
+			const cannotWrite = refusal === "config path cannot be replaced";
+			if (cannotWrite) await mkdir(file, { recursive: true });
+			let checks = 0;
+			await expect(approveAndSave(state, TEAM, { shadowedAgents: [] }, () => cannotWrite || checks++ === 0)).rejects.toThrow();
+			expect(await state.store.list()).toEqual([]);
+			expect(await state.store.snapshot(configHash(TEAM))).toBeUndefined();
+			expect(await loadLastTeam(env.agentDir, state.store.targetKey)).toBeUndefined();
+			if (cannotWrite) await rm(file, { recursive: true });
+			expect((await load()).config.status).toBe("missing");
+			expect(await autoChoice()).toBe("unset");
+
+			const retry = scriptedUi([APPROVE]);
+			await setupFlow(env, retry.ui);
+			expect(retry.selects[0]?.markdown?.startsWith(AUTO_DISCLOSURE)).toBe(true);
+			expect(isApproved(await load())).toBe(true);
+			expect(await autoChoice()).toBe("on");
+		});
+	}
 
 	test("cancelled or unanswered approvals save nothing and leave the choice unset", async () => {
 		for (const answer of [CANCEL, undefined]) {
@@ -1731,5 +1785,95 @@ describe("resuming the last run", () => {
 		await resetFlow(env, f.ui);
 		await expect(readFile(resumePointerFile(state.sessionDir), "utf8")).rejects.toThrow();
 		expect(await readFile(resumePointerFile(sibling.sessionDir), "utf8")).toContain(other.runId);
+	});
+
+	test("a run in progress hides the resume row: picking it could only be refused", async () => {
+		await approve(TEAM);
+		await settleAuto(false);
+		await plant(resumable());
+		const started: RunSpec[] = [];
+		const f = rowsUi([LAST]);
+		await hubFlow({ ...env, startRun: starter(started), activeRun: () => runRecord({ runId: "run-live", status: "running" }) }, f.ui);
+		expect(f.rows[0]?.some(row => row.label === "끝나지 않은 실행 이어 가기")).toBe(false);
+		expect(started).toEqual([]);
+	});
+});
+
+describe("0.32.1: what the start flows promise", () => {
+	/** A session whose routed definitions cannot be attested: the live discovery handle is missing. */
+	const blind = (): FlowEnv => ({ ...env, discovery: undefined });
+	const warnings = (f: ScriptedUi) => f.notices.filter(notice => notice.level === "warning");
+
+	test("with a definition nobody can attest, no route offers or writes an approval, and each says why once", async () => {
+		const state = await loadProjectState(blind());
+		expect(state.shadows.some(shadow => shadow.sha256 === "")).toBe(true);
+		// The recommendation.
+		const setup = scriptedUi([APPROVE]);
+		await hubFlow(blind(), setup.ui);
+		expect(setup.selects).toEqual([]);
+		expect(warnings(setup)).toHaveLength(1);
+		expect(warnings(setup)[0]?.text).toContain("확인할 수 없는 역할 정의");
+		// The last team.
+		await saveLastTeam(env.agentDir, state.store.targetKey, TEAM);
+		const last = scriptedUi([APPROVE]);
+		await hubFlow(blind(), last.ui);
+		expect(last.selects).toEqual([]);
+		expect(warnings(last)).toHaveLength(1);
+		// A config written by hand.
+		await editByHand(serializeConfig(TEAM));
+		const unapproved = scriptedUi([APPROVE]);
+		await hubFlow(blind(), unapproved.ui);
+		expect(unapproved.selects).toEqual([]);
+		expect(warnings(unapproved)).toHaveLength(1);
+		// The storm tool's proposals share the decision path.
+		const asked: string[] = [];
+		const decided = await decideProposal(
+			{ ui: { ...scriptedUi().ui, select: async title => (asked.push(title), APPROVE) }, loadState: () => loadProjectState(blind()), approveAndSave: async () => "never" },
+			await loadProjectState(blind()),
+			{ kind: "setup", summary: "tool", config: { ...TEAM, rounds: 3 } },
+		);
+		expect(decided.outcome).toBe("rejected");
+		expect(asked).toEqual([]);
+		// Nothing was approved, switched on or suggested.
+		const after = await loadProjectState(blind());
+		expect(await after.store.list()).toEqual([]);
+		expect(await autoChoice()).toBe("unset");
+		expect((await loadLastTeam(env.agentDir, state.store.targetKey))?.config).toEqual(TEAM);
+	});
+
+	test("rollback offers no approval that misses today's definitions; cancelling the error dialog says nothing changed", async () => {
+		await approve(TEAM);
+		const agents = path.join(project.root, ".omp", "agents");
+		await mkdir(agents, { recursive: true });
+		await writeFile(path.join(agents, "shadow-file.md"), "---\nname: storm-reviewer\ndescription: test reviewer\n---\nbody\n");
+		expect((await load()).shadows.length).toBeGreaterThan(0);
+		await editByHand("{");
+		const f = scriptedUi([LAST]);
+		await hubFlow(env, f.ui);
+		expect(f.selects[0]?.options).toEqual(["팀 다시 설정", CANCEL]);
+		expect(f.notes.at(-1)).toContain("바뀐 것이 없습니다");
+	});
+
+	test("after a rollback the last-team suggestion is the team in force", async () => {
+		await approve(TEAM);
+		await settleAuto(false);
+		await approve({ ...TEAM, rounds: 2 });
+		const key = (await load()).store.targetKey;
+		expect((await loadLastTeam(env.agentDir, key))?.config).toEqual({ ...TEAM, rounds: 2 });
+		await hubFlow(env, scriptedUi([FOURTH, FIRST, FIRST]).ui);
+		const state = await load();
+		expect(state.config.status === "ok" && state.config.config).toEqual(TEAM);
+		expect((await loadLastTeam(env.agentDir, key))?.config).toEqual(TEAM);
+	});
+
+	test("cancelling the dialog for a team Storm cannot recommend says nothing changed", async () => {
+		// A model whose window fits no role: nothing to recommend, yet the native picker could still pick one.
+		const tight = [{ ...row("pa", "alpha-tight", 1, 50), contextWindow: 8_000 }];
+		const f = scriptedUi([CANCEL]);
+		f.ui.form = async () => undefined;
+		f.ui.pickModel = async () => undefined;
+		await setupFlow({ ...env, registry: { getAll: () => tight, getAvailable: () => tight } }, f.ui);
+		expect(f.selects[0]?.title).toBe("Storm 추천 팀을 만들 수 없습니다");
+		expect(f.notes).toEqual(["팀을 설정하지 않았습니다. 바뀐 것이 없습니다."]);
 	});
 });

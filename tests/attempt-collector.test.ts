@@ -1224,16 +1224,17 @@ describe("same-agent follow-ups", () => {
 		const h = harness(recorded.port);
 		await settledSpawn(recorded, h);
 		h.setNow(2_000);
-		expect(await h.collector.admitFollowUp({
+		const followUp = await h.collector.admitFollowUp({
 			runId: "run-1",
 			parentId: "Main",
 			spawnKey: "Impl",
 			lane: lane([{ id: "change", kind: "change", criterion: "a.ts changed", path: "a.ts" }]),
 			artifactMode: "shared",
 			startedAt: 2_000,
-		})).toEqual({ ok: true });
+		});
+		if (!followUp.ok) throw new Error(followUp.reason);
 		expect(recorded.preparations).toHaveLength(2);
-		expect(recorded.preparations[1]).toMatchObject({ followUp: true, dispatch: expect.stringContaining("Impl:2000") });
+		expect(recorded.preparations[1]).toMatchObject({ followUp: true, dispatch: followUp.dispatch });
 		h.collector.bindFollowUpJobs({
 			runId: "run-1",
 			spawnKey: "Impl",

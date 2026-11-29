@@ -50,9 +50,9 @@ export interface LaneTrack {
 	agent?: string;
 	/** The lane's required results in ledger order. */
 	pieces?: readonly LanePiece[];
-	/** Offsets at which the user sent this lane's worker a turn directly (I2), one per turn, never one already there when the lane was first seen. */
+	/** Offsets at which the user sent this lane's worker a turn directly from the hub, one per turn, never one already there when the lane was first seen. */
 	steeredAt?: readonly number[];
-	/** Offsets at which the user stopped this lane's worker (I4), by the same rule. */
+	/** Offsets at which the user stopped this lane's worker from the hub, by the same rule. */
 	stoppedAt?: readonly number[];
 	/**
 	 * The moments a row of this lane got a new judgment (state, remedy, attempt, content version or authority) while
@@ -66,6 +66,11 @@ export interface LaneSnapshot {
 	/** Offsets at which a round started; the first is 0. */
 	rounds: readonly number[];
 	lanes: readonly LaneTrack[];
+	/**
+	 * Lanes a replan or the run dropped, with their history closed where they left: the stage reads them so what the
+	 * record proved before the change stays true (its species, its acts); nothing draws them.
+	 */
+	gone?: readonly LaneTrack[];
 	/** Every in-scope result is met: a stopping run ends in the finale instead of lights out. */
 	complete: boolean;
 	/** The run's integration queue, from C's one projection; absent when the caller read no journal. */

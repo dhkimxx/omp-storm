@@ -1447,6 +1447,11 @@ export interface AgentEntry {
 	parentId?: string;
 	/** Storm role key for storm-* agents. */
 	role?: string;
+	/**
+	 * The plan lane its run placed it on, from that run's spawn record (or the grant a follow-up opened); `null` when the run
+	 * placed it outside the plan. Absent when the run has no spawn or grant for it. Read with `runId`.
+	 */
+	lane?: string | null;
 	/** The Storm run active during its latest turn: an agent revived in a later run belongs to that run. */
 	runId?: string;
 	/** "provider/model" of its last assistant message. */

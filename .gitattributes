@@ -1,0 +1,7 @@
+# The stage bake hashes these bytes (`bun scripts/stage/bake.ts --check` in CI): keep them LF on every checkout, so a
+# Windows or autocrlf clone does not read as changed sources or a changed bake tool.
+assets/stage/src/** text eol=lf
+scripts/stage/bake.ts text eol=lf
+scripts/stage/png.ts text eol=lf
+# Baked sheets are compared byte for byte against the hashes in assets/stage/index.json.
+assets/stage/**/*.png binary

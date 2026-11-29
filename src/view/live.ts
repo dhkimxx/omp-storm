@@ -56,8 +56,12 @@ const RADAR_TICK_MS = 85;
 const RADAR_COLUMNS = 52;
 /** The lane view needs this many terminal rows; below it the single line stays. */
 export const LANE_MIN_ROWS = 18;
-/** The end of the lane view's status row when a lane has a worker: omp's agent hub key and what it is for here. */
-export const LANE_HUB_HINT = "alt+a 워커와 대화";
+/**
+ * The end of the lane view's status row when a lane has a worker: the way to omp's agent hub and what it is for here.
+ * `/hub` always works; the key omp binds to the hub (`app.agents.hub`, `alt+a` by default) can be remapped and is not
+ * given to extensions (only a custom view's factory gets the keymap), so the hint never names a key.
+ */
+export const LANE_HUB_HINT = "/hub 워커와 대화";
 /** Lane frames repaint at the radar's pace, a little slower over SSH where the view's ~70 KB/s is felt. */
 const LANE_TICK_MS = 85;
 const LANE_SSH_TICK_MS = 120;
@@ -101,16 +105,25 @@ function laneTickMs(): number {
 	return sshSession() ? LANE_SSH_TICK_MS : LANE_TICK_MS;
 }
 
-/** The role of the lane view's node: its painter draws the stage image and the lane text together (B0). */
+/**
+ * The role of the lane view's node: its painter draws the stage image and the lane text together, the way the image
+ * spike found the host can animate a picture (`docs/spikes.md` S0).
+ */
 const STAGE_ROLE = "storm.lane-view";
 /** How long the widget stays after its transparent frame was asked for, so the host paints it before removal. */
 const STAGE_CLEAR_MS = 150;
 
-/** The lane view nodes mounted in the terminal, with the widget and mount each one draws. */
-const stageMounts = new WeakMap<object, { widget: LiveRunWidget; token: object; mount: Mount }>();
+/**
+ * What a lane view node carries for the role painter: its own drawing with the host's images at hand. The key is a
+ * registered symbol and the painter keeps no state, because the host evaluates the extension's modules again on every
+ * load while its painter registry stays: whichever load's painter is registered draws every load's nodes.
+ */
+const STAGE_PAINT = Symbol.for("omp-storm.lane-view.paint");
+type StagePaint = (width: number, images: PaintImages | undefined) => readonly string[];
+type StageNode = UiNode & { [STAGE_PAINT]?: StagePaint };
 let stagePainter: "loading" | "ready" | "missing" | undefined;
 
-/** Registers the lane view's role painter and loads the terminal's facts, once per process; the result arrives later. */
+/** Registers the lane view's role painter and loads the terminal's facts, once per load; the result arrives later. */
 function prepareStagePainter(): void {
 	if (stagePainter !== undefined) return;
 	stagePainter = "loading";
@@ -118,9 +131,12 @@ function prepareStagePainter(): void {
 		registerRolePainters([[
 			"canvas",
 			STAGE_ROLE,
-			(node, cx) => {
-				const entry = stageMounts.get(node);
-				return { rows: entry === undefined ? [] : entry.widget.paintRows(entry.token, entry.mount, cx.width, cx.images) };
+			(node: StageNode, cx) => {
+				const paint = node[STAGE_PAINT];
+				if (paint !== undefined) return { rows: paint(cx.width, cx.images) };
+				// A node this painter does not know (another version's): its own text drawing, never a blank widget.
+				const props: object = node.props();
+				return { rows: "paint" in props && typeof props.paint === "function" ? (props.paint(cx.width) as readonly string[]) : [] };
 			},
 		]]),
 		loadTerminalFacts(),
@@ -139,7 +155,7 @@ function stageTerminal(): StageTerminal | undefined {
 	return facts === undefined ? undefined : { ...facts, ssh: sshSession() };
 }
 
-/** One stage, one image key (B0): the run's id keeps a new run from reusing the last run's picture. */
+/** One stage, one image key (the host replaces a keyed picture in place): the run's id keeps a new run from reusing the last run's picture. */
 const stageKey = (runId: string): string => `storm-stage:${runId}`;
 
 /** The ASCII preset keeps Storm's identity without a glyph the terminal cannot render. */
@@ -625,10 +641,18 @@ class LiveRunWidget {
 	readonly #revision = signal(0);
 	/** The stage's image stream (T1): one key per run. */
 	#channel: StageImageChannel;
-	/** A transparent frame still to paint under an old key before the picture may go. */
-	#clearing: StageImage | undefined;
-	/** The cells the last stage picture took, so the transparent frame covers the same box. */
-	#imageBox = { columns: 1, rows: 1 };
+	/** A transparent frame still to hand to the host under an old key, with the cells its picture took. */
+	#clearing: { source: StageImage; columns: number; rows: number } | undefined;
+	/** The cells of the stage picture the terminal shows; undefined while it shows none. */
+	#imageBox: { columns: number; rows: number } | undefined;
+	/** Whether the paint in progress drew the stage picture. */
+	#pictured = false;
+	/** Size, look and timeline revision the channel's last picture was drawn from. */
+	#encodedKey: string | undefined;
+	/** The host's image rows measured 0 cells where the terminal's facts promised placeholder cells. */
+	#zeroWidth = false;
+	/** One paint asked for after the pace held back a picture of a changed record. */
+	#trailing: NodeJS.Timeout | undefined;
 
 	constructor(
 		run: RunRecord,
@@ -673,11 +697,11 @@ class LiveRunWidget {
 			node.onDispose(() => this.#detach(token));
 			return node;
 		}
-		// A terminal that draws images gets a node: its role painter reaches the host's images (B0). The node's own
+		// A terminal that draws images gets a node: its role painter reaches the host's images. The node's own
 		// `paint` is the same drawing without them, for a host that did not take the painter.
 		if (stagePainter === "ready" && stageTerminal()?.images != null) {
-			const node = h("canvas", { role: STAGE_ROLE, paint: (width: number) => this.#render(token, mount, width) });
-			stageMounts.set(node, { widget: this, token, mount });
+			const node: StageNode = h("canvas", { role: STAGE_ROLE, paint: (width: number) => this.#render(token, mount, width) });
+			node[STAGE_PAINT] = (width, images) => this.#paintRows(token, mount, width, images);
 			node.onDispose(() => this.#detach(token));
 			return node;
 		}
@@ -689,17 +713,39 @@ class LiveRunWidget {
 	}
 
 	/**
-	 * What the lane view's role painter draws: the transparent frame when one is due, else the widget's rows with the
-	 * host's images at hand. Reads the revision, so the widget's own repaint requests reach the node.
+	 * What the lane view's role painter draws: the widget's rows with the host's images at hand. Reads the revision, so
+	 * the widget's own repaint requests reach the node.
+	 *
+	 * A picture that leaves is taken down by the rule of `t1.ts`: the host gets the transparent frame under the same
+	 * key in the very paint that no longer draws it, which makes it delete the old picture. A stopped widget draws that
+	 * frame's rows (it has nothing else to draw); a hidden stage and a changed run discard them and draw on.
 	 */
-	paintRows(token: object, mount: Mount, width: number, images: PaintImages | undefined): readonly string[] {
+	#paintRows(token: object, mount: Mount, width: number, images: PaintImages | undefined): readonly string[] {
 		this.#revision();
 		const clearing = this.#clearing;
 		if (clearing !== undefined && images !== undefined) {
 			this.#clearing = undefined;
-			return images.rows(clearing, { maxColumns: this.#imageBox.columns, maxRows: this.#imageBox.rows, fallback: "" }).rows;
+			const cleared = images.rows(clearing.source, { maxColumns: clearing.columns, maxRows: clearing.rows, fallback: "" }).rows;
+			if (this.#stopped) return cleared;
 		}
-		return this.#render(token, mount, width, images);
+		this.#pictured = false;
+		const rows = this.#render(token, mount, width, images);
+		if (!this.#pictured && images !== undefined && this.#mount?.token === token) {
+			// The stage hid (the view switch, the terminal's size, the tier): only kitty keeps a picture that text does
+			// not overwrite, so only there is the frame handed over.
+			const gone = this.#takeDown();
+			if (gone !== undefined && stageTerminal()?.images === "kitty") images.rows(gone.source, { maxColumns: gone.columns, maxRows: gone.rows, fallback: "" });
+		}
+		return rows;
+	}
+
+	/** The transparent frame for the picture on screen, with its cells; the channel then shows nothing. Undefined when no picture is up. */
+	#takeDown(): { source: StageImage; columns: number; rows: number } | undefined {
+		const box = this.#imageBox;
+		if (box === undefined) return undefined;
+		this.#imageBox = undefined;
+		this.#encodedKey = undefined;
+		return { source: this.#channel.clear(), ...box };
 	}
 
 	/** The host dropped a mount. Only the current one counts: an older one was replaced by a rebuild. */
@@ -707,6 +753,7 @@ class LiveRunWidget {
 		if (this.#mount?.token !== token) return;
 		this.#mount = undefined;
 		this.#stopTimer();
+		this.#stopTrailing();
 		if (!this.#stopped) this.#onDropped?.();
 	}
 
@@ -717,12 +764,13 @@ class LiveRunWidget {
 	 */
 	stop(): "clearing" | undefined {
 		if (this.#stopped) return undefined;
-		const clearing = this.#channel.showing ? this.#channel.clear() : undefined;
+		const clearing = this.#takeDown();
 		const ui = this.#mount?.mount.ui;
 		this.#stopped = true;
 		this.#mount = undefined;
 		drawnRows.delete(this);
 		this.#stopTimer();
+		this.#stopTrailing();
 		this.#offMotion();
 		this.#invalidate();
 		if (clearing === undefined) return undefined;
@@ -751,8 +799,9 @@ class LiveRunWidget {
 			this.#integration = undefined;
 			this.#timeline = new LaneTimeline();
 			// The last run's picture goes with a transparent frame under its key; the new run draws under its own.
-			if (this.#channel.showing) this.#clearing = this.#channel.clear();
+			this.#clearing = this.#takeDown() ?? this.#clearing;
 			this.#channel = new StageImageChannel(stageKey(run.runId));
+			this.#encodedKey = undefined;
 		}
 		if (integration !== undefined) this.#integration = integration;
 		this.#timeline.observe(run, phase, now, this.#integration, directorEditing);
@@ -829,43 +878,70 @@ class LiveRunWidget {
 			dark: isDark(theme),
 		};
 		const status = this.#statusRow(columns, theme, snapshot.lanes.some(lane => lane.agent !== undefined));
-		const tier = this.#stageTier(theme, images);
-		const image = tier === "t1" && images !== undefined ? this.#imageRows(snapshot, columns, options, images, now) : undefined;
+		const terminal = stageTerminal();
+		const tier = this.#stageTier(terminal, theme, images);
+		const image = tier === "t1" && images !== undefined ? this.#imageRows(snapshot, columns, options, images, now, terminal) : undefined;
 		if (image !== undefined) return [status, ...image];
 		return [status, ...laneViewFrame(snapshot, columns, this.#animTime, options, tier === "t3" ? "t3" : "t2")];
 	}
 
-	/** The tier the stage draws in now: the terminal's (B0), never T1 without the host's images or past the budget. */
-	#stageTier(theme: Theme, images: PaintImages | undefined): StageDrawTier {
-		const terminal = stageTerminal();
+	/** The tier the stage draws in now: the terminal's (`selectStageTier`), never T1 without the host's images or past the budget. */
+	#stageTier(terminal: StageTerminal | undefined, theme: Theme, images: PaintImages | undefined): StageDrawTier {
 		if (terminal === undefined) return "t3";
 		const tier = selectStageTier({ ...terminal, truecolor: terminal.truecolor && depthOf(theme) === "truecolor" }, this.#motion);
 		return tier === "t1" && (images === undefined || this.#channel.demoted) ? "t2" : tier;
 	}
 
 	/**
-	 * The lane view with the stage as an image: the picture rows (placements step the cursor over the stage), the
+	 * The lane view with the stage as an image: the picture rows (placements step the cursor over the picture), the
 	 * phrase row, and the graph beside them. Undefined when there is no stage or the host shows no picture: the caller
-	 * draws T2 then. A still picture (motion off) is encoded again only when the record changes.
+	 * draws T2 then.
+	 *
+	 * Image rows that measure 0 cells (direct placements, iTerm2, SIXEL: everything but kitty's placeholder cells) are
+	 * laid out one column short of the terminal: the host ends such a row with an erase that clears the cell the cursor
+	 * rests on, and that cell must be a spare one (`joinStageRows`).
+	 *
+	 * The picture is never stale: a still one (motion off) is encoded again exactly when its size, look or the record
+	 * (the timeline's revision) changed; a moving one whose frame the pace held back while one of them changed gets one
+	 * trailing paint.
 	 */
-	#imageRows(snapshot: LaneSnapshot, columns: number, options: LaneFrameOptions, images: PaintImages, now: number): readonly string[] | undefined {
-		const parts = laneViewParts(snapshot, columns, this.#animTime, options);
+	#imageRows(
+		snapshot: LaneSnapshot,
+		columns: number,
+		options: LaneFrameOptions,
+		images: PaintImages,
+		now: number,
+		terminal: StageTerminal | undefined,
+	): readonly string[] | undefined {
+		const placeholders = terminal?.images === "kitty" && terminal.placeholders && !this.#zeroWidth;
+		const parts = laneViewParts(snapshot, placeholders ? columns : columns - 1, this.#animTime, options);
 		if (parts === undefined) return undefined;
 		const pictureRows = parts.rows - 1;
-		const still = options.motion
-			? undefined
-			: `${parts.stageCols}x${pictureRows}|${options.dark}|${snapshot.complete}|${snapshot.phases.at(-1)?.phase}|${snapshot.lanes.map(lane => `${lane.spans.length}${lane.spans.at(-1)?.state}`).join(",")}`;
+		const want = `${parts.stageCols}x${pictureRows}|${options.dark}|${this.#timeline.revision}`;
+		const encoded = this.#channel.frames;
 		const source = this.#channel.frame(now, laneTickMs(), () => {
 			const picture = stagePicture(snapshot, parts.stageCols, pictureRows, this.#animTime, options, "t1");
 			return { w: picture.w, h: picture.h, rgb: picture.rgb, dark: options.dark, laneColours: stageLaneColours(snapshot, options.dark) };
-		}, still);
+		}, options.motion ? undefined : want);
 		if (source === undefined) return undefined;
+		if (this.#channel.frames !== encoded) this.#encodedKey = want;
+		else if (want !== this.#encodedKey) this.#trailingPaint();
 		const phrase = stagePhrase(snapshot, parts.stageCols, pictureRows, options.motion);
 		const got = images.rows(source, { maxColumns: parts.stageCols, maxRows: pictureRows, fallback: phrase });
 		if (got.state === "fallback") return undefined;
-		this.#imageBox = { columns: parts.stageCols, rows: pictureRows };
+		const first = got.rows[0];
+		if (placeholders && got.state === "image" && first !== undefined && visibleWidth(first) === 0) {
+			// The host places directly after all: lay the view out again with the spare column, from now on.
+			this.#zeroWidth = true;
+			return this.#imageRows(snapshot, columns, options, images, now, terminal);
+		}
+		this.#pictured = true;
+		// Rows reserved for a picture the host is not ready to draw measure 0 cells too, with nothing on screen to step
+		// over: beside placeholder cells they are plain blank text.
+		const blank = placeholders && got.state === "pending";
+		if (!blank) this.#imageBox = { columns: parts.stageCols, rows: pictureRows };
 		return joinStageRows(
-			got,
+			blank ? { rows: [], columns: 0 } : got,
 			parts.stageCols,
 			pictureRows,
 			phraseRow(phrase, parts.stageCols, options.dark, options.colour),
@@ -874,6 +950,24 @@ class LiveRunWidget {
 			visibleWidth,
 			this.#channel.frames % 2 === 1,
 		);
+	}
+
+	/** Asks once for a paint after the picture's interval, so a record change the pace held back is drawn. */
+	#trailingPaint(): void {
+		if (this.#trailing !== undefined) return;
+		const trailing = setTimeout(() => {
+			if (this.#trailing !== trailing) return;
+			this.#trailing = undefined;
+			this.#requestRender();
+		}, laneTickMs() * this.#channel.stretch);
+		trailing.unref?.();
+		this.#trailing = trailing;
+	}
+
+	#stopTrailing(): void {
+		if (this.#trailing === undefined) return;
+		clearTimeout(this.#trailing);
+		this.#trailing = undefined;
 	}
 
 	/**

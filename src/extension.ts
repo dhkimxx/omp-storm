@@ -58,7 +58,7 @@ import {
 	startsService,
 	WORKER_SERVICE_REASON,
 } from "./policy/director-exec.ts";
-import { approvedEntries, checkChildModelAgainst, modelMismatchNotice, probeCredentialsDetailed, selectorOf, teamSelectors, withinDeadline, type ChildCheck } from "./policy/model-check.ts";
+import { approvedEntries, checkChildModelAgainst, modelMismatchNotice, modelStopUserNotice, probeCredentialsDetailed, selectorOf, teamSelectors, withinDeadline, type ChildCheck } from "./policy/model-check.ts";
 import { docPromptFor } from "./policy/docs.ts";
 import { agentAddress } from "./policy/agent-address.ts";
 import { agentControlTarget, deliveredFollowUp, deliveryOutcome, deliveryWokeTurn, followUpAgent, followUpFailureNote, followUpProgress, followUpTarget } from "./policy/followup.ts";
@@ -140,15 +140,23 @@ import { bindLedgerChild, anyLedgerRun, getLedgerRun, ledgerRunForChild, ledgerR
 import { mayMakeSideCalls, settleSideSpend } from "./runtime/side-spend.ts";
 import {
 	admitUserTurn,
+	endedWithoutAnswer,
+	endUserTurn,
 	isUserStop,
-	registerUserTurnAdmitter,
+	registerUserTurnDirector,
+	unregisterUserTurnDirector,
+	USER_TURN_LATE,
 	USER_TURN_NO_RUN,
 	USER_TURN_NOT_APPROVED,
+	USER_TURN_UNCHECKED,
 	userOriginInputs,
 	userStopDirectorNotice,
 	userTurnDirectorNotice,
+	userTurnOverBudget,
 	userTurnReadOnly,
+	userTurnStopped,
 	type UserTurnAdmission,
+	type UserTurnEnd,
 	type UserTurnRequest,
 } from "./runtime/user-turn.ts";
 import { stopDeadRuns } from "./runtime/janitor.ts";
@@ -192,6 +200,7 @@ import type {
 	WorkerStopReason,
 } from "./types.ts";
 import { createUiPort, registerReportRenderer } from "./ui.ts";
+import { REPORT_TYPE } from "./ui/common.ts";
 import { isLiveTui, LiveStatus } from "./view/live.ts";
 import { idleAppearance, RUN_APPEARANCE, STORM_MARK, type RunPhase } from "./view/appearance.ts";
 import { boundedHandoff, runStatusText } from "./view/render.ts";
@@ -215,6 +224,7 @@ import {
 	revokeWorkerAdmissions,
 	type ChildBinding,
 	type ManagedWorkerTurnScope,
+	type WorkerAdmissionRead,
 	type WorkerAdmissionRecord,
 	type WorkerStopReading,
 } from "./worker-admission.ts";
@@ -302,6 +312,7 @@ const PLUGIN_AGENTS_DIR = fileURLToPath(new URL("../agents/", import.meta.url));
 const SHORTCUTS = [
 	{ value: "status", label: "status", description: "현황만 보기(메뉴 없음)" },
 	{ value: "models", label: "models", description: "모델 점검" },
+	{ value: "agents", label: "agents", description: "워커 목록(레인, 허브에서 보이는 이름)" },
 	{ value: "auto", label: "auto", description: "자동 위임 켜기/끄기(이 세션)" },
 	{ value: "view", label: "view", description: "레인 뷰 켜기/끄기(이 세션)" },
 	{ value: "setup", label: "setup", description: "팀 다시 설정" },
@@ -392,6 +403,13 @@ function authorityKey(artifacts: string | undefined, agentId: string): string {
  * the sessions of this thread.
  */
 const stoppedChildren = sharedMap<string, string>("storm.extension.stoppedChildren");
+/**
+ * Workers whose request ran on a model or effort the team did not approve, by authority key, with what that request ran
+ * on (`<admission attempt>\0<observed>`). Unlike `stoppedChildren` this is about the request, not the worker: every request
+ * is still checked and one that fails is aborted, but the first request that passes ends the stop (the user switched back
+ * in the hub). The value keeps the director from being told twice about the same attempt on the same value.
+ */
+const modelStops = sharedMap<string, string>("storm.extension.modelStops");
 
 /** The reasoning level a child reports, in the team's own scale; "off" is below every approved effort, unknown levels are unread. */
 function observedEffort(level: unknown): string | undefined {
@@ -1333,6 +1351,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		const artifacts = artifactsOf(ctx);
 		const workerKey = authorityKey(artifacts, ctx.agent.id);
 		const inMemory = agentAuthorities.get(workerKey);
+		const stagedBefore = hubReopens.get(workerKey);
 		try {
 			const resolved = await resolveWorkerAdmission({
 				agentDir: workerAdmissionAgentDir(),
@@ -1342,6 +1361,12 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				childSessionId: closeoutSessionId(ctx),
 				childCwd: ctx.cwd,
 			});
+			// A legacy hub preflight may have persisted a new record but not yet admitted the turn. A late or failed
+			// cleanup must not make that staged record usable, even if the store is still readable.
+			const staged = hubReopens.get(workerKey) ?? stagedBefore;
+			if (staged !== undefined && (resolved.kind !== "authorized" || resolved.record.runId === staged.prior.runId)) {
+				return { kind: "denied", reason: "직접 지시의 새 쓰기 권한이 승인되지 않았습니다." };
+			}
 			if (resolved.kind === "authorized") {
 				const authority = authorityFromAdmission(resolved.record, resolved.checkout);
 				agentAuthorities.set(workerKey, authority);
@@ -1583,6 +1608,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		hold?: string;
 		/** The live approval for this agent's role: read now, never the run's starting list. A failed read names its cause. */
 		approved: () => Promise<{ ok: true; entries: ReadonlyArray<{ selector: string; effort?: Effort }> } | { ok: false; reason: string }>;
+		hub?: { prior: WorkerAdmissionRecord; blocked: () => string | undefined; writing: () => void };
 		previous?: Pick<WorkerAdmissionRecord, "key" | "attempt">;
 	}): Promise<{ ok: true; record: WorkerAdmissionRecord } | { ok: false; reason: string }> => {
 		return serialized(admissionKey(input.run.runId, input.childId), async () => {
@@ -1594,6 +1620,11 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			});
 			if (read.kind === "invalid") {
 				return { ok: false as const, reason: "이 워커의 실행 기록을 읽지 못해 후속 작업의 모델 승인을 확인할 수 없습니다. 실행 상태를 확인한 뒤 다시 보내세요." };
+			}
+			if (input.hub !== undefined && (read.kind !== "record" || read.key !== input.hub.prior.key ||
+				read.record.attempt !== input.hub.prior.attempt || read.record.runId !== input.run.runId || read.record.stop !== undefined ||
+				(read.record.endedAt === undefined && read.record.revokedAt === undefined))) {
+				return { ok: false as const, reason: "직접 지시를 확인하는 사이 워커의 승인 기록이 바뀌었습니다. 다시 지시하세요." };
 			}
 			if (input.previous !== undefined && (read.kind !== "record" || read.key !== input.previous.key ||
 				read.record.attempt !== input.previous.attempt || read.record.runId !== input.run.runId ||
@@ -1625,6 +1656,11 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			}
 			const lane = frozen === undefined ? input.lane?.name : frozen.lane;
 			const hold = frozen === undefined ? input.hold : frozen.hold;
+			if (input.hub !== undefined) {
+				const blocked = input.hub.blocked();
+				if (blocked !== undefined) return { ok: false as const, reason: blocked };
+				input.hub.writing();
+			}
 			const saved = await persistWorkerAdmission({
 				agentDir: workerAdmissionAgentDir(),
 				artifactRoot: input.artifacts,
@@ -1642,7 +1678,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				approved: approved.entries.map(entry => ({ selector: entry.selector, ...(entry.effort === undefined ? {} : { effort: entry.effort }) })),
 				...(frozen === undefined ? {} : { replaceEnded: frozen }),
 			});
-			admittedChildren.set(`${input.run.runId}\u0000${input.childId}`, true);
+			// The hub caller rechecks the run before recording a successful admission; a late write must not restore its state.
+			if (input.hub === undefined) admittedChildren.set(`${input.run.runId}\u0000${input.childId}`, true);
 			return { ok: true as const, record: saved.record };
 		});
 	};
@@ -1737,6 +1774,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				for (const key of admittedChildren.keys()) if (key.startsWith(`${ended}\0`)) admittedChildren.delete(key);
 				for (const [key, baseline] of reviewerBaselines) if (baseline.runId === ended) reviewerBaselines.delete(key);
 				endRevokes.delete(ended);
+				dropUserTurns(ended);
 			}
 			if (integrationClosing) disposeIntegration();
 			liveStatus.clear();
@@ -1796,6 +1834,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				return runs.settleAttempt(input);
 			},
 			discard: input => runs.discardAttempt(input),
+			close: input => runs.closeUndeliveredAttempt(input),
 			// A delivery no dispatch of this run was waiting for (a woken worker, a lane without declared results): kept in the
 			// record and told to the director in one line; it is never a result row and never acceptance.
 			unplanned: input => runs.noteUnplannedDelivery(input),
@@ -1812,18 +1851,45 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	// The revoke runs in the child's persist queue, after the end was noticed. A placement that ended another worker's
 	// reservation must not answer before that revoke has landed, or the worker it ended still holds authority beside the
 	// writer it just admitted (R-final N4): `settleEndRevokes` is what every placement awaits before it passes.
-	const endRevokes = new Map<string, { pending: Set<Promise<void>>; failed: ReservationEnd[] }>();
-	const revokeEnd = (end: ReservationEnd): Promise<boolean> =>
+	/** A hub rollback names the exact attempt, or proves what landed if persistence threw after publication. */
+	type HubReopen = { artifacts: string | undefined; parentId: string; prior: WorkerAdmissionRecord };
+	type EndRevoke = ReservationEnd & { attempt?: string; hub?: HubReopen };
+	const hubReopens = sharedMap<string, HubReopen>("storm.extension.hubReopens");
+	const endRevokes = new Map<string, { pending: Set<Promise<void>>; failed: EndRevoke[]; settling?: Promise<string | undefined> }>();
+	const revokeEnd = (end: EndRevoke): Promise<boolean> =>
 		serialized(admissionKey(end.runId, end.agentId), async () => {
 			try {
-				await revokeWorkerAdmissions(workerAdmissionAgentDir(), { runId: end.runId, childId: end.agentId, createdBefore: end.at });
+				const agentDir = workerAdmissionAgentDir();
+				const hub = end.hub;
+				if (hub === undefined) {
+					await revokeWorkerAdmissions(agentDir, { runId: end.runId, childId: end.agentId, createdBefore: end.at });
+					return true;
+				}
+				const reading = { agentDir, artifactRoot: hub.artifacts, parentId: hub.parentId, childId: end.agentId };
+				const staged = (read: WorkerAdmissionRead): read is Extract<WorkerAdmissionRead, { kind: "record" }> =>
+					read.kind === "record" && read.key === hub.prior.key && read.record.runId === end.runId &&
+					(end.attempt === undefined ? read.record.attempt !== hub.prior.attempt : read.record.attempt === end.attempt);
+				if (end.attempt !== undefined) {
+					await revokeWorkerAdmissions(agentDir, { key: hub.prior.key, runId: end.runId, attempt: end.attempt });
+				} else {
+					const read = await readWorkerAdmission(reading);
+					if (read.kind === "invalid") return false;
+					if (staged(read) && read.record.revokedAt === undefined) {
+						end.attempt = read.record.attempt;
+						await revokeWorkerAdmissions(agentDir, { key: read.key, runId: end.runId, attempt: end.attempt });
+					}
+				}
+				const read = await readWorkerAdmission(reading);
+				if (read.kind === "invalid" || (staged(read) && read.record.revokedAt === undefined)) return false;
+				const key = authorityKey(hub.artifacts, end.agentId);
+				if (hubReopens.get(key) === hub) hubReopens.delete(key);
 				return true;
 			} catch {
 				return false;
 			}
 		});
-	onLaneReservationEnd(end => {
-		if (runs.runId() !== end.runId) return;
+	/** Starts one end's revoke and keeps it where `settleEndRevokes` waits for it and tries a failed one again. */
+	const trackEndRevoke = (end: EndRevoke): Promise<void> => {
 		let entry = endRevokes.get(end.runId);
 		if (entry === undefined) {
 			entry = { pending: new Set(), failed: [] };
@@ -1838,6 +1904,11 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				own.pending.delete(task);
 			});
 		own.pending.add(task);
+		return task;
+	};
+	onLaneReservationEnd(end => {
+		if (runs.runId() !== end.runId) return;
+		void trackEndRevoke(end);
 	});
 	/**
 	 * Waits until every revoke the run's lane table asked for has landed, and tries again once for one that failed. Undefined
@@ -1847,11 +1918,18 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	const settleEndRevokes = async (runId: string): Promise<string | undefined> => {
 		const entry = endRevokes.get(runId);
 		if (entry === undefined) return undefined;
-		while (entry.pending.size > 0) await Promise.allSettled([...entry.pending]);
-		for (const end of entry.failed.splice(0)) if (!(await revokeEnd(end))) entry.failed.push(end);
-		if (entry.failed.length === 0) return undefined;
-		const who = [...new Set(entry.failed.map(end => end.agentId))].join(", ");
-		return `[storm:revoke] 끝난 워커(${who})의 쓰기 권한을 거두지 못해 그 워커가 아직 쓸 수 있을 수 있어, 쓰는 작업을 새로 시작하지 않았습니다. 권한 기록 저장소를 쓸 수 있게 된 뒤 같은 호출을 다시 보내세요. 계속 실패하면 사용자에게 알리세요.`;
+		if (entry.settling !== undefined) return entry.settling;
+		entry.settling = (async () => {
+			while (entry.pending.size > 0) await Promise.allSettled([...entry.pending]);
+			for (const end of entry.failed.splice(0)) void trackEndRevoke(end);
+			while (entry.pending.size > 0) await Promise.allSettled([...entry.pending]);
+			if (entry.failed.length === 0) return undefined;
+			const who = [...new Set(entry.failed.map(end => end.agentId))].join(", ");
+			return `[storm:revoke] 끝난 워커(${who})의 쓰기 권한을 거두지 못해 그 워커가 아직 쓸 수 있을 수 있어, 쓰는 작업을 새로 시작하지 않았습니다. 권한 기록 저장소를 쓸 수 있게 된 뒤 같은 호출을 다시 보내세요. 계속 실패하면 사용자에게 알리세요.`;
+		})().finally(() => {
+			delete entry.settling;
+		});
+		return entry.settling;
 	};
 
 	/**
@@ -1975,6 +2053,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				const scope = agentScope(ctx);
 				return scope === undefined ? [] : listAgents({ ancestorId: ctx.agent.id, scope });
 			},
+			hasHub: ctx.mode === "tui" && ctx.hasUI,
 			ompSettings,
 			newerVersion,
 			// The HOST's transcript/artifact store; Storm's own session store is ProjectState.sessionDir.
@@ -2124,6 +2203,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			// omp plan mode: `storm plan` only previews (O4); every start path keeps refusing on its own.
 			planMode: () => planModeOn(ctx),
 			preflight: state => gatherPreflight(state, preflightHost(ctx)),
+			// The facts the spawn's isolation gate reads at dispatch, so the preview asks that gate the same question.
+			isolation: () => isolationAtDispatch(),
 			auto: () => autoSnapshot(sessionId),
 			integration: {
 				candidates: async (input, callSignal) => {
@@ -3192,7 +3273,11 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				const older = [...directorHolds].filter(([id, hold]) => hold.seen && !own.has(id)).map(([id]) => id);
 				// A table entry this handler never heard of (a restart of the handler's state) is older than this message too.
 				const unknown = (runs.runLanes()?.directorCalls() ?? []).filter(id => !directorHolds.has(id) && !own.has(id));
-				releaseDirectorHolds([...older, ...unknown]);
+				const released = [...older, ...unknown];
+				releaseDirectorHolds(released);
+				// The director's edit no longer holds the tree: the live view stops showing it now, not at the next record change.
+				const active = released.length === 0 ? undefined : runs.active();
+				if (active) showRunStatus(ctx, active, runs.phase());
 			}
 			for (const id of own) {
 				const hold = directorHolds.get(id);
@@ -3267,7 +3352,12 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	const noteChildTurnStart = (ctx: ExtensionContext, ledger: LedgerRun | undefined = childLedger(ctx)): void => {
 		if (ledger === undefined) return;
 		const { id, name, parentId } = ctx.agent;
+		// Which lane the hub's `<run>-lane-N` row is: the run's spawn for this handle, else the grant a follow-up opened for it.
+		const spawn = runSpawns(ledger.runId).findLast(item => item.spawnKey === id && item.outcome !== "blocked");
+		const grant = agentAuthorities.get(authorityKey(artifactsOf(ctx), id));
+		const lane = spawn !== undefined ? (spawn.lane ?? null) : grant?.runId === ledger.runId ? (grant.lane ?? null) : undefined;
 		noteAgentStart({
+			...(lane === undefined ? {} : { lane }),
 			id,
 			name,
 			...(parentId ? { parentId } : {}),
@@ -3453,25 +3543,34 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		}
 	};
 	/**
-	 * Stops a worker whose own instance has no run in this thread's shared state. The cause is established positively: off
-	 * the host's main thread it is a pooled thread (D5); on the main thread it is another build or lost state (D7). Its
-	 * first request never reaches the provider. When its own admission names the run, the reason is written there at the
-	 * attempt being withdrawn; the director's thread writes the sentence. The write is started, not awaited, so the
-	 * permission path never waits on disk; a lost write leaves the worker stopped all the same (fail closed).
+	 * What stopping a worker whose own instance has no run in this thread's shared state would set, or nothing when it is
+	 * left to run. The cause is established positively: off the host's main thread it is a pooled thread (D5); on the main
+	 * thread it is another build or lost state (D7). Deciding changes nothing (`stopDetachedChild` acts on it).
 	 */
-	const stopDetachedChild = (ctx: ExtensionContext, binding: ChildBinding): void => {
+	const detachedStop = (ctx: ExtensionContext, binding: ChildBinding): { notice: string; reason?: WorkerStopReason } | undefined => {
 		// A worker whose run has already withdrawn its authority (its record carries `revokedAt`) and that is now woken
 		// on the director's thread is ordinary work: its writes still fail closed on that revoked record, and there is no
 		// live run whose state it could have lost. Stopping it would abort a turn the host legitimately started.
-		if (binding.kind === "bound" && binding.revokedAt !== undefined && threadPolicy.onHostMainThread()) return;
-		const key = authorityKey(artifactsOf(ctx), ctx.agent.id);
+		if (binding.kind === "bound" && binding.revokedAt !== undefined && threadPolicy.onHostMainThread()) return undefined;
 		if (binding.kind === "bound") {
 			const reason: WorkerStopReason = threadPolicy.onHostMainThread() ? "state-not-shared" : "pooled-thread";
-			stoppedChildren.set(key, threadPolicy.workerStopNotice(ctx.agent.name, reason));
-			void recordWorkerStop(workerAdmissionAgentDir(), { key: binding.key, runId: binding.runId, childId: ctx.agent.id, attempt: binding.attempt, reason });
-		} else {
-			const reason = binding.kind === "unknown" ? binding.reason : "실행 기록이 없습니다";
-			stoppedChildren.set(key, `[storm:model-mismatch] 이 워커가 어느 실행에 속하는지 확인하지 못해 실제 모델을 검사할 수 없었고, 그래서 멈췄습니다(${reason}). 지금까지의 결과를 감독에게 보고하세요.`);
+			return { notice: threadPolicy.workerStopNotice(ctx.agent.name, reason), reason };
+		}
+		const reason = binding.kind === "unknown" ? binding.reason : "실행 기록이 없습니다";
+		return { notice: `[storm:model-mismatch] 이 워커가 어느 실행에 속하는지 확인하지 못해 실제 모델을 검사할 수 없었고, 그래서 멈췄습니다(${reason}). 지금까지의 결과를 감독에게 보고하세요.` };
+	};
+	/**
+	 * Stops a worker `detachedStop` says to stop. Its first request never reaches the provider. When its own admission
+	 * names the run, the reason is written there at the attempt being withdrawn; the director's thread writes the
+	 * sentence. The write is started, not awaited, so the permission path never waits on disk; a lost write leaves the
+	 * worker stopped all the same (fail closed).
+	 */
+	const stopDetachedChild = (ctx: ExtensionContext, binding: ChildBinding): void => {
+		const stop = detachedStop(ctx, binding);
+		if (stop === undefined) return;
+		stoppedChildren.set(authorityKey(artifactsOf(ctx), ctx.agent.id), stop.notice);
+		if (binding.kind === "bound" && stop.reason !== undefined) {
+			void recordWorkerStop(workerAdmissionAgentDir(), { key: binding.key, runId: binding.runId, childId: ctx.agent.id, attempt: binding.attempt, reason: stop.reason });
 		}
 		ctx.abort();
 	};
@@ -3508,9 +3607,24 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		}
 	};
 
-	/** Stops a managed child: its later calls are refused, the director is told, its persisted authority ends, and its request is aborted. */
-	const stopChild = (ctx: ExtensionContext, ledger: LedgerRun, key: string, notice: string, ran?: RanModel, attempt?: string): void => {
-		stoppedChildren.set(key, notice);
+	/**
+	 * What the worker's own view (the worker the user focused in omp's hub) shows the user. On the pinned host a sub-agent's
+	 * extension context has no UI (task/executor.ts builds it with `hasUI: false`, so `notify` is dropped), so the line goes into
+	 * the worker's transcript as a Storm record its model never reads; a host that gives the worker a UI shows a warning.
+	 */
+	const tellWorkerView = (ctx: ExtensionContext, text: string): void => {
+		if (ctx.hasUI) {
+			ctx.ui.notify(text, "warning");
+			return;
+		}
+		pi.sendMessage({ customType: REPORT_TYPE, content: `### Storm\n\n${text}`, display: true, excludeFromContext: true }, { triggerTurn: false });
+	};
+	/**
+	 * Stops a managed child: its later calls are refused, the director is told, its persisted authority ends, and its request is
+	 * aborted. `final` (every stop but a model or effort outside the approval) keeps it stopped for the rest of its session.
+	 */
+	const stopChild = (ctx: ExtensionContext, ledger: LedgerRun, key: string, notice: string, ran?: RanModel, attempt?: string, final = true): void => {
+		if (final) stoppedChildren.set(key, notice);
 		if (ran !== undefined) noteRunRan(ledger.runId, ctx.agent.id, ran);
 		noteRunNotice(ledger.runId, notice);
 		// A child on another thread cannot see this map: its persisted authority is revoked so its next write fails closed.
@@ -3529,13 +3643,35 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		});
 		ctx.abort();
 	};
-	pi.on("before_provider_request", async (_event, ctx) => {
-		runs.ingestPaidSpend();
-		if (ctx.agent.kind !== "sub") return undefined;
-		if (managedChild !== undefined) {
-			if (currentManagedChild(ctx) === undefined) ctx.abort();
-			return undefined; // The exact owner authorizes the final wire model and effort at each transport send.
-		}
+	/**
+	 * What the check before a worker's request finds. Finding changes nothing: the request hook acts on it, and a turn the
+	 * user starts in the hub asks it first (I2), so a turn Storm is about to stop is never admitted. `spend` is what the
+	 * run's close says, whatever else was found.
+	 */
+	type ChildRequestCheck =
+		/** Ordinary native work: not Storm's. */
+		| { kind: "unmanaged" }
+		/** Nothing stops the request. `verified` is the model check's reading when there was one to make; `binding` names the run of a worker whose ledger this thread does not hold. */
+		| { kind: "send"; spend: SpendCloseRead; ledger?: LedgerRun; binding?: ChildBinding; verified?: { ran: Omit<RanModel, "verdict">; seen: string } }
+		/** R15: the user's `stop` at the limit, or a close that cannot be read. `notice` is what the director is told (D9). */
+		| { kind: "spend"; spend: SpendCloseRead; notice: string }
+		/** Stopped earlier for the rest of its session; `notice` is that stop's own sentence. */
+		| { kind: "stopped"; spend: SpendCloseRead; notice: string }
+		/** Its own instance has no run in this thread's memory (D5, D7). */
+		| { kind: "detached"; spend: SpendCloseRead; binding: ChildBinding; notice: string }
+		/** The model check failed or could not be made. `fingerprint` is the attempt and the value it ran on. */
+		| {
+				kind: "refused";
+				spend: SpendCloseRead;
+				ledger: LedgerRun;
+				decided: Extract<ChildCheck, { ok: false }>;
+				ran: Omit<RanModel, "verdict">;
+				agent: string;
+				role?: string;
+				attempt?: string;
+				fingerprint: string;
+		  };
+	const childRequestCheck = async (ctx: ExtensionContext): Promise<ChildRequestCheck> => {
 		const key = authorityKey(artifactsOf(ctx), ctx.agent.id);
 		// R15: a request after the user's `stop` at the limit is not sent. The close is on disk, so this works on any
 		// thread; a running turn under `block-spawns` is not cut. The notice says this was the budget, not the user (D9).
@@ -3549,20 +3685,10 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			...(ledger === undefined ? {} : { runId: ledger.runId }),
 		});
 		const spendStop = spendRequestStop(spend, ctx.agent.id);
-		if (spendStop.stop) {
-			const ledger = childLedger(ctx);
-			if (ledger !== undefined) stopChild(ctx, ledger, key, spendStop.notice);
-			else {
-				stoppedChildren.set(key, spendStop.notice);
-				ctx.abort();
-			}
-			return undefined;
-		}
+		if (spendStop.stop) return { kind: "spend", spend, notice: spendStop.notice };
 		const model = ctx.model;
-		if (stoppedChildren.has(key)) {
-			ctx.abort();
-			return undefined;
-		}
+		const stopped = stoppedChildren.get(key);
+		if (stopped !== undefined) return { kind: "stopped", spend, notice: stopped };
 		if (ledger === undefined) {
 			// This thread has no run in memory: the worker is not on the director's thread. On this host that means omp placed it on
 			// a pooled thread, where the promises about what runs, what it spends and the record cannot be held. Stop it before its
@@ -3572,12 +3698,13 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			// role names is Storm's even when both its record and its run marker are gone; on a pooled thread it is
 			// stopped. On the main thread with no run it is the legacy direct spawn a user asked for, so it is not this
 			// gate's business. A user's own agent without the `storm-` name stays outside this gate (stated in docs).
-			if (binding.kind !== "unmanaged" || (ctx.agent.name.startsWith(ROLE_AGENT_PREFIX) && !threadPolicy.onHostMainThread())) {
-				stopDetachedChild(ctx, binding);
-			}
-			return undefined;
+			const stop = binding.kind !== "unmanaged" || (ctx.agent.name.startsWith(ROLE_AGENT_PREFIX) && !threadPolicy.onHostMainThread())
+				? detachedStop(ctx, binding)
+				: undefined;
+			if (stop !== undefined) return { kind: "detached", spend, binding, notice: stop.notice };
+			return binding.kind === "unmanaged" ? { kind: "unmanaged" } : { kind: "send", spend, binding };
 		}
-		if (model === undefined) return undefined;
+		if (model === undefined) return { kind: "send", spend, ledger };
 		const selector = selectorOf(model);
 		let level: unknown;
 		try {
@@ -3624,21 +3751,82 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		}
 		const decided = check ?? { ok: false as const, reason: "unchecked" as const, observed: selector, approved: [] };
 		const ran = { model: selector, ...(effort === undefined ? {} : { effort }), ...(admissionAttempt === undefined ? {} : { attempt: admissionAttempt }) };
-		if (decided.ok) {
-			const seen = `${selector}:${effort ?? ""}`;
-			if (lastRan.get(key) !== seen) {
-				lastRan.set(key, seen);
-				noteRunRan(ledger.runId, ctx.agent.id, { ...ran, verdict: "verified" });
+		if (decided.ok) return { kind: "send", spend, ledger, verified: { ran, seen: `${selector}:${effort ?? ""}` } };
+		return {
+			kind: "refused",
+			spend,
+			ledger,
+			decided,
+			ran,
+			agent,
+			...(spawn?.role === undefined ? {} : { role: spawn.role }),
+			...(admissionAttempt === undefined ? {} : { attempt: admissionAttempt }),
+			fingerprint: `${admissionAttempt ?? ""}\0${decided.observed}`,
+		};
+	};
+	pi.on("before_provider_request", async (_event, ctx) => {
+		runs.ingestPaidSpend();
+		if (ctx.agent.kind !== "sub") return undefined;
+		if (managedChild !== undefined) {
+			if (currentManagedChild(ctx) === undefined) ctx.abort();
+			return undefined; // The exact owner authorizes the final wire model and effort at each transport send.
+		}
+		const key = authorityKey(artifactsOf(ctx), ctx.agent.id);
+		// I2: the user's prompt opened this turn after the run's spend closed. None of its requests is sent. The mark ends
+		// with the turn and stops nothing else, so the user may prompt the worker again once the budget allows it.
+		if (userTurns.get(key)?.closed !== undefined) {
+			ctx.abort();
+			return undefined;
+		}
+		const found = await childRequestCheck(ctx);
+		if (found.kind === "unmanaged") return undefined;
+		if (found.kind === "spend") {
+			const ledger = childLedger(ctx);
+			if (ledger !== undefined) stopChild(ctx, ledger, key, found.notice);
+			else {
+				stoppedChildren.set(key, found.notice);
+				ctx.abort();
 			}
+			return undefined;
+		}
+		if (found.kind === "stopped") {
+			ctx.abort();
+			return undefined;
+		}
+		if (found.kind === "detached") {
+			stopDetachedChild(ctx, found.binding);
+			return undefined;
+		}
+		if (found.kind === "send") {
+			if (found.verified === undefined || found.ledger === undefined) return undefined;
+			// A request on an approved value ends an earlier model or effort stop: the worker goes on under this turn's admission.
+			modelStops.delete(key);
+			if (lastRan.get(key) !== found.verified.seen) {
+				lastRan.set(key, found.verified.seen);
+				noteRunRan(found.ledger.runId, ctx.agent.id, { ...found.verified.ran, verdict: "verified" });
+			}
+			return undefined;
+		}
+		const { ledger, decided, ran, agent, role, attempt } = found;
+		// A model or effort outside the approval is something the user can switch back in the hub: this request is not sent,
+		// and the worker is not stopped for good. The same attempt on the same value is told once, never per retried request.
+		if (decided.reason === "model" || decided.reason === "effort") {
+			if (modelStops.get(key) === found.fingerprint) {
+				ctx.abort();
+				return undefined;
+			}
+			modelStops.set(key, found.fingerprint);
+			tellWorkerView(ctx, modelStopUserNotice({ reason: decided.reason, observed: decided.observed }, role));
+			stopChild(ctx, ledger, key, modelMismatchNotice(agent, decided, role), { ...ran, verdict: "mismatch" }, attempt, false);
 			return undefined;
 		}
 		stopChild(
 			ctx,
 			ledger,
 			key,
-			modelMismatchNotice(agent, decided, spawn?.role),
+			modelMismatchNotice(agent, decided, role),
 			decided.reason === "unchecked" ? undefined : { ...ran, verdict: "mismatch" },
-			admissionAttempt,
+			attempt,
 		);
 		return undefined;
 	});
@@ -3834,8 +4022,10 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			let authority = finalAuthority ?? agentAuthorities.get(authorityKey(artifactsOf(ctx), ctx.agent.id));
 			let managed = authority !== undefined || boundRunId !== undefined;
 			let denied: string | undefined;
-			// A worker whose own request ran on a model or effort the team did not approve was stopped: it only reports.
-			if (event.toolName !== "yield" && stoppedChildren.has(authorityKey(artifactsOf(ctx), ctx.agent.id))) {
+			// A worker whose own request ran on a model or effort the team did not approve was stopped: it only reports. A model or
+			// effort stop lasts until one of its requests passes the check again.
+			const workerKey = authorityKey(artifactsOf(ctx), ctx.agent.id);
+			if (event.toolName !== "yield" && (stoppedChildren.has(workerKey) || modelStops.has(workerKey))) {
 				return {
 					block: true,
 					reason: "[storm:model-mismatch] 이 워커는 팀이 승인하지 않은 모델이나 추론 강도로 실행되어 멈췄습니다. 도구를 더 쓰지 말고 지금까지의 결과를 yield로 끝내세요.",
@@ -4733,51 +4923,142 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	/**
 	 * I2: a turn the user starts by typing to a worker focused in omp's Agent Hub (see `runtime/user-turn.ts`). The worker
 	 * sees it in its own request's new input; the director's session, which owns the run, admits it.
-	 * Per worker (authority key): the newest user message already asked about, and the read-only reason the turn's first
-	 * refused tool call says.
+	 * Per worker (authority key), for the turn in progress only (dropped at its settled end): `last`, the newest user
+	 * message already asked about; `readOnly`, the reason the turn's first refused tool call says; `closed`, the spend
+	 * refusal of a prompt that opened the turn after the close (none of the turn's requests is sent); `admitted`, a new
+	 * attempt the turn runs under, whose end the director must hear.
 	 */
-	const userTurns = new Map<string, { last: number; readOnly?: string }>();
+	interface ChildUserTurn {
+		last: number;
+		ended: AbortController;
+		readOnly?: string;
+		closed?: string;
+		admitted?: { runId: string; dispatch: string };
+	}
+	const userTurns = new Map<string, ChildUserTurn>();
+	/** Parking or replacing the worker session may give no settled agent_end. Cancel its wait and settle its dispatch. */
+	const detachHubTurn = async (ctx: ExtensionContext): Promise<void> => {
+		const key = authorityKey(artifactsOf(ctx), ctx.agent.id);
+		const turn = userTurns.get(key);
+		userTurns.delete(key);
+		turn?.ended.abort();
+		if (turn?.admitted !== undefined) {
+			const { runId, dispatch } = turn.admitted;
+			await withinDeadline(endUserTurn(runId, { childId: ctx.agent.id, dispatch, quiet: true }), CHILD_CHECK_MS);
+		}
+	};
+	/** A hub turn this run admitted whose lane dispatch is still to be closed. */
+	interface HubTurn {
+		runId: string;
+		childId: string;
+		dispatch: string;
+		ended?: true;
+		closing?: Promise<void>;
+	}
+	const hubTurns = new Map<string, HubTurn>();
+	/** The run this session offers user turns for, with the newest context it handled: one registration per run. */
+	let userTurnHost: { runId: string; ctx: ExtensionContext } | undefined;
+	let droppedUserTurnRun: string | undefined;
 	/**
-	 * The director's side. A user turn on a worker this run approved meets what a director follow-up meets: the worker's
-	 * approval record of this run (G2), the spend close (G3) and the write reservation (G1). It opens a new attempt that
-	 * the existing evaluator judges like any other; the user having asked accepts nothing. Only the session that owns
-	 * the live run registers this (G4).
+	 * Closes the dispatch a hub turn opened once the worker's turn is over (`AttemptCollector.closeUserTurn`): a delivery
+	 * the host still owes settles it as any other, and with none the controller closes it now.
 	 */
-	const userTurnAdmitter = (ctx: ExtensionContext, runId: string) => async (request: UserTurnRequest): Promise<UserTurnAdmission> => {
+	const closeHubTurn = (turn: HubTurn): Promise<void> | undefined => {
+		if (hubTurns.get(turn.dispatch) !== turn || turn.ended !== true) return;
+		if (turn.closing !== undefined) return turn.closing;
+		const jobs = userTurnHost?.runId === turn.runId ? jobsForRun(userTurnHost.ctx, turn.runId) : [];
+		turn.closing = attempts.closeUserTurn({ runId: turn.runId, spawnKey: turn.childId, dispatch: turn.dispatch, how: "ended", jobs })
+			.then(state => {
+				if (state !== "owed" && hubTurns.get(turn.dispatch) === turn) hubTurns.delete(turn.dispatch);
+			})
+			.finally(() => {
+				delete turn.closing;
+			});
+		return turn.closing;
+	};
+	/** The director's side: the worker's turn with an admitted hub turn is over. */
+	const userTurnEnded = async (runId: string, end: UserTurnEnd): Promise<void> => {
+		const turn = hubTurns.get(end.dispatch);
+		if (turn === undefined || turn.runId !== runId || turn.childId !== end.childId) return;
+		turn.ended = true;
+		runs.noteAttemptTurnEnded({ runId, dispatch: turn.dispatch });
+		// A stopped or failed turn publishes nothing (a turn that had yielded has its job in the rows): closed before the
+		// director is told the turn is over.
+		if (end.quiet) await closeHubTurn(turn);
+		// omp publishes a clean turn's answer just after agent_end. The next director context observes deliveries and
+		// checks the native job rows before closing it as undelivered; run finalization is the fallback.
+	};
+	/** The run is over: nothing is admitted for it any more, and what its hub turns left open is finalization's to close. */
+	const dropUserTurns = (runId: string): void => {
+		unregisterUserTurnDirector(runId);
+		droppedUserTurnRun = runId;
+		if (userTurnHost?.runId === runId) userTurnHost = undefined;
+		for (const [dispatch, turn] of hubTurns) if (turn.runId === runId) hubTurns.delete(dispatch);
+	};
+	/**
+	 * The director's side. A user turn on a worker this run approved meets what a director follow-up meets, in the same
+	 * order: the worker's approval record of this run (G2), the spend close (G3), the write reservation (G1) with the wait
+	 * for withdrawn authority every placement meets, the reopened record, the reviewer's baseline, the lane's new attempt.
+	 * The existing evaluator judges that attempt like any other; the user having asked accepts nothing. Only the session
+	 * that owns the live run registers this (G4).
+	 * After a write starts, every exit that is not `admitted` withdraws exactly that attempt and drops the dispatch.
+	 * If withdrawal cannot be proved, the worker and later placements fail closed.
+	 */
+	const admitHubTurn = async (host: { runId: string; ctx: ExtensionContext }, request: UserTurnRequest): Promise<UserTurnAdmission> => {
+		const { runId, ctx } = host;
 		const generation = sessionGeneration;
 		const mainId = mainSessionId(ctx);
-		const moved = (): boolean => generation !== sessionGeneration || mainSessionId(ctx) !== mainId || runs.runId() !== runId;
-		const noRun: UserTurnAdmission = { kind: "read-only", reason: USER_TURN_NO_RUN };
+		// Captured before the first await: the run is this controller's, is not ending, and no start or finish happened since.
+		const live = runs.liveCheck(ctx);
+		const noRun = { kind: "read-only", reason: USER_TURN_NO_RUN } as const;
 		const notApproved: UserTurnAdmission = { kind: "read-only", reason: USER_TURN_NOT_APPROVED };
 		const run = getLedgerRun(runId);
-		if (moved() || run === undefined || mainId !== run.sessionId) return noRun;
-		const spend = spendSendBlock(runId);
-		if (spend !== undefined) return { kind: "closed", reason: spend };
+		const artifacts = artifactsOf(ctx);
+		// Recheck scope and spend on every return from awaited work, not just before the first write.
+		const blocked = (): Extract<UserTurnAdmission, { kind: "read-only" | "closed" }> | undefined => {
+			if (userTurnHost !== host || generation !== sessionGeneration || mainSessionId(ctx) !== mainId || artifactsOf(ctx) !== artifacts ||
+				runs.runId() !== runId || getLedgerRun(runId) !== run || request.signal?.aborted === true) return noRun;
+			const spend = spendSendBlock(runId);
+			if (spend !== undefined) return { kind: "closed", reason: spend };
+			return !live().ok || run?.closing === true ? noRun : undefined;
+		};
+		if (run === undefined || mainId !== run.sessionId) return noRun;
+		let refusal = blocked();
+		if (refusal !== undefined) return refusal;
 		const lanes = runs.runLanes();
 		const config = runs.runConfig(ctx);
 		if (lanes === undefined || config === undefined) return noRun;
-		const artifacts = artifactsOf(ctx);
 		const read = await readWorkerAdmission({ agentDir: workerAdmissionAgentDir(), artifactRoot: artifacts, parentId: ctx.agent.id, childId: request.childId })
 			.catch(() => undefined);
-		if (moved()) return noRun;
+		refusal = blocked();
+		if (refusal !== undefined) return refusal;
 		// G2: only this run's own approval of this worker. A record of an earlier run, one a worker withdrew on a pooled thread
 		// (`stop`) or one without its approved models never becomes a new grant. A settled turn's record is closed (ended or
-		// revoked with its reservation) exactly as a director follow-up finds it, and reopens the same way; a worker Storm
-		// stopped for its model or spend stays stopped by its own thread's stop and the request check.
+		// revoked with its reservation) exactly as a director follow-up finds it, and reopens the same way. A worker Storm
+		// stopped, or whose request runs on a model outside this record, never asks (see `admitChildUserTurn`).
 		if (read?.kind !== "record" || read.record.runId !== runId || read.record.stop !== undefined || !read.record.approved?.length) return notApproved;
 		const record = read.record;
+		const workerKey = authorityKey(artifacts, request.childId);
+		if (hubReopens.get(workerKey)?.prior.runId === runId) {
+			return { kind: "read-only", reason: userTurnReadOnly("이 워커의 앞선 직접 지시에서 연 쓰기 권한을 아직 거두고 있습니다.") };
+		}
 		const laneName = record.lane;
 		const at = laneName === undefined ? {} : { lane: laneName };
-		const lane = laneName === undefined ? undefined : run.plan?.lanes.find(candidate => candidate.name === laneName);
+		const plan = run.plan;
+		const lane = laneName === undefined ? undefined : plan?.lanes.find(candidate => candidate.name === laneName);
 		if (laneName !== undefined && lane === undefined) return { kind: "read-only", reason: USER_TURN_NOT_APPROVED, ...at };
-		const counted = (kind: "admitted" | "joined"): UserTurnAdmission => {
+		// One line per fact: a line the director has not read yet is not queued a second time.
+		const line = userTurnDirectorNotice(laneName, request.childId);
+		const counted = (kind: "admitted" | "joined", dispatch?: string): UserTurnAdmission => {
 			noteAgentUserTurn(request.childId, run.sessionDir);
-			noteRunNotice(runId, userTurnDirectorNotice(laneName, request.childId));
-			return { kind, ...at };
+			noteRunNotice(runId, line, true);
+			return kind === "admitted"
+				? { kind, ...at, ...(dispatch === undefined ? {} : { dispatch }) }
+				: { kind, ...at };
 		};
 		// The director hears of a turn of its worker it could not admit too: the turn's answer still reaches it.
 		const readOnly = (cause: string): UserTurnAdmission => {
-			noteRunNotice(runId, userTurnDirectorNotice(laneName, request.childId));
+			noteRunNotice(runId, line, true);
 			return { kind: "read-only", reason: userTurnReadOnly(cause), ...at };
 		};
 		// The user wrote into a turn whose attempt is still open: that attempt keeps its authority and reservation.
@@ -4789,11 +5070,14 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		const needsWrite = policy.kind === "unknown" || policy.kind === "paths" || (policy.kind === "read" && policy.shell === true);
 		if (needsWrite) {
 			const writable = await runs.ensureWrite(ctx);
+			refusal = blocked();
+			if (refusal !== undefined) return refusal;
 			if (!writable.ok) return readOnly(writable.reason);
-			if (moved()) return noRun;
 		}
-		const readiness = await readinessFor(run.plan);
-		if (moved()) return noRun;
+		const readiness = await readinessFor(plan);
+		refusal = blocked();
+		if (refusal !== undefined) return refusal;
+		if (run.plan !== plan) return noRun;
 		const agents = listAgents({ runId, scope: run.sessionDir });
 		const role = agents.find(agent => agent.id === request.childId)?.role;
 		const nativeLimit = liveTaskMaxConcurrency();
@@ -4812,7 +5096,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			policy,
 			...(policy.kind === "paths" ? { canonicalFiles: policy.paths } : {}),
 			auto: autoOf(ctx)?.enabled === true,
-			...(run.plan === undefined ? {} : { plan: run.plan }),
+			...(plan === undefined ? {} : { plan }),
 			config,
 			...(nativeLimit === undefined ? {} : { maxConcurrency: nativeLimit }),
 			isolated: config.isolation === "isolated",
@@ -4824,49 +5108,154 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		// G1: another lane holds the place (or the run cannot order the write now). The turn only reads, and its first refused
 		// write says who holds the place, in the gate's own words.
 		if (!gate.ok) return readOnly(gate.reason);
-		const reopened = await reopenChildAdmission({
-			ctx, run, artifacts, childId: request.childId, authority,
-			// The record above holds this run's approved models; nothing is rebuilt from the team file for a user turn.
-			approved: async () => ({ ok: false as const, reason: USER_TURN_NOT_APPROVED }),
-			...(lane === undefined ? {} : { lane }), ...(gate.hold === undefined ? {} : { hold: gate.hold }),
-		}).catch((error: unknown) => ({ ok: false as const, reason: error instanceof Error && error.message !== "" ? error.message : USER_TURN_NOT_APPROVED }));
-		if (!reopened.ok) {
-			lanes.finishFollowUp(gate.token, false);
-			return readOnly(reopened.reason);
-		}
-		if (request.childName === approvedReviewer(config)) {
-			const key = reviewerBaselineKey(artifacts, request.childId);
-			const cwd = childWorkTrees.get(key);
-			if (cwd !== undefined) await recordReviewerBaseline(exec, artifacts, request.childId, run, cwd);
-			else reviewerBaselines.delete(key);
-		}
-		// A new attempt of the lane: its pre-write baseline is taken before the turn's first request, and its delivery is
-		// judged against the lane's results like a director follow-up's.
-		if (lane !== undefined) {
-			const prepared = await attempts.admitFollowUp({
-				runId,
-				parentId: ctx.agent.id,
-				spawnKey: request.childId,
-				lane,
-				artifactMode: lane.isolationReason !== undefined || config.isolation === "isolated" ? "isolated" : "shared",
-				startedAt: Date.now(),
+		// Once the record write starts, no placement may pass the pending revoke check until the grant commits or its
+		// rollback is tracked. This also covers a reservation that disappears while the host aborts the worker.
+		const hub = { artifacts, parentId: ctx.agent.id, prior: record };
+		const entry = endRevokes.get(runId) ?? { pending: new Set<Promise<void>>(), failed: [] };
+		endRevokes.set(runId, entry);
+		const staging = Promise.withResolvers<void>();
+		let dispatch: string | undefined;
+		let attempt: string | undefined;
+		let committed = false;
+		let reviewerSnapshot: ReviewerBaseline | undefined;
+		const forfeited = (): typeof refusal =>
+			blocked() ?? (runs.runLanes() === lanes && run.plan === plan && lanes.followUpHeld(gate.token) ? undefined : noRun);
+		try {
+			const unsettled = await settleEndRevokes(runId);
+			refusal = forfeited();
+			if (refusal !== undefined) return refusal;
+			if (unsettled !== undefined) return readOnly(unsettled);
+			const reopened = await reopenChildAdmission({
+				ctx, run, artifacts, childId: request.childId, authority,
+				// Never rebuild this worker's approved model snapshot from the current team file.
+				approved: async () => ({ ok: false as const, reason: USER_TURN_NOT_APPROVED }),
+				...(lane === undefined ? {} : { lane }), ...(gate.hold === undefined ? {} : { hold: gate.hold }),
+				hub: {
+					prior: record,
+					blocked: () => forfeited()?.reason ?? (hubReopens.get(workerKey)?.prior.runId === runId ? USER_TURN_NOT_APPROVED : undefined),
+					writing: () => {
+						hubReopens.set(workerKey, hub);
+						entry.pending.add(staging.promise);
+					},
+				},
 			});
-			if (!prepared.ok) {
-				lanes.finishFollowUp(gate.token, false);
-				return readOnly(prepared.reason);
+			if (reopened.ok) attempt = reopened.record.attempt;
+			refusal = forfeited();
+			if (refusal !== undefined) return refusal;
+			if (!reopened.ok) return readOnly(reopened.reason);
+			if (request.childName === approvedReviewer(config)) {
+				const key = reviewerBaselineKey(artifacts, request.childId);
+				const cwd = childWorkTrees.get(key);
+				if (cwd !== undefined) {
+					await recordReviewerBaseline(exec, artifacts, request.childId, run, cwd);
+					reviewerSnapshot = reviewerBaselines.get(key);
+				} else reviewerBaselines.delete(key);
+				refusal = forfeited();
+				if (refusal !== undefined) return refusal;
+			}
+			if (lane !== undefined) {
+				// Settle an earlier clean end before a new attempt replaces it.
+				for (const earlier of hubTurns.values()) {
+					if (earlier.childId !== request.childId || earlier.runId !== runId || earlier.ended !== true) continue;
+					await closeHubTurn(earlier);
+					refusal = forfeited();
+					if (refusal !== undefined) return refusal;
+				}
+				const prepared = await attempts.admitFollowUp({
+					runId, parentId: ctx.agent.id, spawnKey: request.childId, lane,
+					artifactMode: lane.isolationReason !== undefined || config.isolation === "isolated" ? "isolated" : "shared",
+					startedAt: Date.now(),
+				});
+				if (prepared.ok) dispatch = prepared.dispatch;
+				refusal = forfeited();
+				if (refusal !== undefined) return refusal;
+				if (!prepared.ok) return readOnly(prepared.reason);
+			}
+			lanes.finishFollowUp(gate.token, true);
+			lanes.agentStarted(request.childId);
+			admittedChildren.set(`${runId}\u0000${request.childId}`, true);
+			if (dispatch !== undefined) hubTurns.set(dispatch, { runId, childId: request.childId, dispatch });
+			hubReopens.delete(workerKey);
+			committed = true;
+			return counted("admitted", dispatch);
+		} catch {
+			return forfeited() ?? readOnly("쓰기 자리를 여는 중 오류가 나서 열지 않았습니다.");
+		} finally {
+			try {
+				if (!committed && hubReopens.get(workerKey) === hub) {
+					const end: EndRevoke = {
+						runId, agentId: request.childId, reason: "follow-up-failed", at: Date.now(), hub,
+						...at, ...(attempt === undefined ? {} : { attempt }),
+					};
+					// Register the exact rollback before dropping the staging fence or releasing the token. A failed
+					// revoke stays in the run's placement check, and the worker's own tools deny the staged record.
+					const revoking = runs.runId() === runId ? trackEndRevoke(end) : revokeEnd(end).then(done => done || revokeEnd(end));
+					entry.pending.delete(staging.promise);
+					staging.resolve();
+					await revoking;
+				}
+			} finally {
+				entry.pending.delete(staging.promise);
+				staging.resolve();
+				if (!committed) {
+					try {
+						if (reviewerSnapshot !== undefined) {
+							const key = reviewerBaselineKey(artifacts, request.childId);
+							if (reviewerBaselines.get(key) === reviewerSnapshot) reviewerBaselines.delete(key);
+						}
+						if (dispatch !== undefined) await attempts.closeUserTurn({ runId, spawnKey: request.childId, dispatch, how: "withdrawn" });
+					} catch {
+						// Withdrawal already started. A dispatch cleanup failure cannot change the refusal; finalization
+						// closes any dispatch the collector could not remove.
+					} finally {
+						lanes.finishFollowUp(gate.token, false);
+					}
+				}
 			}
 		}
-		lanes.finishFollowUp(gate.token, true);
-		// The turn is already running: the reservation is the worker's own from now on.
-		lanes.agentStarted(request.childId);
-		return counted("admitted");
 	};
-	/** The director's session offers admission for its live run, with the newest context it handled. */
+	/** The director's session offers admission for its live run, once per run; later calls only bring the newest context. */
 	const offerUserTurns = (ctx: ExtensionContext): void => {
 		const runId = runs.runId();
 		const run = getLedgerRun(runId);
-		if (runId === undefined || run === undefined || mainSessionId(ctx) !== run.sessionId) return;
-		registerUserTurnAdmitter(runId, userTurnAdmitter(ctx, runId));
+		if (runId === undefined || runId === droppedUserTurnRun || run === undefined || mainSessionId(ctx) !== run.sessionId) return;
+		if (userTurnHost?.runId === runId) {
+			userTurnHost.ctx = ctx;
+			return;
+		}
+		if (userTurnHost !== undefined) dropUserTurns(userTurnHost.runId);
+		const host = { runId, ctx };
+		userTurnHost = host;
+		registerUserTurnDirector(runId, { admit: request => admitHubTurn(host, request), ended: end => userTurnEnded(runId, end) });
+	};
+	/** Whether the worker's own attempt is open: the turn it is in was admitted and may write. A record that cannot be read is "no". */
+	const ownAttemptOpen = async (ctx: ExtensionContext): Promise<boolean> => {
+		if (hubReopens.has(authorityKey(artifactsOf(ctx), ctx.agent.id))) return false;
+		try {
+			const read = await withinDeadline(
+				readWorkerAdmission({ agentDir: workerAdmissionAgentDir(), artifactRoot: artifactsOf(ctx), parentId: ctx.agent.parentId, childId: ctx.agent.id }),
+				CHILD_CHECK_MS,
+			);
+			return read?.kind === "record" && read.record.endedAt === undefined && read.record.revokedAt === undefined;
+		} catch {
+			return false;
+		}
+	};
+	/**
+	 * G3 for a user turn: after the run's spend closed nothing is admitted or counted, and the director hears nothing.
+	 * A prompt that opened the turn on a worker whose attempt is over would start paid work: none of the turn's requests
+	 * is sent (`closed`, until the turn ends; never a latch, since the user may raise the budget). A message typed into a
+	 * turn that was already running does not cut it: under `block-spawns` a running turn finishes, and under `stop` the
+	 * ordinary close ends it. Either way the worker's view shows the reason in the director's own refusal words.
+	 */
+	const refuseUserTurnForSpend = async (ctx: ExtensionContext, turn: ChildUserTurn, opensTurn: boolean, reason: string): Promise<void> => {
+		const joined = !opensTurn || (await ownAttemptOpen(ctx));
+		if (turn.ended.signal.aborted) return;
+		if (joined) tellWorkerView(ctx, userTurnOverBudget(reason));
+		else {
+			turn.closed = reason;
+			tellWorkerView(ctx, userTurnStopped(reason));
+		}
 	};
 	/** The worker's side: a request whose new input holds a user message asks the director once per message. */
 	const admitChildUserTurn = async (ctx: ExtensionContext, messages: readonly unknown[]): Promise<void> => {
@@ -4876,32 +5265,63 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		const newest = Math.max(...stamps);
 		const seen = userTurns.get(key);
 		if (seen !== undefined && newest <= seen.last) return;
-		// Claimed before the await: a retried request of the same turn asks nothing twice.
-		userTurns.set(key, { last: newest });
-		const ledger = childLedger(ctx);
-		// Without the run in memory the worker's own record says whose it is: ordinary native work is not Storm's business,
-		// and a child of a live managed tree with no record of it has no approval to work under.
-		let runId = ledger?.runId;
-		let outcome: UserTurnAdmission | undefined;
-		if (ledger === undefined) {
-			const binding = await childBindingOf(ctx);
-			if (binding.kind === "unmanaged") return;
-			if (binding.kind === "bound") runId = binding.runId;
-			else outcome = { kind: "read-only", reason: USER_TURN_NOT_APPROVED };
+		// Claim before awaiting: a retry asks nothing twice. The same state belongs to every request of this turn.
+		const turn: ChildUserTurn = seen ?? { last: newest, ended: new AbortController() };
+		turn.last = newest;
+		if (seen === undefined) userTurns.set(key, turn);
+		// The same decision the request hook acts on, asked first: a turn Storm is about to stop is not the user's attempt.
+		// Nothing is reopened or counted for it and the director reads no line; the worker's view gets the stop's reason.
+		const found = await childRequestCheck(ctx);
+		if (turn.ended.signal.aborted) return;
+		// Ordinary native work is not Storm's business.
+		if (found.kind === "unmanaged") return;
+		if (found.spend.kind === "closed") return refuseUserTurnForSpend(ctx, turn, seen === undefined, `${SPEND_TAG} ${SPEND_SEND_REASON}`);
+		if (found.kind === "spend" || found.kind === "stopped" || found.kind === "detached") {
+			// A child of the live run with no record of it at all is told so in the user's terms; every other stop says its own sentence.
+			tellWorkerView(ctx, found.kind === "detached" && found.binding.kind !== "bound" ? USER_TURN_UNCHECKED : userTurnStopped(found.notice));
+			return;
 		}
-		outcome ??= await withinDeadline(admitUserTurn(runId, { childId: ctx.agent.id, childName: ctx.agent.name }), CHILD_CHECK_MS)
-			?? { kind: "read-only", reason: USER_TURN_NO_RUN };
-		if (outcome.kind !== "read-only") return;
-		userTurns.set(key, { last: newest, readOnly: outcome.reason });
-		if (ctx.hasUI) ctx.ui.notify(outcome.reason, "warning");
+		if (found.kind === "refused") {
+			const { decided } = found;
+			if (decided.reason === "model" || decided.reason === "effort") {
+				// The request hook tells the view itself the first time it meets this attempt on this value and is silent after
+				// (a retried request is not told twice): a new prompt on the same value gets the reason here. A standing stop
+				// alone refuses nothing; this request's own model decided.
+				if (modelStops.get(key) === found.fingerprint) tellWorkerView(ctx, modelStopUserNotice({ reason: decided.reason, observed: decided.observed }, found.role));
+			} else {
+				tellWorkerView(ctx, decided.reason === "unchecked" ? USER_TURN_UNCHECKED : userTurnStopped(modelMismatchNotice(found.agent, decided, found.role)));
+			}
+			return;
+		}
+		// The request will be sent. Without the run in memory the worker's own record says whose it is.
+		const runId = found.ledger?.runId ?? (found.binding?.kind === "bound" ? found.binding.runId : undefined);
+		const asking = new AbortController();
+		let outcome = await withinDeadline(admitUserTurn(runId, {
+			childId: ctx.agent.id, childName: ctx.agent.name, signal: AbortSignal.any([asking.signal, turn.ended.signal]),
+		}), CHILD_CHECK_MS);
+		if (outcome === undefined) {
+			// The director's side is still deciding. It reads this after each of its awaits and takes back what it opened.
+			asking.abort();
+			outcome = { kind: "read-only", reason: USER_TURN_LATE };
+		}
+		if (outcome.kind === "admitted" && outcome.dispatch !== undefined && runId !== undefined) {
+			if (turn.ended.signal.aborted) await endUserTurn(runId, { childId: ctx.agent.id, dispatch: outcome.dispatch, quiet: true });
+			else turn.admitted = { runId, dispatch: outcome.dispatch };
+		}
+		if (turn.ended.signal.aborted) return;
+		if (outcome.kind === "admitted" || outcome.kind === "joined") delete turn.readOnly;
+		if (outcome.kind === "closed") return refuseUserTurnForSpend(ctx, turn, seen === undefined, outcome.reason);
+		if (outcome.kind !== "read-only" || turn.last !== newest) return;
+		turn.readOnly = outcome.reason;
+		tellWorkerView(ctx, outcome.reason);
 	};
 	/** The first refused tool call of a read-only user turn says why the turn is read-only, then the refusal itself. */
 	const withUserTurnReason = (ctx: ExtensionContext, verdict: ToolCallEventResult): ToolCallEventResult => {
-		const key = authorityKey(artifactsOf(ctx), ctx.agent.id);
-		const turn = userTurns.get(key);
-		if (turn?.readOnly === undefined) return verdict;
-		userTurns.set(key, { last: turn.last });
-		return { ...verdict, reason: verdict.reason === undefined ? turn.readOnly : `${turn.readOnly}\n${verdict.reason}` };
+		const turn = userTurns.get(authorityKey(artifactsOf(ctx), ctx.agent.id));
+		const reason = turn?.readOnly;
+		if (turn === undefined || reason === undefined) return verdict;
+		delete turn.readOnly;
+		return { ...verdict, reason: verdict.reason === undefined ? reason : `${reason}\n${verdict.reason}` };
 	};
 
 	// A refused `task` call is not blocked: a block ends the call with `details: {}`, which omp's task view cannot draw
@@ -5027,7 +5447,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			if (event.toolName === "yield" && !event.isError) {
 				noteAgentReview(ctx.agent.id, event.input, now, ledger.sessionDir);
 				// Await the bounded snapshot before the turn can settle: the gate never reads a tree this verdict forgot.
-				if (verdictOf(event.input) !== undefined) await bindReviewerVerdict(exec, ctx, ledger, now);
+				const staged = hubReopens.get(authorityKey(artifactsOf(ctx), ctx.agent.id));
+				if (verdictOf(event.input) !== undefined && staged?.prior.runId !== ledger.runId) await bindReviewerVerdict(exec, ctx, ledger, now);
 			}
 			// The review gate reads what the team changed; a file-changing call that failed changed nothing.
 			if (!event.isError && directorFileChange(event.toolName, event.input) !== undefined) noteAgentChange(ctx.agent.id, now, ledger.sessionDir);
@@ -5104,6 +5525,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		if (!agent || targetRun === undefined) return undefined;
 		bindLedgerChild(runId, agent.id, agent.parentId ?? ctx.agent.id, artifactsOf(ctx));
 		if (progress) return undefined;
+		// The follow-up is this run's: the worker joins it first, so the per-run counters it resets never take this one away.
+		noteAgentRun(agent.id, runId, targetRun.sessionDir);
 		noteAgentFollowUp(agent.id, targetRun.sessionDir);
 		// Only a message that started a turn makes the delivery Storm asked for: the receipt says so, and where it cannot be read the
 		// recipient's state when the message went out does (an idle worker is woken; a running one has the message folded in).
@@ -5251,6 +5674,9 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			await Promise.race([Promise.allSettled(arrived), limit]);
 			clearTimeout(timer);
 		}
+		for (const turn of hubTurns.values()) {
+			if (turn.runId === runId && turn.ended === true) await closeHubTurn(turn);
+		}
 		await adoptChildStops(ctx, runId);
 		const notice = await runs.noticesForDirector();
 		const noticeMessage = notice === undefined
@@ -5282,6 +5708,18 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			if (managedChild !== undefined) return; // Native managed end owns release, not an extension lifecycle hint.
 			const ledger = childLedger(ctx);
 			const settled = !(event.willContinue || event.awaitingAsyncWork);
+			// I2: what a user turn held belongs to that turn only (its read-only reason, the spend mark, and the message already
+			// asked about: continuing after an interrupt replays the same message, and that is a new turn to ask about).
+			const childKey = authorityKey(artifactsOf(ctx), ctx.agent.id);
+			const userTurn = settled ? userTurns.get(childKey) : undefined;
+			if (settled) {
+				userTurns.delete(childKey);
+				userTurn?.ended.abort();
+			}
+			if (userTurn?.admitted !== undefined) {
+				const { runId, dispatch } = userTurn.admitted;
+				await withinDeadline(endUserTurn(runId, { childId: ctx.agent.id, dispatch, quiet: endedWithoutAnswer(event.messages ?? []) }), CHILD_CHECK_MS);
+			}
 			// An unbound child has no owned run: writing an unscoped ledger entry is refused. Its persisted admission
 			// (worker-homed child) is still closed below.
 			if (ledger !== undefined) {
@@ -5304,10 +5742,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				// After the ledger says settled: the run's phase reads it, so touching the run before the update would
 				// leave the last worker or reviewer looking active until another event.
 				touchRun(ledger.runId);
-				// I4: a turn the user stopped from the hub. Storm's own stops (spend close, model check, pooled thread) are kept in
-				// `stoppedChildren` on this thread before they abort, so the interrupt label they share never counts as the user's.
-				const childKey = authorityKey(artifactsOf(ctx), ctx.agent.id);
-				if (settled && isUserStop(event.messages ?? [], stoppedChildren.has(childKey))) {
+				// I4: Storm aborts and a hub stop share the same interrupt label. Only the user's interrupt counts.
+				if (settled && isUserStop(event.messages ?? [], stoppedChildren.has(childKey) || modelStops.has(childKey) || userTurn?.closed !== undefined)) {
 					noteAgentUserStop(ctx.agent.id, ledger.sessionDir);
 					const lane = agentAuthorities.get(childKey)?.lane ??
 						runSpawns(ledger.runId).findLast(spawn => spawn.spawnKey === ctx.agent.id && spawn.outcome !== "blocked")?.lane;
@@ -5324,9 +5760,6 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				if (ledger !== undefined) noteLaneAgentEnd(ledger.runId, ctx.agent.id);
 				// Release the run's shared slot here so a reused worker never keeps its slot after its turn.
 				if (ledger !== undefined) releaseWorkerSlot(ledger.runId, ctx.agent.id);
-				// A read-only user turn's reason belongs to that turn only.
-				const userTurn = userTurns.get(authorityKey(artifactsOf(ctx), ctx.agent.id));
-				if (userTurn?.readOnly !== undefined) userTurns.set(authorityKey(artifactsOf(ctx), ctx.agent.id), { last: userTurn.last });
 				await closeChildWorkerAdmission(ctx);
 			}
 			return;
@@ -5411,6 +5844,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	 */
 	const conversationChanged = async (ctx: ExtensionContext): Promise<void> => {
 		if (ctx.agent.kind !== "main") {
+			if (managedChild === undefined) await detachHubTurn(ctx);
 			// A child's own session change ends the turn's admitted authority; the next follow-up reopens a new attempt.
 			agentAuthorities.delete(authorityKey(artifactsOf(ctx), ctx.agent.id));
 			await closeChildWorkerAdmission(ctx);
@@ -5425,6 +5859,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		// the old loop aborted (omp gives an extension no receipt for it after an abort).
 		releaseDirectorHolds([...directorHolds].filter(([, hold]) => !hold.started || hold.resulted).map(([id]) => id));
 		forgetConversation(ctx);
+		if (userTurnHost !== undefined) dropUserTurns(userTurnHost.runId);
 		const active = getLedgerRun(runs.runId());
 		if (active !== undefined) await revokeWorkerAdmissionsFor({ runId: active.runId });
 		await runs.finish("shutdown", ctx);
@@ -5444,6 +5879,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		// A subagent's session closes when omp parks it (idle TTL), kills it, or exits.
 		if (ctx.agent.kind === "sub") {
 			if (managedChild !== undefined) return;
+			await detachHubTurn(ctx);
 			const ledger = childLedger(ctx);
 			if (ledger !== undefined) {
 				if (!paidNativeAccounting(ledger.runId)) {
@@ -5456,6 +5892,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			runs.runLanes()?.releaseAgent(ctx.agent.id);
 			agentAuthorities.delete(authorityKey(artifactsOf(ctx), ctx.agent.id));
 			stoppedChildren.delete(authorityKey(artifactsOf(ctx), ctx.agent.id));
+			modelStops.delete(authorityKey(artifactsOf(ctx), ctx.agent.id));
 			lastRan.delete(authorityKey(artifactsOf(ctx), ctx.agent.id));
 			const key = reviewerBaselineKey(artifactsOf(ctx), ctx.agent.id);
 			reviewerBaselines.delete(key);
@@ -5463,6 +5900,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			await closeChildWorkerAdmission(ctx);
 		} else {
 			sessionGeneration++;
+			if (userTurnHost !== undefined) dropUserTurns(userTurnHost.runId);
 			forgetConversation(ctx);
 			const active = getLedgerRun(runs.runId());
 			if (active !== undefined) {
@@ -5491,6 +5929,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		if (ended !== undefined) {
 			for (const key of adoptedStops.keys()) if (key.startsWith(`${ended.runId}\0`)) adoptedStops.delete(key);
 			for (const key of admittedChildren.keys()) if (key.startsWith(`${ended.runId}\0`)) admittedChildren.delete(key);
+			dropUserTurns(ended.runId);
 		}
 	});
 
@@ -5850,6 +6289,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				if (input === "") await menu();
 				else if (input === "status") await statusFlow(env, ui);
 				else if (input === "models") await modelsFlow(env, ui);
+				else if (input === "agents") await agentsFlow(env, ui);
 				else if (input === "auto") await autoDelegationFlow(env, ui);
 				else if (input === "view") toggleLaneView();
 				else if (input === "reconcile" || input.startsWith("reconcile ")) await reconcileFlow(ctx, ui, input.slice("reconcile".length));

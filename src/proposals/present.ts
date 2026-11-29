@@ -20,6 +20,8 @@ export interface ApprovalView {
 	notes?: string;
 	/** `notes` line offsets, relative to `notes`; shifted onto the approval panel. */
 	notesInfo?: readonly InfoLine[];
+	/** The start check for this config (`preflightApprovalText`): after the warnings, before the team. */
+	preflight?: string;
 }
 
 /**
@@ -70,6 +72,11 @@ export function renderApproval(
 			annotate([{ text, tone: "warning" }]);
 			push(text);
 		}
+		push("");
+	}
+	// The start check reads after what "승인" covers (disclosures, definitions, warnings) and before the team itself.
+	if (view.preflight) {
+		push(view.preflight);
 		push("");
 	}
 	// The mark is the heading of what is being approved, so it follows every disclosure and warning above and adds

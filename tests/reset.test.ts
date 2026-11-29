@@ -240,4 +240,40 @@ describe("/storm reset", () => {
 		expect(f.selects).toEqual([]);
 		expect(f.notes).toHaveLength(1);
 	});
+
+	test("approvals on two work trees are counted whole: reset removes the session store, not this target's part", async () => {
+		await seed();
+		const other = path.join(project.tmp, "other-tree");
+		await mkdir(other, { recursive: true });
+		await writeFile(path.join(other, "README"), "other\n");
+		await gitRepo(other);
+		const there: FlowEnv = { ...env, cwd: other };
+		await approveAndSave(await loadProjectState(there), TEAM, { shadowedAgents: [] });
+		const f = scriptedUi([CANCEL]);
+		await resetFlow(env, f.ui);
+		expect(f.selects[0]?.markdown).toContain("승인 기록 2건(작업 대상 2곳)");
+	});
+
+	test("a session holding only the target's suggestion lists only that, under its own heading, and says only that went", async () => {
+		await seed();
+		const other = withSession(project, "session-only-suggestion");
+		const f = scriptedUi([RESET]);
+		expect(await resetFlow(other, f.ui)).toBe(true);
+		const markdown = f.selects[0]?.markdown ?? "";
+		expect(markdown).toContain("### 지울 것 (프로필의 지난번 팀 추천)");
+		expect(markdown).not.toContain("이 OMP 세션만");
+		expect(markdown).not.toContain("시험 사용 카운터");
+		expect(f.notes.at(-1)).toContain("지난번 팀 추천을 지웠습니다");
+		expect(f.notes.at(-1)).not.toContain("팀 설정과 기록");
+		expect(f.notes.at(-1)).not.toContain("세션의 Storm 데이터");
+	});
+
+	test("the session's own list names only what exists", async () => {
+		await seed();
+		const f = scriptedUi([CANCEL]);
+		await resetFlow(env, f.ui);
+		// The seed leaves no trial counter, quota mark or resume marker.
+		expect(f.selects[0]?.markdown).not.toContain("시험 사용 카운터");
+		expect(f.selects[0]?.markdown).toContain("실행 기록 1개");
+	});
 });

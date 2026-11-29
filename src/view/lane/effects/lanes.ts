@@ -2,7 +2,7 @@
  * A lane's line: its colour flows along the path with the worker's activity, comets run along a running stretch, and
  * every state has its own shape (dotted, double rail, thin, solid) so colour is never the only signal.
  */
-import { HUE_GREEN, mix } from "../colour.ts";
+import { HUE_GREEN, laneHueShift, mix } from "../colour.ts";
 import {
 	greenOf, greyOf, hot, lineColour, redOf, white,
 } from "./colours.ts";
@@ -12,7 +12,8 @@ import { accumulate, clamp, lerp, mod, pingPong, smooth, TAU } from "./math.ts";
 import { beside, type Route } from "./routes.ts";
 import { LIGHTNING_MS } from "./timing.ts";
 
-const DRIFT_DEGREES = 26;
+/** How far a lane's colour sways along its line, at most, in degrees of hue (`laneHueShift` holds it off the meanings). */
+export const DRIFT_DEGREES = 26;
 const DRIFT_WAVELENGTH = 64;
 const FLOW_BASE = 12;
 const FLOW_ACTIVITY = 34;
@@ -44,7 +45,7 @@ export function drawRoute(fx: Fx, route: Route): void {
 	const quietBreath = 0.5 + 0.5 * Math.sin((fx.t / 3400) * TAU);
 
 	pts.forEach((p, i) => {
-		let colour = lineColour(fx, hue + DRIFT_DEGREES * Math.sin(TAU * (p.s / DRIFT_WAVELENGTH - flow / 4)));
+		let colour = lineColour(fx, laneHueShift(hue, DRIFT_DEGREES * Math.sin(TAU * (p.s / DRIFT_WAVELENGTH - flow / 4)), DRIFT_DEGREES));
 		let energy = 0.55;
 		let offs: readonly number[] = [0];
 		let visible = true;
@@ -130,7 +131,7 @@ function drawComets(fx: Fx, route: Route): void {
 			const d = head - p.s;
 			if (d < 0 || d > COMET_TAIL) continue;
 			const u = d / COMET_TAIL;
-			const hueHere = route.hue + DRIFT_DEGREES * Math.sin(TAU * (p.s / DRIFT_WAVELENGTH));
+			const hueHere = laneHueShift(route.hue, DRIFT_DEGREES * Math.sin(TAU * (p.s / DRIFT_WAVELENGTH)), DRIFT_DEGREES);
 			const colour = mix(mix(hot(fx, hueHere), lineColour(fx, hueHere), 0.35), lineColour(fx, hueHere), smooth(u * 1.8));
 			const energy = 1.2 * (1 - u) ** 1.5 + 0.35;
 			const width = d < 8 ? 1 : 0;

@@ -3,22 +3,30 @@
  * is computed from the lane view's input alone (lane spans, phases, rounds, milestones, the budget warning), so the
  * same snapshot and time always give the same stage; nothing is stored and nothing here decides anything.
  *
- * Species: the cast (`cast.ts`) is evaluated at every moment the input changes. A species that stood longer than
- * `HANDOFF_AFTER_MS` hands over in a full handoff; a shorter one crossfades away, which is also what stops a flicker.
- * A transition never starts while a handoff is still playing: it waits for its end.
+ * Species: the cast (`cast.ts`) is evaluated at every moment the input changes. A work cast (rows 4 to 8) reaches the
+ * stage only once the record has held it for `CAST_DWELL_MS`; one the record replaces sooner never shows, and what was
+ * on stage stays until the next cast has stood its dwell. Waiting for the user, stopping and a gathering cut in at
+ * once. A species that stood longer than `HANDOFF_AFTER_MS` hands over in a full handoff; a shorter one crossfades
+ * away. A transition never starts while a handoff is still playing: it waits for its end. The caption (the phrase)
+ * names a cast that changes the species from the middle of its transition, and one that keeps the species from when
+ * it reaches the stage.
  *
- * Acts come only from ledger events (`docs/stage.md` "사건 연기"): a lane starting, submitting, being accepted,
- * unmet, blocked or refused; the user turning to a lane's worker directly (I2) or stopping it (I4); the run waiting for
- * the user; the run stopping complete or incomplete; a new round; the spend reaching the warning line. Rules:
+ * Acts come only from ledger events (`docs/stage.md` "사건 연기"): a lane starting, submitting, being accepted (an
+ * integrated acceptance: a retained one plays none), unmet, blocked or refused; the user turning to a lane's worker
+ * directly from the hub or stopping it; the run waiting for the user; the run stopping complete or incomplete; a new
+ * round; the spend reaching the warning line. Lanes the run dropped (`snapshot.gone`) keep their history here, so a
+ * replan does not rewrite what stood before it. Rules:
  * - Events of one kind within `MERGE_MS` of the first one play as one act (its lanes grow as they arrive).
  * - Big accents (blocked, accept, finale) play one per `BIG_GAP_MS`; while several wait, the higher priority plays
  *   first and the waiting ones of the same kind join it.
- * - An act that arrives during a species transition plays after it.
- * - Waiting for the user cuts in at once: it ignores transitions and the accent budget, stops what plays and drops what
- *   was recorded before it but still waited to play.
+ * - An act that arrives during a species transition, or while a newer cast waits out its dwell, plays after that
+ *   cast's transition: never on a cast the record has already left.
+ * - Waiting for the user cuts in at once: it ignores the accent budget, cuts a transition, stops what plays and drops
+ *   what was recorded before it but still waited to play. Nothing recorded after it merges or joins with what came
+ *   before it.
  */
 import type { LaneSnapshot, LaneState } from "../lane/model.ts";
-import { type Cast, castAt, GATHER_MS, intentOf, type Species, stillCastAt } from "./cast.ts";
+import { type Cast, castAt, type CastRule, GATHER_MS, intentOf, type Species, stageTracks, stillCastAt } from "./cast.ts";
 
 /** A species that stood this long gets a full handoff; a shorter one crossfades. */
 export const HANDOFF_AFTER_MS = 3000;
@@ -28,6 +36,8 @@ export const CROSSFADE_MS = 250;
 export const BIG_GAP_MS = 1500;
 /** Same-kind events within this window play as one. */
 export const MERGE_MS = 500;
+/** A work cast reaches the stage only once the record has held it this long; one replaced sooner never shows. */
+export const CAST_DWELL_MS = 700;
 
 export type ActKind =
 	| "waiting" | "blocked" | "accept" | "unmet" | "submit" | "start" | "budget" | "round" | "finale" | "lights-out" | "user-steer" | "user-stop";
@@ -44,25 +54,48 @@ export const ACTS: Readonly<Record<ActKind, { priority: number; big: boolean; ms
 	start: { priority: 6, big: false, ms: 600 },
 	budget: { priority: 6, big: false, ms: 1000 },
 	round: { priority: 8, big: false, ms: 800 },
-	// The user turned to a worker directly: it faces front, nods, and goes back to work (I2).
-	"user-steer": { priority: 5, big: false, ms: 900 },
-	// The user stopped a worker: it puts its piece down and leaves the stage (I4).
-	"user-stop": { priority: 4, big: false, ms: 1000 },
+	// The user turned to a worker directly: it faces front, nods, and goes back to work. As long as its baked sequence.
+	"user-steer": { priority: 5, big: false, ms: 996 },
+	// The user stopped a worker: it puts its piece down and leaves the stage. As long as its baked sequence.
+	"user-stop": { priority: 4, big: false, ms: 1245 },
 };
 
-export interface SpeciesSegment { from: number; cast: Cast }
+export interface SpeciesSegment {
+	from: number;
+	cast: Cast;
+	/** When the caption names this cast: the middle of the transition into its species, or `from` when it keeps it. */
+	captionFrom: number;
+}
 export interface SpeciesTransition { at: number; ms: number; from: Species; to: Species; kind: "handoff" | "crossfade" }
 /**
- * One played act. `lanes` are indices into `snapshot.lanes`; `arrivals` when each lane's event was recorded; `cause`
- * when the first event of the act was recorded (an act may play later than that).
+ * One played act. `lanes` are indices into `stageTracks(snapshot)` (drawn lanes first, then gone ones); `arrivals` when each lane's event was recorded; `cause`
+ * when the first event of the act was recorded (an act may play later than that). It plays from `at` for `ms`, and
+ * stops early at `until` when a wait for the user cut it.
  */
-export interface StageAct { kind: ActKind; at: number; ms: number; cause: number; lanes: readonly number[]; arrivals: readonly number[] }
-export interface StagePlan { segments: readonly SpeciesSegment[]; transitions: readonly SpeciesTransition[]; acts: readonly StageAct[] }
+export interface StageAct { kind: ActKind; at: number; ms: number; until: number; cause: number; lanes: readonly number[]; arrivals: readonly number[] }
+/** A stretch while the record holds a newer work cast that has not reached the stage: its dwell, then its transition. */
+export interface PendingWindow { from: number; to: number }
+export interface StagePlan {
+	/** What reaches the stage, with motion. */
+	segments: readonly SpeciesSegment[];
+	/** The record's own casts, at once: what a still picture shows. */
+	raw: readonly { from: number; cast: Cast }[];
+	transitions: readonly SpeciesTransition[];
+	pending: readonly PendingWindow[];
+	acts: readonly StageAct[];
+	/**
+	 * Acts a wait for the user dropped before they played, each with `until` at that wait: an accepted piece waits home
+	 * for its act until then, as it did while the wait was not known yet.
+	 */
+	dropped: readonly StageAct[];
+}
 
 /** What the stage shows at one moment. */
 export interface StageMoment {
-	/** What the record says now: the phrase always follows it. */
+	/** The cast on stage: what the picture draws (with motion, the record's after its dwell; still, the record's). */
 	cast: Cast;
+	/** The cast the caption names: flips at the middle of a species' transition, at once for a still picture. */
+	caption: Cast;
 	/** The species on stage: the cast's, except while a queued transition has not reached it yet. */
 	species: Species;
 	/** The transition in progress, with how far it got (0..1). */
@@ -71,6 +104,15 @@ export interface StageMoment {
 	acts: readonly { act: StageAct; lanes: readonly number[]; progress: number }[];
 	/** The stage light is one step down: spend reached the warning line. */
 	dim: boolean;
+	/**
+	 * When the closing act (finale or lights-out) recorded by now starts or started; the closing poses and the rainbow
+	 * are clocked from it. Undefined before the run stops, and with motion off.
+	 */
+	closingAt?: number;
+	/** Lanes whose acceptance is recorded but whose accept act has not begun: their pieces stay home until it does. */
+	awaiting: readonly number[];
+	/** Lanes whose worker the user stopped and that have not worked since: after its stop act it is off the stage. */
+	offStage: readonly number[];
 }
 
 const LANE_EVENT: Partial<Record<LaneState, ActKind>> = {
@@ -81,7 +123,9 @@ interface Event { kind: ActKind; at: number; lane: number }
 
 function events(snapshot: LaneSnapshot): Event[] {
 	const out: Event[] = [];
-	snapshot.lanes.forEach((lane, index) => {
+	stageTracks(snapshot).forEach((lane, index) => {
+		// A retained acceptance kept its work outside the target: it is no integrated acceptance and plays none.
+		const retained = lane.retained === true;
 		// A lane whose rows the timeline tracks takes its deliveries, verdicts and blocks from their judgments: a worker
 		// that settles with an old verdict changes the lane's state, not the ledger. A job's receipt and an unplanned
 		// refusal have no rows; their state changes are the record's own moments.
@@ -101,10 +145,10 @@ function events(snapshot: LaneSnapshot): Event[] {
 			const kind = LANE_EVENT[span.state];
 			// A lane first seen already submitted, accepted or unmet got there before the picture watched: only a refusal
 			// or a block is played from the lane's first stretch, because the record shows it where it happened.
-			if (kind === undefined || (k === 0 && kind !== "blocked") || (rows && span.state !== "refused")) return;
+			if (kind === undefined || (k === 0 && kind !== "blocked") || (rows && span.state !== "refused") || (retained && kind === "accept")) return;
 			out.push({ kind, at: span.from, lane: index });
 		});
-		if (rows) for (const judged of lane.judgedAt ?? []) out.push({ kind: judged.kind, at: judged.at, lane: index });
+		if (rows) for (const judged of lane.judgedAt ?? []) if (!(retained && judged.kind === "accept")) out.push({ kind: judged.kind, at: judged.at, lane: index });
 		// The timeline records a moment only for a turn or stop that came while it watched.
 		for (const at of lane.steeredAt ?? []) out.push({ kind: "user-steer", at, lane: index });
 		for (const at of lane.stoppedAt ?? []) out.push({ kind: "user-stop", at, lane: index });
@@ -122,7 +166,7 @@ function events(snapshot: LaneSnapshot): Event[] {
 /** Every run time at which the cast may change. */
 function changePoints(snapshot: LaneSnapshot): number[] {
 	const points = new Set<number>([0]);
-	for (const lane of snapshot.lanes) for (const span of lane.spans) points.add(span.from);
+	for (const lane of stageTracks(snapshot)) for (const span of lane.spans) points.add(span.from);
 	for (const span of snapshot.phases) points.add(span.from);
 	for (const milestone of snapshot.milestones ?? []) {
 		points.add(milestone.at);
@@ -131,57 +175,154 @@ function changePoints(snapshot: LaneSnapshot): number[] {
 	return [...points].filter(point => Number.isFinite(point) && point >= 0).sort((a, b) => a - b);
 }
 
-function speciesTimeline(snapshot: LaneSnapshot): { segments: SpeciesSegment[]; transitions: SpeciesTransition[] } {
-	const segments: SpeciesSegment[] = [];
-	const transitions: SpeciesTransition[] = [];
+/** Casts that reach the stage at once: waiting for the user, stopping, a gathering. Work casts wait out their dwell. */
+const CUT_IN: Readonly<Partial<Record<CastRule, true>>> = { "waiting-user": true, stopping: true, gather: true };
+
+function sameCast(a: Cast, b: Cast): boolean {
+	return a.rule === b.rule && a.species === b.species && a.pose === b.pose;
+}
+
+/** The record's own casts at every change, at once: what a still picture shows (`held`/`team` from the record). */
+function rawTimeline(snapshot: LaneSnapshot, points: readonly number[]): { from: number; cast: Cast }[] {
+	const raw: { from: number; cast: Cast }[] = [];
 	let held: Species | undefined;
-	/** The last species with workers on stage (not the owl, not the starlings): who plays the finale. */
 	let team: Species | undefined;
-	// The species really on stage once every transition so far has played, and since when it stood there.
-	let shown: Species | undefined;
-	let shownSince = 0;
-	let busyUntil = Number.NEGATIVE_INFINITY;
-	for (const at of changePoints(snapshot)) {
-		const previous = segments[segments.length - 1];
+	for (const at of points) {
 		const cast = castAt(snapshot, at, held, team);
 		if (cast.pose === "work") held = cast.species;
 		if (cast.pose === "work" && cast.species !== "owl" && cast.species !== "starling") team = cast.species;
-		if (previous !== undefined && previous.cast.rule === cast.rule && previous.cast.species === cast.species && previous.cast.pose === cast.pose) continue;
-		segments.push({ from: at, cast });
-		if (shown === undefined) {
-			shown = cast.species;
-			shownSince = at;
-			continue;
-		}
-		if (cast.species === shown) continue;
-		// A transition never starts while a handoff plays; the species it leaves is the one really on stage.
-		const start = Math.max(at, busyUntil);
-		const kind = start - shownSince > HANDOFF_AFTER_MS ? "handoff" : "crossfade";
-		const ms = kind === "handoff" ? HANDOFF_MS : CROSSFADE_MS;
-		transitions.push({ at: start, ms, from: shown, to: cast.species, kind });
-		busyUntil = start + ms;
-		shown = cast.species;
-		shownSince = busyUntil;
+		// A wait or a stop keeps the species it began with, also when it is the first thing the view sees.
+		if (cast.rule === "waiting-user" || cast.rule === "stopping") held ??= cast.species;
+		const previous = raw[raw.length - 1];
+		if (previous === undefined || !sameCast(previous.cast, cast)) raw.push({ from: at, cast });
 	}
-	return { segments, transitions };
+	return raw;
 }
 
-/** The earliest moment at or after `at` that no transition covers. */
-function clearOf(transitions: readonly SpeciesTransition[], at: number): number {
+/**
+ * What reaches the stage with motion. The record's cast is read at every change point; a work cast waits out
+ * `CAST_DWELL_MS` and shows only if the record still holds it then (a gathering past its end keeps its final formation
+ * meanwhile). `held` and `team` follow what was really shown. Every window the record spends ahead of the stage (a
+ * dwell, then the transition it leads to) is kept, so an act that arrives in it waits for the cast it belongs to.
+ */
+function speciesTimeline(snapshot: LaneSnapshot, points: readonly number[]): { segments: SpeciesSegment[]; transitions: SpeciesTransition[]; pending: PendingWindow[] } {
+	const segments: SpeciesSegment[] = [];
+	const transitions: SpeciesTransition[] = [];
+	const pending: PendingWindow[] = [];
+	let held: Species | undefined;
+	/** The last species with workers on stage (not the owl, not the starlings): who plays the finale. */
+	let team: Species | undefined;
+	let shown: Cast | undefined;
+	// The species really on stage once every transition so far has played, and since when it stood there.
+	let onStage: Species | undefined;
+	let onStageSince = 0;
+	let busyUntil = Number.NEGATIVE_INFINITY;
+	/** A work cast the record holds that has not stood its dwell yet. */
+	let waiting: { cast: Cast; since: number } | undefined;
+	/** The latest caption flip so far: a later cast's caption never comes before it. */
+	let captionFloor = Number.NEGATIVE_INFINITY;
+
+	/** Puts `cast` on stage at `at`; returns when it is fully there (after its transition). */
+	const show = (at: number, cast: Cast): number => {
+		if (cast.pose === "work") held = cast.species;
+		if (cast.pose === "work" && cast.species !== "owl" && cast.species !== "starling") team = cast.species;
+		// A wait or a stop keeps the species it began with, also when it is the first thing the view sees.
+		if (cast.rule === "waiting-user" || cast.rule === "stopping") held ??= cast.species;
+		let captionFrom = at;
+		let settled = at;
+		if (onStage === undefined) {
+			onStage = cast.species;
+			onStageSince = at;
+		} else if (cast.species !== onStage) {
+			// A transition never starts while a handoff plays; the species it leaves is the one really on stage.
+			const start = Math.max(at, busyUntil);
+			const kind = start - onStageSince > HANDOFF_AFTER_MS ? "handoff" : "crossfade";
+			const ms = kind === "handoff" ? HANDOFF_MS : CROSSFADE_MS;
+			transitions.push({ at: start, ms, from: onStage, to: cast.species, kind });
+			busyUntil = start + ms;
+			captionFrom = start + ms / 2;
+			settled = busyUntil;
+			onStage = cast.species;
+			onStageSince = busyUntil;
+		}
+		// The caption never runs ahead of the picture: a cast that keeps the species while the transition into it still
+		// plays waits for that transition's middle too. Waiting for the user is named at once (it cuts the transition).
+		if (cast.rule === "waiting-user") captionFrom = at;
+		else captionFrom = Math.max(captionFrom, captionFloor);
+		captionFloor = Math.max(captionFloor, captionFrom);
+		segments.push({ from: at, cast, captionFrom });
+		shown = cast;
+		return settled;
+	};
+	/** The waiting cast shows once it has stood its dwell by `until`. */
+	const settle = (until: number): void => {
+		if (waiting === undefined || waiting.since + CAST_DWELL_MS > until) return;
+		const since = waiting.since;
+		const end = show(since + CAST_DWELL_MS, waiting.cast);
+		pending.push({ from: since, to: end });
+		waiting = undefined;
+	};
+	/** The record left the waiting cast at `at` before its dwell: it never shows. */
+	const drop = (at: number): void => {
+		if (waiting !== undefined && at > waiting.since) pending.push({ from: waiting.since, to: at });
+		waiting = undefined;
+	};
+
+	for (const at of points) {
+		settle(at);
+		const cast = castAt(snapshot, at, held, team);
+		// Nothing is on stage yet, or the stage shows a wait for the user or a stop the record has left: the cast shows
+		// at once. Amber and the closing poses mean what the record says now, never a moment longer.
+		if (shown === undefined || shown.rule === "waiting-user" || shown.rule === "stopping") {
+			drop(at);
+			if (shown === undefined || !sameCast(cast, shown)) show(at, cast);
+			continue;
+		}
+		if (CUT_IN[cast.rule] === true) {
+			drop(at);
+			if (!sameCast(cast, shown)) show(at, cast);
+			continue;
+		}
+		if (sameCast(cast, shown)) {
+			drop(at);
+			continue;
+		}
+		if (waiting !== undefined && sameCast(cast, waiting.cast)) continue;
+		drop(at);
+		waiting = { cast, since: at };
+	}
+	settle(Number.POSITIVE_INFINITY);
+	return { segments, transitions, pending };
+}
+
+/** The earliest moment at or after `at` that no transition and no pending window covers. */
+function clearOf(blocks: readonly PendingWindow[], at: number): number {
 	let t = at;
-	for (const transition of transitions) if (t >= transition.at && t < transition.at + transition.ms) t = transition.at + transition.ms;
+	for (let moved = true; moved; ) {
+		moved = false;
+		for (const block of blocks) {
+			if (t >= block.from && t < block.to) {
+				t = block.to;
+				moved = true;
+			}
+		}
+	}
 	return t;
 }
 
 interface Group { kind: ActKind; at: number; lanes: number[]; arrivals: number[] }
 
-function schedule(snapshot: LaneSnapshot, transitions: readonly SpeciesTransition[]): StageAct[] {
-	// Same-kind events within the merge window become one group.
+function schedule(snapshot: LaneSnapshot, blocks: readonly PendingWindow[]): { acts: StageAct[]; dropped: StageAct[] } {
+	// Same-kind events within the merge window become one group, never across a wait for the user: what was recorded
+	// after the wait began is not cut with what came before it.
 	const groups: Group[] = [];
 	const open = new Map<ActKind, Group>();
+	const waitTimes: number[] = [];
 	for (const event of events(snapshot)) {
+		if (event.kind === "waiting") waitTimes.push(event.at);
 		const current = open.get(event.kind);
-		if (current !== undefined && event.at - current.at <= MERGE_MS) {
+		const lastWait = waitTimes[waitTimes.length - 1];
+		if (current !== undefined && event.at - current.at <= MERGE_MS && (lastWait === undefined || current.at >= lastWait)) {
 			if (event.lane >= 0 && !current.lanes.includes(event.lane)) {
 				current.lanes.push(event.lane);
 				current.arrivals.push(event.at);
@@ -192,54 +333,69 @@ function schedule(snapshot: LaneSnapshot, transitions: readonly SpeciesTransitio
 		groups.push(group);
 		open.set(event.kind, group);
 	}
+	const acrossWait = (a: number, b: number): boolean => waitTimes.some(wait => Math.min(a, b) < wait && wait <= Math.max(a, b));
 
 	const acts: StageAct[] = [];
 	const big: Group[] = [];
 	for (const group of groups) {
 		const spec = ACTS[group.kind];
-		if (group.kind === "waiting") acts.push({ kind: group.kind, at: group.at, ms: spec.ms, cause: group.at, lanes: [], arrivals: [] });
+		if (group.kind === "waiting") acts.push({ kind: group.kind, at: group.at, ms: spec.ms, until: group.at + spec.ms, cause: group.at, lanes: [], arrivals: [] });
 		else if (spec.big) big.push(group);
-		else acts.push({ ...group, at: clearOf(transitions, group.at), ms: spec.ms, cause: group.at });
+		else {
+			const at = clearOf(blocks, group.at);
+			acts.push({ ...group, at, ms: spec.ms, until: at + spec.ms, cause: group.at });
+		}
 	}
 
 	// Big accents share one slot: one per BIG_GAP_MS, highest priority first among those already waiting.
 	let free = Number.NEGATIVE_INFINITY;
-	const pending = big.map(group => ({ ...group, ready: clearOf(transitions, group.at) }));
+	const pending = big.map(group => ({ ...group, ready: clearOf(blocks, group.at) }));
 	while (pending.length > 0) {
 		const earliest = Math.min(...pending.map(group => group.ready));
 		const slot = Math.max(free, earliest);
 		const ready = pending.filter(group => group.ready <= slot);
 		ready.sort((a, b) => ACTS[a.kind].priority - ACTS[b.kind].priority || a.ready - b.ready);
 		const chosen = ready[0]!;
-		const at = clearOf(transitions, slot);
+		const at = clearOf(blocks, slot);
 		const lanes = [...chosen.lanes];
 		const arrivals = [...chosen.arrivals];
-		// Waiting accents of the same kind join the one that plays.
-		for (const group of ready) {
-			if (group === chosen || group.kind !== chosen.kind) continue;
+		// Waiting accents of the same kind join the one that plays, unless a wait for the user lies between them.
+		const joined = ready.filter(group => group === chosen || (group.kind === chosen.kind && !acrossWait(group.at, chosen.at)));
+		for (const group of joined) {
+			if (group === chosen) continue;
 			group.lanes.forEach((lane, i) => {
 				if (lanes.includes(lane)) return;
 				lanes.push(lane);
 				arrivals.push(group.arrivals[i]!);
 			});
 		}
-		acts.push({ kind: chosen.kind, at, ms: ACTS[chosen.kind].ms, cause: chosen.at, lanes, arrivals });
-		for (const group of ready) if (group === chosen || group.kind === chosen.kind) pending.splice(pending.indexOf(group), 1);
+		acts.push({ kind: chosen.kind, at, ms: ACTS[chosen.kind].ms, until: at + ACTS[chosen.kind].ms, cause: chosen.at, lanes, arrivals });
+		for (const group of joined) pending.splice(pending.indexOf(group), 1);
 		free = at + BIG_GAP_MS;
 	}
-	// The cut: a wait stops whatever plays when it begins, and what was recorded before it but not played yet is dropped.
+	// The cut: a wait stops whatever plays when it begins (its progress keeps its own pace up to then, so a moment before
+	// the wait reads the same whether the wait is known yet or not), and what was recorded before it but not played yet
+	// is dropped.
 	const waits = acts.filter(act => act.kind === "waiting").map(act => act.at);
-	const kept = acts.filter(act => act.kind === "waiting" || !waits.some(wait => act.cause < wait && act.at >= wait));
-	for (const wait of waits) for (const act of kept) if (act.kind !== "waiting" && act.at < wait && act.at + act.ms > wait) act.ms = wait - act.at;
-	return kept.sort((a, b) => a.at - b.at || ACTS[a.kind].priority - ACTS[b.kind].priority);
+	const kept: StageAct[] = [];
+	const dropped: StageAct[] = [];
+	for (const act of acts) {
+		const cut = act.kind === "waiting" ? undefined : waits.find(wait => act.cause < wait && act.at >= wait);
+		if (cut === undefined) kept.push(act);
+		else dropped.push({ ...act, until: cut });
+	}
+	for (const wait of waits) for (const act of kept) if (act.kind !== "waiting" && act.at < wait && act.until > wait) act.until = wait;
+	return { acts: kept.sort((a, b) => a.at - b.at || ACTS[a.kind].priority - ACTS[b.kind].priority), dropped };
 }
 
 let memo: { key: readonly unknown[]; plan: StagePlan } | undefined;
 
 /** The input a plan depends on; compared by identity so a live snapshot that only advanced `now` reuses the plan. */
 function keyOf(snapshot: LaneSnapshot): unknown[] {
-	const key: unknown[] = [snapshot.phases, snapshot.rounds, snapshot.milestones, snapshot.complete, snapshot.budgetWarnAt, snapshot.lanes.length];
-	for (const lane of snapshot.lanes) key.push(lane.spans, lane.intent, lane.unscoped, lane.steeredAt, lane.stoppedAt, lane.judgedAt, lane.pieces === undefined);
+	const key: unknown[] = [snapshot.phases, snapshot.rounds, snapshot.milestones, snapshot.complete, snapshot.budgetWarnAt, snapshot.lanes.length, snapshot.gone?.length ?? 0];
+	for (const lane of stageTracks(snapshot)) {
+		key.push(lane.spans, lane.intent, lane.job, lane.unscoped, lane.retained, lane.steeredAt, lane.stoppedAt, lane.judgedAt, lane.pieces === undefined);
+	}
 	return key;
 }
 
@@ -247,28 +403,38 @@ function keyOf(snapshot: LaneSnapshot): unknown[] {
 export function stagePlan(snapshot: LaneSnapshot): StagePlan {
 	const key = keyOf(snapshot);
 	if (memo !== undefined && memo.key.length === key.length && memo.key.every((value, i) => value === key[i])) return memo.plan;
-	const { segments, transitions } = speciesTimeline(snapshot);
-	const plan: StagePlan = { segments, transitions, acts: schedule(snapshot, transitions) };
+	const points = changePoints(snapshot);
+	const { segments, transitions, pending } = speciesTimeline(snapshot, points);
+	const blocks = [...transitions.map(item => ({ from: item.at, to: item.at + item.ms })), ...pending].sort((a, b) => a.from - b.from);
+	const plan: StagePlan = { segments, raw: rawTimeline(snapshot, points), transitions, pending, ...schedule(snapshot, blocks) };
 	memo = { key, plan };
 	return plan;
 }
 
 /**
- * The stage at run time `now`. With `motion` false the moment is a still one: no transition, no act and no gathering,
- * only the cast of who works and the light, so the species and the state read from one frame that stays true until the
- * record changes.
+ * The stage at run time `now`. With `motion` the picture shows what reached the stage (`cast`) and the caption names
+ * what it flipped to (`caption`). With `motion` false the moment is a still one: the record's own cast at once, with no
+ * transition, no act and no gathering, only the cast of who works and the light, so the species and the state read
+ * from one frame that stays true until the record changes.
  */
 export function stageAt(snapshot: LaneSnapshot, now: number = snapshot.now, motion = true): StageMoment {
 	const plan = stagePlan(snapshot);
+	const dim = snapshot.budgetWarnAt !== undefined && snapshot.budgetWarnAt <= now;
+	if (!motion) {
+		let raw = plan.raw[0]?.cast ?? castAt(snapshot, now);
+		for (const item of plan.raw) {
+			if (item.from > now) break;
+			raw = item.cast;
+		}
+		const still = stillCastAt(snapshot, now, raw);
+		return { cast: still, caption: still, species: still.species, acts: [], dim, awaiting: [], offStage: offStage(snapshot, plan, now, false) };
+	}
 	let cast = plan.segments[0]?.cast ?? castAt(snapshot, now);
+	let caption = cast;
 	for (const segment of plan.segments) {
 		if (segment.from > now) break;
 		cast = segment.cast;
-	}
-	const dim = snapshot.budgetWarnAt !== undefined && snapshot.budgetWarnAt <= now;
-	if (!motion) {
-		const still = stillCastAt(snapshot, now, cast);
-		return { cast: still, species: still.species, acts: [], dim };
+		if (segment.captionFrom <= now) caption = segment.cast;
 	}
 	let species = plan.segments[0]?.cast.species ?? cast.species;
 	let transition: StageMoment["transition"];
@@ -277,18 +443,64 @@ export function stageAt(snapshot: LaneSnapshot, now: number = snapshot.now, moti
 		species = item.to;
 		transition = now < item.at + item.ms ? { from: item.from, to: item.to, kind: item.kind, progress: (now - item.at) / item.ms } : undefined;
 	}
+	// Waiting for the user cuts a transition in progress (or one still queued): the species it waits with stands, frozen.
+	if (cast.pose === "waiting-user") {
+		transition = undefined;
+		species = cast.species;
+	}
+	let closingAt: number | undefined;
+	const awaiting: number[] = [];
+	for (const act of [...plan.acts, ...plan.dropped]) {
+		if (act.cause > now) continue;
+		if ((act.kind === "finale" || act.kind === "lights-out") && (closingAt === undefined || act.at > closingAt)) closingAt = act.at;
+		if (act.kind === "accept" && now < act.at && now < act.until) act.lanes.forEach((lane, i) => { if (act.arrivals[i]! <= now) awaiting.push(lane); });
+	}
 	const acts: StageMoment["acts"][number][] = [];
 	for (const act of plan.acts) {
 		if (act.at > now) break;
-		if (now >= act.at + act.ms) continue;
+		if (now >= act.until) continue;
 		const lanes = act.lanes.filter((_, i) => act.arrivals[i]! <= now);
 		acts.push({ act, lanes, progress: (now - act.at) / act.ms });
 	}
-	return { cast, species, ...(transition === undefined ? {} : { transition }), acts, dim };
+	return {
+		cast,
+		caption,
+		species,
+		...(transition === undefined ? {} : { transition }),
+		acts,
+		dim,
+		...(closingAt === undefined ? {} : { closingAt }),
+		awaiting,
+		offStage: offStage(snapshot, plan, now, true),
+	};
 }
 
-/** Whether anything on the stage still plays at `now`: a transition, an act or a gathering. */
+/**
+ * Drawn lanes whose worker the user stopped and that have not worked since. With motion the worker leaves once its
+ * stop act has played (or at once when the act was cut); a still picture shows it gone.
+ */
+function offStage(snapshot: LaneSnapshot, plan: StagePlan, now: number, motion: boolean): number[] {
+	const out: number[] = [];
+	snapshot.lanes.forEach((lane, index) => {
+		let stop: number | undefined;
+		for (const at of lane.stoppedAt ?? []) if (at <= now) stop = at;
+		if (stop === undefined) return;
+		const s = stop;
+		if (lane.spans.some(span => span.from > s && span.from <= now && (span.state === "running" || span.state === "quiet"))) return;
+		if (motion && plan.acts.some(act => act.kind === "user-stop" && act.lanes.includes(index) && act.cause <= s && s <= act.cause + MERGE_MS && now < act.until)) return;
+		out.push(index);
+	});
+	return out;
+}
+
+/**
+ * Whether anything on the stage still plays at `now`, or is recorded and has yet to play: a transition, a gathering,
+ * a cast waiting out its dwell, an act (besides the wait's own pulse) not finished. The view must keep waking for it.
+ */
 export function stageBusy(snapshot: LaneSnapshot, now: number = snapshot.now): boolean {
+	const plan = stagePlan(snapshot);
 	const moment = stageAt(snapshot, now, true);
-	return moment.transition !== undefined || moment.acts.some(item => item.act.kind !== "waiting") || moment.cast.rule === "gather";
+	if (moment.transition !== undefined || moment.cast.rule === "gather") return true;
+	if (plan.pending.some(window => window.from <= now && now < window.to)) return true;
+	return [...plan.acts, ...plan.dropped].some(act => act.kind !== "waiting" && act.cause <= now && now < act.until);
 }

@@ -312,51 +312,14 @@ const d = (o: Partial<Director> = {}): Director => ({ ...D0, ...o });
 const roots = (adjust: (r: Tentacle, i: number) => Partial<Tentacle>): Director["roots"] =>
 	ROOTS.map((r, i) => ({ ...r, ...adjust(r, i) })) as Director["roots"];
 
-const breatheIn = (o: Partial<Director> = {}): Director =>
-	d({ sx: 1.035, sy: 1.04, by: -0.6, halo: 0.68, lantern: 0.72, spots: 0.9, roots: roots((r, i) => ({ curl: r.curl * 1.1, phi: r.phi + (i < 2 ? 4 : -4) })), ...o });
-
+/** The director's sequences: exactly the poses the scene can ask the body for (`requestableSequences`). */
 const directorSeqs: Seq<Director>[] = [
-	{ name: "ready", durationMs: 3400, loop: true, frameMs: 243, keys: [
-		{ at: 0, pose: d() },
-		{ at: 1700, pose: breatheIn() },
-		{ at: 3400, pose: d() },
-	] },
 	{ name: "work", durationMs: 2400, loop: true, frameMs: 120, keys: [
 		{ at: 0, pose: d({ pupilDx: 1.2, pupilDy: -0.5, orbGlow: 0.5 }) },
 		{ at: 600, pose: d({ pupilDx: 1.4, pupilDy: 0.5, by: -0.4, sy: 1.015, orbGlow: 0.62, lantern: 0.62, roots: roots((r, i) => ({ curl: r.curl * (i % 2 ? 1.08 : 0.94) })) }) },
 		{ at: 1200, pose: d({ pupilDx: 0.6, pupilDy: 0, orbGlow: 0.5, spots: 0.85 }) },
 		{ at: 1800, pose: d({ pupilDx: 1.4, pupilDy: -0.6, by: -0.4, sy: 1.015, orbGlow: 0.62, lantern: 0.62, roots: roots((r, i) => ({ curl: r.curl * (i % 2 ? 0.94 : 1.08) })) }) },
 		{ at: 2400, pose: d({ pupilDx: 1.2, pupilDy: -0.5, orbGlow: 0.5 }) },
-	] },
-	{ name: "quiet", durationMs: 2400, loop: true, frameMs: 120, keys: [
-		{ at: 0, pose: d({ pupilDx: 1, pupilDy: 0.3, energy: 0.92 }) },
-		{ at: 1200, pose: d({ pupilDx: 1.3, pupilDy: 0.6, by: -0.2, sy: 1.008, energy: 0.92, lantern: 0.6, roots: roots((r, i) => ({ curl: r.curl * (i % 2 ? 1.04 : 0.97) })) }) },
-		{ at: 2400, pose: d({ pupilDx: 1, pupilDy: 0.3, energy: 0.92 }) },
-	] },
-	{ name: "submit", durationMs: 900, loop: false, keys: [
-		{ at: 0, pose: d({ pupilDx: 1, pupilDy: 0 }) },
-		{ at: 350, pose: d({ pupilDx: 1.6, pupilDy: -0.9, eyeDy: -0.6, by: -1.2, sy: 1.03, eyeR: 3.6, halo: 0.7, orbGlow: 0.7 }), ease: "out" },
-		{ at: 900, pose: d({ pupilDx: 1.5, pupilDy: -0.8, eyeDy: -0.4, by: -0.8, sy: 1.02, eyeR: 3.5, halo: 0.62, orbGlow: 0.62 }) },
-	] },
-	{ name: "review", durationMs: 2900, loop: true, frameMs: 121, keys: [
-		{ at: 0, pose: d({ pupilDx: -1.3, rot: -2, eyeDx: -0.6 }) },
-		{ at: 1450, pose: d({ pupilDx: 1.5, rot: 2, eyeDx: 0.6, lantern: 0.66 }) },
-		{ at: 2900, pose: d({ pupilDx: -1.3, rot: -2, eyeDx: -0.6 }) },
-	] },
-	{ name: "accepted", durationMs: 1300, loop: false, frameMs: 100, keys: [
-		{ at: 0, pose: d({ pupilDy: 0.8 }) },
-		{ at: 250, pose: d({ pupilDy: 1, oy: 56.5, or: 5.6, orb: 1, orbGlow: 1, orbRing: 1, halo: 0.8, lantern: 0.85, spots: 1, roots: roots((r, i) => ({ curl: r.curl * (i === 1 || i === 2 ? 1.25 : 1.05) })) }), ease: "out" },
-		{ at: 1300, pose: d({ pupilDy: 0.4, or: 5, orb: 0.92, orbGlow: 0.66, orbRing: 0.8, halo: 0.62 }), ease: "inOut" },
-	] },
-	{ name: "unmet", durationMs: 600, loop: false, keys: [
-		{ at: 0, pose: d() },
-		{ at: 120, pose: d({ bx: -1.6, by: 0.8, sx: 0.96, sy: 0.97, eyeOpen: 0.45, rot: -3, roots: roots(r => ({ curl: r.curl * 1.2 })) }), ease: "out" },
-		{ at: 600, pose: d({ pupilDx: 1 }) },
-	] },
-	{ name: "blocked", durationMs: 600, loop: false, keys: [
-		{ at: 0, pose: d() },
-		{ at: 140, pose: d({ rot: 7, bx: 1.6, sx: 0.95, sy: 1.05, eyeDx: 1.6, pupilDx: 1.6, eyeR: 3.7, halo: 0.42, lantern: 0.4, roots: roots((r, i) => ({ curl: r.curl * 0.8, phi: r.phi + (i < 2 ? -6 : 6) })) }), ease: "out" },
-		{ at: 600, pose: d({ rot: 6, bx: 1.4, sx: 0.96, sy: 1.04, eyeDx: 1.5, pupilDx: 1.7, eyeR: 3.6, halo: 0.42, lantern: 0.4, roots: roots((r, i) => ({ curl: r.curl * 0.82, phi: r.phi + (i < 2 ? -5 : 5) })) }) },
 	] },
 	{ name: "excluded", durationMs: 800, loop: false, frameMs: 100, keys: [
 		{ at: 0, pose: d() },

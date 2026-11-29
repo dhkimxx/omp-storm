@@ -100,10 +100,23 @@ export function teamGate(state: Pick<SpawnState, "config" | "approval">): TeamGa
 	return { ok: true, config: load.config, hash: load.hash, approval };
 }
 
+/**
+ * Said when a definition the host would run under a routed name cannot be read or attested (no live discovery handle,
+ * a failed discovery, an unreadable file): an empty digest that no approval can ever cover. The approval flows refuse to
+ * offer an approval in these words, without the director's {@link APPROVAL_CHECK}.
+ */
+export function unattestedDefinitionText(where: string): string {
+	return `확인할 수 없는 역할 정의가 있습니다(${where}): omp가 이 이름으로 고른 정의를 읽지 못해 무엇이 실행될지 확인할 수 없고, 확인되지 않은 정의는 승인할 수 없습니다. 정의를 읽을 수 있게 된 뒤(파일 권한, omp 세션 다시 열기) /storm 으로 승인하세요.`;
+}
+
 /** A shadowing role definition the approval does not cover; `agent` narrows the check to that agent's definition. */
 export function shadowBlock(state: Pick<SpawnState, "approval" | "shadows">, agent?: string): SpawnBlock | undefined {
-	const shadow = unapprovedShadows(state.approval, state.shadows).find(s => agent === undefined || s.agent === agent);
-	return shadow && { code: "shadow", reason: `승인되지 않은 역할 정의가 있습니다: ${shadow.path}. /storm 으로 확인하세요. ${APPROVAL_CHECK}` };
+	const open = unapprovedShadows(state.approval, state.shadows).filter(s => agent === undefined || s.agent === agent);
+	// An unattested definition is named first: no approval can cover it, so "/storm 으로 확인" alone would loop.
+	const shadow = open.find(s => s.sha256 === "") ?? open[0];
+	if (shadow === undefined) return undefined;
+	if (shadow.sha256 === "") return { code: "shadow", reason: `${unattestedDefinitionText(shadow.path || shadow.agent)} ${APPROVAL_CHECK}` };
+	return { code: "shadow", reason: `승인되지 않은 역할 정의가 있습니다: ${shadow.path}. /storm 으로 확인하세요. ${APPROVAL_CHECK}` };
 }
 
 function budgetBlock(runtime: SpawnRuntime): SpawnBlock | undefined {
@@ -321,17 +334,24 @@ export interface SpawnFacts {
 	slow?: ReadonlySet<string>;
 }
 
+/** What a late credential lookup does not prove; the spawn refusal and the preflight report say it in these words. */
+export const CREDENTIAL_LATE = "로그인이 끊긴 것은 아닐 수 있습니다.";
+
+/** Every approved selector of a role answered too late to tell (`probeCredentialsDetailed`'s `slow`): a late answer, not a lost login. */
+export function credentialsLate(selectors: readonly string[], slow: ReadonlySet<string> | undefined): boolean {
+	return slow !== undefined && selectors.length > 0 && selectors.every(selector => slow.has(selector.toLowerCase()));
+}
+
 /**
  * The refusal when no approved model of a role can authenticate: only the user can restore a login or a key. When every one of
  * them is only a lookup that did not answer in time, it says so instead: that is a late answer, not a lost login, and the same
  * spawn may be sent again in a moment.
  */
 export function noCredentialsBlock(agent: string, roleId: string, selectors: readonly string[], slow?: ReadonlySet<string>): SpawnBlock {
-	const late = slow !== undefined && selectors.length > 0 && selectors.every(selector => slow.has(selector.toLowerCase()));
-	if (late) {
+	if (credentialsLate(selectors, slow)) {
 		return {
 			code: "unapproved",
-			reason: `${roleTitle(roleId)} 역할의 승인된 모델(${selectors.join(", ")})의 로그인 확인이 늦어 ${agent} 스폰을 막았습니다. 로그인이 끊긴 것은 아닐 수 있습니다. 잠시 뒤 같은 스폰을 다시 보내고, 계속 막히면 사용자에게 알리세요. 호스트는 인증 없는 모델 대신 상위 세션의 모델을 써서 승인 밖 모델이 돌 수 있어 확인 없이 보내지 않습니다.`,
+			reason: `${roleTitle(roleId)} 역할의 승인된 모델(${selectors.join(", ")})의 로그인 확인이 늦어 ${agent} 스폰을 막았습니다. ${CREDENTIAL_LATE} 잠시 뒤 같은 스폰을 다시 보내고, 계속 막히면 사용자에게 알리세요. 호스트는 인증 없는 모델 대신 상위 세션의 모델을 써서 승인 밖 모델이 돌 수 있어 확인 없이 보내지 않습니다.`,
 		};
 	}
 	return {

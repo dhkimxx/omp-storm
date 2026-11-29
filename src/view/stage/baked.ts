@@ -35,28 +35,47 @@ interface SequenceEntry {
 interface Index { schema: string; cell: { w: number; h: number }; sequences: Record<string, SequenceEntry> }
 
 const positive = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n > 0;
+const whole = (n: unknown): n is number => positive(n) && Number.isInteger(n);
+const record = (value: unknown): Record<string, unknown> | undefined =>
+	typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 
-function validEntry(entry: unknown): entry is SequenceEntry {
-	if (typeof entry !== "object" || entry === null) return false;
-	const e = entry as Record<string, unknown>;
-	const anchor = e.anchor as Record<string, unknown> | undefined;
-	return positive(e.w) && positive(e.h) && positive(e.frameMs) && positive(e.frames) && typeof e.loop === "boolean" &&
-		typeof e.t1 === "string" && typeof e.t2 === "string" && typeof anchor?.x === "number" && typeof anchor.y === "number";
+/**
+ * One index entry as the renderers use it, or undefined when a field they need is missing or malformed. Fields this
+ * version does not know are left out; a malformed `accent` drops the accent, not the sequence.
+ */
+function entryOf(value: unknown): SequenceEntry | undefined {
+	const e = record(value);
+	const anchor = record(e?.anchor);
+	if (e === undefined || anchor === undefined) return undefined;
+	const { w, h, frameMs, frames, loop, t1, t2 } = e;
+	const { x, y } = anchor;
+	if (!whole(w) || !whole(h) || !positive(frameMs) || !whole(frames) || typeof loop !== "boolean") return undefined;
+	if (typeof t1 !== "string" || typeof t2 !== "string") return undefined;
+	if (typeof x !== "number" || !Number.isFinite(x) || typeof y !== "number" || !Number.isFinite(y)) return undefined;
+	const entry: SequenceEntry = { w, h, anchor: { x, y }, frameMs, frames, loop, t1, t2 };
+	const accent = record(e.accent);
+	if (typeof accent?.t1 === "string" && typeof accent.t2 === "string") entry.accent = { t1: accent.t1, t2: accent.t2 };
+	return entry;
 }
 
-/** Reads the v1 index from `dir`; undefined when there is none or it is not v1 at the cell size the renderers use. */
+/**
+ * Reads the v1 index from `dir`; undefined when there is none or it is not v1 at the cell size the renderers use.
+ * Never throws, whatever the file holds: the stage then draws nothing.
+ */
 function readIndex(dir: URL): Index | undefined {
-	let parsed: unknown;
 	try {
-		parsed = JSON.parse(readFileSync(new URL("index.json", dir), "utf8"));
+		const index = record(JSON.parse(readFileSync(new URL("index.json", dir), "utf8")));
+		const cell = record(index?.cell);
+		if (index === undefined || index.schema !== STAGE_ASSETS_SCHEMA || cell?.w !== T1_CELL_PX.w || cell.h !== T1_CELL_PX.h) return undefined;
+		const sequences: Record<string, SequenceEntry> = {};
+		for (const [id, value] of Object.entries(record(index.sequences) ?? {})) {
+			const entry = entryOf(value);
+			if (entry !== undefined) sequences[id] = entry;
+		}
+		return { schema: STAGE_ASSETS_SCHEMA, cell: { ...T1_CELL_PX }, sequences };
 	} catch {
 		return undefined;
 	}
-	const index = parsed as Partial<Index>;
-	if (index.schema !== STAGE_ASSETS_SCHEMA || index.cell?.w !== T1_CELL_PX.w || index.cell.h !== T1_CELL_PX.h) return undefined;
-	const sequences: Record<string, SequenceEntry> = {};
-	for (const [id, entry] of Object.entries(index.sequences ?? {})) if (validEntry(entry)) sequences[id] = entry;
-	return { schema: index.schema, cell: index.cell, sequences };
 }
 
 interface Sheet { w: number; h: number; rgba: Uint8ClampedArray }

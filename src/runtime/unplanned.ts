@@ -1,5 +1,6 @@
 import { formatUsd } from "../policy/spawn.ts";
 import type { RunRecord, UnplannedDelivery } from "../types.ts";
+import { userTurnCounts } from "../report/agents.ts";
 
 /** The most deliveries one run record keeps; the count past it stays in `unplannedCount`. Oldest are dropped first. */
 export const UNPLANNED_MAX = 100;
@@ -182,8 +183,9 @@ export function unplannedLine(run: DeliveryRun): string | undefined {
 }
 
 /**
- * `사용자 직접 지시 2회 · 사용자 정지 1회`: turns the user started or stopped from omp's hub, counted apart from the
- * director's work. Undefined when the user did neither.
+ * `사용자 지시 2회 · 사용자 정지 1회(판정 전 종료)`: the run's total of turns the user started or stopped from omp's hub, in
+ * the same words `/storm status` and `/storm agents` use per worker, counted apart from the director's work. Undefined when
+ * the user did neither.
  */
 export function userDirectedLine(run: Pick<RunRecord, "agents">): string | undefined {
 	let turns = 0;
@@ -192,7 +194,9 @@ export function userDirectedLine(run: Pick<RunRecord, "agents">): string | undef
 		turns += agent.userTurns ?? 0;
 		stops += agent.userStops ?? 0;
 	}
-	const parts = [...(turns > 0 ? [`사용자 직접 지시 ${turns}회`] : []), ...(stops > 0 ? [`사용자 정지 ${stops}회(판정 전 종료)`] : [])];
+	const parts = userTurnCounts(turns, stops);
+	// A stopped attempt ended before it was judged: the card says so where it counts the stop.
+	if (stops > 0) parts[parts.length - 1] += "(판정 전 종료)";
 	return parts.length === 0 ? undefined : parts.join(" · ");
 }
 

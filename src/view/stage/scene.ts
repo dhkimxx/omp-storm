@@ -359,7 +359,9 @@ export function stageScene(input: StageSceneInput): StageScene {
 	let flinch = 0;
 	/** Lanes whose worker plays the user's turn or stop right now, with the time into it. */
 	const userActs = new Map<number, { pose: string; t: number }>();
-	for (const { act, lanes, progress } of moment.acts) {
+	for (const { act, lanes: all, progress } of moment.acts) {
+		// A lane the run dropped is not drawn: its act keeps its place in the plan but shows nothing.
+		const lanes = all.filter(lane => lane < snapshot.lanes.length);
 		if (act.kind === "accept") for (const lane of lanes) accepting.set(lane, progress);
 		if (act.kind === "unmet") for (const lane of lanes) unmetting.set(lane, progress);
 		if (act.kind === "blocked") {
@@ -375,8 +377,11 @@ export function stageScene(input: StageSceneInput): StageScene {
 		if (act.kind === "finale") rainbow = progress;
 		if (act.kind === "user-steer" || act.kind === "user-stop") for (const lane of lanes) userActs.set(lane, { pose: act.kind, t: progress * act.ms });
 	}
-	// A still picture of a complete run shows its rainbow; a moving one draws it while the finale plays and keeps it.
-	if (cast.pose === "finale" && (rainbow === undefined || !motion)) rainbow = 1;
+	// The closing poses and the rainbow are clocked from the closing act: while a transition or the accent budget holds
+	// it back nothing of it shows yet. A still picture of a complete run shows its rainbow.
+	const closing = cast.pose === "finale" || cast.pose === "lights-out";
+	const settledFrom = closing && moment.closingAt !== undefined ? moment.closingAt : phaseStart(snapshot);
+	if (cast.pose === "finale" && rainbow === undefined) rainbow = !motion || moment.closingAt === undefined || now >= moment.closingAt ? 1 : undefined;
 
 	const individuals: StageIndividual[] = [];
 	// While the director edits a file itself the owl re-grips its piece; between rounds the director rests (the owl
@@ -394,16 +399,19 @@ export function stageScene(input: StageSceneInput): StageScene {
 		individuals.push({
 			lane: -1,
 			seq: sequenceId(l.species, "director", pose),
-			t: override?.t ?? (pose === "work" ? loopT : motion ? Math.max(0, now - phaseStart(snapshot)) : 1e9),
+			t: override?.t ?? (pose === "work" ? loopT : motion ? Math.max(0, now - settledFrom) : 1e9),
 			x: at.x + (motion ? flinch * 1.5 * Math.sin(loopT / 30) : 0),
 			y: at.y,
 			alpha,
 			...(cast.pose === "waiting-user" ? { amber: true as const } : {}),
 		});
 	};
+	// A worker the user stopped leaves once its stop act played; its place (and its pieces, put down there) stays.
+	const offStage = new Set(moment.offStage);
 	const addWorkers = (l: Layout, alpha: number, move: boolean, override?: { pose: string; t: number }): void => {
 		if (alpha <= 0) return;
 		for (const lane of l.shown) {
+			if (offStage.has(lane)) continue;
 			const track = snapshot.lanes[lane]!;
 			const state = stateAt(track, now)!;
 			const span = track.spans[track.spans.length - 1]!;
@@ -411,7 +419,7 @@ export function stageScene(input: StageSceneInput): StageScene {
 			const pose = override?.pose ?? userActs.get(lane)?.pose ?? settled ?? LANE_POSE[state];
 			const loops = pose === "work" || pose === "quiet" || pose === "ready" || pose === "review" || pose === "rest";
 			const speed = pose === "work" ? ((track.activity ?? 0.5) > 0.66 ? 1.25 : (track.activity ?? 0.5) > 0.33 ? 1 : 0.83) : 1;
-			const local = override?.t ?? userActs.get(lane)?.t ?? (loops ? loopT * speed + (track.slot ?? lane) * 397 : motion ? Math.max(0, now - (settled === undefined ? span.from : phaseStart(snapshot))) : 1e9);
+			const local = override?.t ?? userActs.get(lane)?.t ?? (loops ? loopT * speed + (track.slot ?? lane) * 397 : motion ? Math.max(0, now - (settled === undefined ? span.from : settledFrom)) : 1e9);
 			const at = move ? spot(lane) : laneSpot(l, lane);
 			const flash = accepting.get(lane);
 			individuals.push({
@@ -433,6 +441,7 @@ export function stageScene(input: StageSceneInput): StageScene {
 		if (alpha <= 0 || l.species !== "octopus") return;
 		const body = directorAt(move ? undefined : l);
 		l.shown.forEach((lane, i) => {
+			if (offStage.has(lane)) return;
 			const tip = move ? spot(lane) : laneSpot(l, lane);
 			// Sockets spread along the lower right of the body, in the order of their tips (upper tips, upper sockets),
 			// so several thick roots do not pile into one lump.
@@ -455,22 +464,49 @@ export function stageScene(input: StageSceneInput): StageScene {
 	addDirector(layout, blend, arriving);
 	addWorkers(layout, blend, true, arriving);
 
-	// Pieces: accepted ones ring the director's result, the others stay with their lane. None covers the director: a
-	// piece that would land on its sprite box is moved just outside it.
+	// Pieces: accepted ones ring the director's result, the others stay with their lane. A retained acceptance was not
+	// applied to the target: its pieces stay with the lane too. An accepted piece whose accept act has not begun stays
+	// home until it does. None covers the director: a piece that would land on its sprite box is moved just outside it.
 	const pieces: StagePiece[] = [];
 	const ringCenter = directorAt(undefined);
 	const box = boxAround(ringCenter, species === "starling" ? undefined : assets.meta(sequenceId(species, "director", "work")));
 	const clear = (p: Point): Point => clearOf(p, box, w, h);
+	const awaiting = new Set(moment.awaiting);
+	const ringed = (lane: LaneTrack, piece: { state: RunResultState; excluded: boolean }): boolean => piece.state === "accepted" && !piece.excluded && lane.retained !== true;
+	// The owl's own box in a layout: the row of pieces it looks at sits under it, on either side of a species change.
+	const owlBox = (l: Layout): Box | undefined => boxAround(l.arrangement.director, assets.meta(sequenceId("owl", "director", "work")));
 	let ringIndex = 0;
 	let rowIndex = 0;
-	const ringTotal = snapshot.lanes.reduce((sum, lane) => sum + piecesOf(lane).filter(piece => piece.state === "accepted" && !piece.excluded).length, 0);
+	const ringTotal = snapshot.lanes.reduce((sum, lane) => sum + piecesOf(lane).filter(piece => ringed(lane, piece)).length, 0);
 	snapshot.lanes.forEach((lane, index) => {
 		if (stateAt(lane, now) === undefined) return;
-		const home = spot(index);
 		piecesOf(lane).forEach((piece, k) => {
-			let x: number;
-			let y: number;
-			if (piece.state === "accepted" && !piece.excluded) {
+			const inRing = ringed(lane, piece);
+			const travel = inRing ? accepting.get(index) : undefined;
+			// How far an accepted piece has gone from its lane to the ring: home before its accept act, on the way while it
+			// plays, in the ring after.
+			const p = !inRing ? 0 : travel !== undefined ? smooth(travel * 1.6) : awaiting.has(index) ? 0 : 1;
+			let home: Point | undefined;
+			if (p < 1) {
+				// A piece at home carries its place over a species change: from where the leaving species held it to where
+				// the arriving one does. Each piece keeps its own row index on either side.
+				const row = rowIndex++;
+				const place = (l: Layout): Point => {
+					// The owl looks down at the pieces left: a row under it, or beside it on the branch when there is no room.
+					if (l.species === "owl") return owlRow(row, owlBox(l), l.arrangement.director, h);
+					const at = laneSpot(l, index);
+					const lift = piece.state === "reviewable" ? -5 : 0;
+					const bounce = unmetting.get(index);
+					const kick = piece.state === "unmet" && bounce !== undefined ? 6 * Math.sin(bounce * Math.PI) : piece.state === "unmet" ? 3 : 0;
+					return { x: at.x + 4 + k * 2 + kick, y: at.y + 3 + lift };
+				};
+				const to = clear(place(layout));
+				const was = from === undefined ? to : place(from);
+				home = { x: lerp(was.x, to.x, moving), y: lerp(was.y, to.y, moving) };
+			}
+			let x = home?.x ?? 0;
+			let y = home?.y ?? 0;
+			if (inRing) {
 				const a = (Math.PI * 2 * ringIndex++) / Math.max(1, ringTotal) - Math.PI / 2;
 				// The ring goes round the director's box (or a small ring when it has none).
 				const rx = box === undefined ? Math.min(10, w * 0.12) : (box.x1 - box.x0) / 2 + 1.5;
@@ -478,29 +514,8 @@ export function stageScene(input: StageSceneInput): StageScene {
 				const cx = box === undefined ? ringCenter.x : (box.x0 + box.x1) / 2;
 				const cy = box === undefined ? ringCenter.y : (box.y0 + box.y1) / 2;
 				const target = clear({ x: cx + rx * Math.cos(a), y: cy + ry * Math.sin(a) });
-				const tx = target.x;
-				const ty = target.y;
-				// While its acceptance plays, the piece travels from the lane to the director.
-				const travel = accepting.get(index);
-				const p = travel === undefined ? 1 : smooth(travel * 1.6);
-				x = lerp(home.x, tx, p);
-				y = lerp(home.y, ty, p);
-			} else {
-				// Pieces carry their place over a species change: from where the leaving species held them to where the
-				// arriving one does.
-				const place = (sp: Species, at: Point): Point => {
-					// The owl looks down at the pieces left: a row under it, or beside it on the branch when there is no room.
-					if (sp === "owl") return owlRow(rowIndex, box, ringCenter, h);
-					const lift = piece.state === "reviewable" ? -5 : 0;
-					const bounce = unmetting.get(index);
-					const kick = piece.state === "unmet" && bounce !== undefined ? 6 * Math.sin(bounce * Math.PI) : piece.state === "unmet" ? 3 : 0;
-					return { x: at.x + 4 + k * 2 + kick, y: at.y + 3 + lift };
-				};
-				const to = clear(place(species, laneSpot(layout, index)));
-				const was = from === undefined ? to : place(from.species, laneSpot(from, index));
-				x = lerp(was.x, to.x, moving);
-				y = lerp(was.y, to.y, moving);
-				if (species === "owl") rowIndex++;
+				x = lerp(x, target.x, p);
+				y = lerp(y, target.y, p);
 			}
 			pieces.push({ id: piece.id, lane: index, x, y, state: piece.state, excluded: piece.excluded, alpha: piece.excluded ? 0.35 : 1 });
 		});
@@ -546,8 +561,11 @@ function flockOf(snapshot: LaneSnapshot, w: number, h: number, cols: number, now
 	let milestone = milestones[0];
 	for (const item of milestones) if (item.at <= now) milestone = item;
 	const progress = !motion || milestone === undefined ? 1 : Math.min(1, Math.max(0, (now - milestone.at) / GATHER_MS));
-	const next = castAt({ ...snapshot, milestones: [] }, now).species;
-	const target = layoutOf(snapshot, next === "starling" ? "octopus" : next, w, h, cols, now, loopT, assets);
+	// The flock forms what stood when the gathering ended: kept on stage longer (the next cast still waits out its
+	// dwell), it holds that final formation instead of following the record further.
+	const formAt = motion && milestone !== undefined ? Math.min(now, milestone.at + GATHER_MS) : now;
+	const next = castAt({ ...snapshot, milestones: [] }, formAt).species;
+	const target = layoutOf(snapshot, next === "starling" ? "octopus" : next, w, h, cols, formAt, loopT, assets);
 	const centres: { point: Point; lane: number }[] = [{ point: target.arrangement.director, lane: -1 }];
 	target.shown.forEach(lane => centres.push({ point: laneSpot(target, lane), lane }));
 	if (target.hidden.length > 0) centres.push({ point: target.arrangement.swarm, lane: target.hidden[0]! });

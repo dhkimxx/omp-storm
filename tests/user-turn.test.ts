@@ -2,12 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { agentRows, HUB_HINT, renderAgentReport, renderAgentRows } from "../src/report/agents.ts";
 import { latestModelStop, modelStopLabel, newestModelStop } from "../src/report/model-stop.ts";
 import { writeRun } from "../src/runtime/run.ts";
-import { MODEL_CHANGE_CAUSES, modelMismatchNotice } from "../src/policy/model-check.ts";
+import { MODEL_CHANGE_CAUSES, modelMismatchNotice, modelStopUserNotice } from "../src/policy/model-check.ts";
 import { userDirectedLine } from "../src/runtime/unplanned.ts";
 import {
 	admitUserTurn,
+	endUserTurn,
 	isUserStop,
-	registerUserTurnAdmitter,
+	registerUserTurnDirector,
+	unregisterUserTurnDirector,
 	USER_INTERRUPT_LABEL,
 	USER_TURN_NO_RUN,
 	userOriginInputs,
@@ -20,7 +22,7 @@ import { runRecord } from "./fixtures.ts";
 
 const assistant = { role: "assistant", content: [], stopReason: "stop", timestamp: 1 };
 
-describe("which new input is the user's (S2)", () => {
+describe("which new input is the user's (I2)", () => {
 	test("a hub prompt (attribution user) counts; a director steer, a peer message, an agent prompt and a synthetic one do not", () => {
 		const messages = [
 			{ role: "user", content: "old user prompt", attribution: "user", timestamp: 0 },
@@ -37,6 +39,14 @@ describe("which new input is the user's (S2)", () => {
 		// A revive replays history and adds no input of its own.
 		expect(userOriginInputs([{ role: "user", content: "x", attribution: "user", timestamp: 0 }, assistant])).toEqual([]);
 	});
+
+	test("only a developer continue marked userInitiated is the user's new input; a skill prompt is not", () => {
+		const continued = { role: "developer", content: [{ type: "text", text: "continue" }], attribution: "agent", synthetic: true, userInitiated: true, timestamp: 2 };
+		const automated = { ...continued, userInitiated: false, timestamp: 3 };
+		const skill = { role: "custom", customType: "skill-prompt", attribution: "user", timestamp: 4 };
+		expect(userOriginInputs([assistant, continued, automated, skill])).toEqual([2]);
+		expect(userOriginInputs([continued, assistant, automated, skill])).toEqual([]);
+	});
 });
 
 describe("asking the run's director", () => {
@@ -47,14 +57,27 @@ describe("asking the run's director", () => {
 		expect(USER_TURN_NO_RUN).toContain("새 워커");
 	});
 
-	test("the registered director decides, and a failing one leaves the turn read-only", async () => {
-		const admit = async () => ({ kind: "admitted" as const, lane: "fix" });
-		registerUserTurnAdmitter("run-a", admit);
-		expect(await admitUserTurn("run-a", { childId: "W", childName: "n" })).toEqual({ kind: "admitted", lane: "fix" });
-		registerUserTurnAdmitter("run-a", async () => {
-			throw new Error("boom");
-		});
-		expect(await admitUserTurn("run-a", { childId: "W", childName: "n" })).toEqual({ kind: "read-only", reason: USER_TURN_NO_RUN });
+	test("the registered director decides and settles the exact dispatch; a failed or removed director leaves the turn read-only", async () => {
+		const runId = "run-a";
+		const request = { childId: "W", childName: "n" };
+		const end = { childId: "W", dispatch: "dispatch-1", quiet: true };
+		const ends: unknown[] = [];
+		const admitted = { kind: "admitted" as const, lane: "fix", dispatch: end.dispatch };
+		registerUserTurnDirector(runId, { admit: async () => admitted, ended: async event => { ends.push(event); } });
+		try {
+			expect(await admitUserTurn(runId, request)).toEqual(admitted);
+			await endUserTurn(runId, end);
+			expect(ends).toEqual([end]);
+			registerUserTurnDirector(runId, {
+				admit: async () => { throw new Error("boom"); },
+				ended: async () => { throw new Error("boom"); },
+			});
+			expect(await admitUserTurn(runId, request)).toEqual({ kind: "read-only", reason: USER_TURN_NO_RUN });
+			await endUserTurn(runId, end);
+		} finally {
+			unregisterUserTurnDirector(runId);
+		}
+		expect(await admitUserTurn(runId, request)).toEqual({ kind: "read-only", reason: USER_TURN_NO_RUN });
 	});
 
 	test("the director's line names the lane and the transcript, never the body", () => {
@@ -64,7 +87,7 @@ describe("asking the run's director", () => {
 	});
 });
 
-describe("a hub stop (S3)", () => {
+describe("a hub stop (I4)", () => {
 	const aborted = (errorMessage: string) => [{ role: "user", content: "x", timestamp: 0 }, { role: "assistant", content: [], stopReason: "aborted", errorMessage, timestamp: 1 }];
 
 	test("the user's interrupt counts only when Storm did not stop the worker itself", () => {
@@ -93,20 +116,46 @@ const entry = (over: Partial<AgentEntry>): AgentEntry => ({
 });
 
 describe("what status, /storm agents and the closeout show", () => {
-	test("/storm agents points every live row to the hub and counts the user's turns apart", () => {
+	test("/storm agents points every live row to the hub where there is one, and counts the user's turns apart", () => {
 		const info: InfoLine[] = [];
-		const text = renderAgentReport(agentRows([entry({ userTurns: 2, userStops: 1 }), entry({ id: "W2", cleanedAt: 5 })]), 1_000, info);
+		const rows = agentRows([entry({ userTurns: 2, userStops: 1 }), entry({ id: "W2", cleanedAt: 5 })]);
+		const text = renderAgentReport(rows, 1_000, info, true);
 		const lines = text.split("\n");
 		expect(lines.filter(line => line.includes(HUB_HINT))).toHaveLength(1);
+		// The hint names the command that always opens the hub, never a key the user may have remapped.
+		expect(HUB_HINT).toStartWith("/hub");
+		expect(text).not.toContain("alt+a");
 		expect(text).toContain("후속 지시 1회 · 사용자 지시 2회 · 사용자 정지 1회");
 		// A cleaned worker has nothing left to focus in the hub.
 		expect(lines.find(line => line.includes("정리됨"))).not.toContain(HUB_HINT);
+		// RPC and print have no hub: no row offers one.
+		expect(renderAgentReport(rows, 1_000, [])).not.toContain(HUB_HINT);
 		expect(renderAgentRows(agentRows([entry({ userTurns: 2 })]), 1_000)).toContain("| 1 · 사용자 지시 2회 |");
 		expect(renderAgentRows(agentRows([entry({})]), 1_000)).not.toContain("사용자");
 	});
 
-	test("the closeout line sums user turns and stops, and says nothing when there were none", () => {
-		expect(userDirectedLine({ agents: [entry({ userTurns: 1 }), entry({ id: "W2", userTurns: 2, userStops: 1 })] })).toBe("사용자 직접 지시 3회 · 사용자 정지 1회(판정 전 종료)");
+	test("each row names the lane its run placed the worker on, so a hub row can be found from the lane view", () => {
+		const rows = agentRows([
+			entry({ id: "run-1-lane-1", lane: "api" }),
+			entry({ id: "run-1-lane-2", lane: "web" }),
+			entry({ id: "run-1-lane-3", lane: null }),
+			entry({ id: "other" }),
+		]);
+		const lines = renderAgentReport(rows, 1_000, [], true).split("\n");
+		expect(lines.find(line => line.startsWith("- run-1-lane-1"))).toContain("· 레인 api ·");
+		expect(lines.find(line => line.startsWith("- run-1-lane-2"))).toContain("· 레인 web ·");
+		expect(lines.find(line => line.startsWith("- run-1-lane-3"))).toContain("· 계획 밖 ·");
+		// A worker the run recorded nothing for gets no lane word at all.
+		const other = lines.find(line => line.startsWith("- other"));
+		expect(other).not.toContain("레인");
+		expect(other).not.toContain("계획 밖");
+		// The model-facing table carries it in the role cell.
+		expect(renderAgentRows(rows, 1_000)).toContain("| run-1-lane-1 | 구현 · 레인 api |");
+	});
+
+	test("the closeout line sums user turns and stops in the same words the rows use, and says nothing when there were none", () => {
+		expect(userDirectedLine({ agents: [entry({ userTurns: 1 }), entry({ id: "W2", userTurns: 2, userStops: 1 })] })).toBe("사용자 지시 3회 · 사용자 정지 1회(판정 전 종료)");
+		expect(userDirectedLine({ agents: [entry({ userTurns: 1 })] })).toBe("사용자 지시 1회");
 		expect(userDirectedLine({ agents: [entry({})] })).toBeUndefined();
 		expect(userDirectedLine({})).toBeUndefined();
 	});
@@ -137,14 +186,42 @@ describe("a worker stopped for a model changed in the hub (I3)", () => {
 		expect(latestModelStop({ spawns: [roleless] }, team)).toBeUndefined();
 	});
 
-	test("the stop notice names both changes (hub, later extension) and the menu step", () => {
+	test("the item follows the request check itself: an approval at a higher effort or with no effort ends it", () => {
+		const stop = { spawns: [spawn({ ran: { model: "a/i", effort: "high", verdict: "mismatch" } })] };
+		const withEntries = (...models: string[]): StormConfig => ({ ...team, roles: { ...team.roles, implementer: { ...team.roles.implementer!, models } } });
+		// The role allows a/i only at low: high is still refused, for its effort.
+		expect(latestModelStop(stop, withEntries("a/i:low"))).toEqual({ roleId: "implementer", model: "a/i", effort: "high" });
+		// An approved effort above what ran passes the check, so nothing is offered any more.
+		expect(latestModelStop(stop, withEntries("a/i:xhigh"))).toBeUndefined();
+		// An entry with no effort constrains the model only.
+		expect(latestModelStop(stop, withEntries("a/i"))).toBeUndefined();
+		// A stop whose effort was not read cannot be approved away: the check would stop it again for that, not for the model.
+		expect(latestModelStop({ spawns: [spawn({ ran: { model: "a/i", verdict: "mismatch" } })] }, withEntries("a/i:low"))).toBeUndefined();
+		expect(latestModelStop({ spawns: [spawn({ ran: { model: "zz/other", verdict: "mismatch" } })] }, withEntries("a/i"))).toEqual({ roleId: "implementer", model: "zz/other" });
+	});
+
+	test("the stop notice names both changes (hub, later extension) and the two different ways on", () => {
 		const text = modelMismatchNotice("storm-implementer", { ok: false, reason: "model", observed: "zz/new:high", approved: ["a/i"] }, "implementer");
 		expect(text).toContain(MODEL_CHANGE_CAUSES);
 		expect(MODEL_CHANGE_CAUSES).toContain("/model");
 		expect(MODEL_CHANGE_CAUSES).toContain("/effort");
 		expect(MODEL_CHANGE_CAUSES).toContain("나중에 불러온 확장");
-		expect(text).toContain("/storm 메뉴의 '역할");
-		expect(text).toContain("승인 창");
+		// Switching back lets the same worker go on; approving the value means new workers, not this one.
+		expect(text).toContain("되돌리면 이 워커는 다음 지시");
+		expect(text).toContain("/storm 메뉴의 '역할 구현에 … 승인'");
+		expect(text).toContain("새 워커에 보내세요");
+		const user = modelStopUserNotice({ reason: "effort", observed: "a/i:xhigh" }, "implementer");
+		expect(user.startsWith("[storm:model-mismatch]")).toBe(true);
+		expect(user).toContain("/switch");
+		expect(user).toContain("'역할 구현에 … 승인'");
+		// Without the worker's role (a reused worker first admitted by a follow-up) the menu has no stop item: both notices point
+		// to the ordinary edit item instead.
+		const roleless = modelStopUserNotice({ reason: "model", observed: "zz/x" });
+		expect(roleless).toContain("/storm 메뉴의 '모델·effort 수정' 항목");
+		expect(roleless).not.toContain("'역할");
+		const director = modelMismatchNotice("storm-implementer", { ok: false, reason: "model", observed: "zz/x", approved: ["a/i"] });
+		expect(director).toContain("/storm 메뉴의 '모델·effort 수정' 항목으로 승인하면");
+		expect(director).not.toContain("'역할");
 	});
 });
 
@@ -156,7 +233,7 @@ describe("the /storm menu reads the stop from the newest run, live or finished (
 			await writeRun(project.sessionDir, runRecord({ runId: "run-20261128-100000-aaaa", status: "done", spawns: [ran("zz/old")] }));
 			// The live run (status running) is what the hub change happened in.
 			await writeRun(project.sessionDir, runRecord({ runId: "run-20261128-110000-bbbb", status: "running", spawns: [ran("zz/live")] }));
-			expect(await newestModelStop(project.sessionDir, TEAM)).toEqual({ roleId: "implementer", model: "zz/live" });
+			expect(await newestModelStop(project.sessionDir, TEAM)).toEqual({ roleId: "implementer", model: "zz/live", runId: "run-20261128-110000-bbbb", live: true });
 			const empty = await makeProject();
 			try {
 				expect(await newestModelStop(empty.sessionDir, TEAM)).toBeUndefined();

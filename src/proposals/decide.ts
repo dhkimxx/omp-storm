@@ -5,7 +5,8 @@
 import { configHash } from "../config/canonical.ts";
 import { validateConfig } from "../config/schema.ts";
 import { isApproved, type ProjectState } from "../state.ts";
-import type { ApprovalScope, InfoLine, Proposal, StormConfig, UiPort } from "../types.ts";
+import type { ApprovalScope, InfoLine, Proposal, ShadowInfo, StormConfig, UiPort } from "../types.ts";
+import { APPROVAL_CHECK, shadowBlock } from "../policy/spawn.ts";
 import { presentProposal } from "./present.ts";
 
 export interface DecideHost {
@@ -51,12 +52,24 @@ export function movedSince(before: ProjectState, now: ProjectState): boolean {
 	);
 }
 
+/**
+ * Why no approval can be offered while the session's routed definitions include one that cannot be attested (an empty
+ * digest: no live discovery handle, a failed discovery, an unreadable file), in the spawn gate's own words; undefined
+ * when every definition is attested. Every approval route asks this before it shows a dialog.
+ */
+export function unattestedRefusal(shadows: readonly ShadowInfo[]): string | undefined {
+	return shadowBlock({ approval: undefined, shadows: shadows.filter(shadow => shadow.sha256 === "") })?.reason.replace(` ${APPROVAL_CHECK}`, "");
+}
+
 export async function decideProposal(
 	host: DecideHost,
 	state: ProjectState,
 	proposal: Proposal,
-	opts: { warnings?: readonly string[]; context?: string; notes?: string; notesInfo?: readonly InfoLine[]; extraOptions?: readonly string[] } = {},
+	opts: { warnings?: readonly string[]; context?: string; preflight?: string; notes?: string; notesInfo?: readonly InfoLine[]; extraOptions?: readonly string[] } = {},
 ): Promise<Decision> {
+	// A definition nobody can attest is one no approval can cover: offering "승인" would write a record that never holds.
+	const unattested = unattestedRefusal(state.shadows);
+	if (unattested !== undefined) return { outcome: "rejected", reason: unattested };
 	const approved = isApproved(state);
 	// A change is shown as a diff against the current config, so that config must be one the user approved:
 	// otherwise "승인" on a small diff would approve the whole unseen file. Only a setup shows the whole team.
@@ -70,6 +83,7 @@ export async function decideProposal(
 		shadows: state.shadows,
 		warnings: [...checked.warnings, ...(opts.warnings ?? [])],
 		...(opts.context ? { context: opts.context } : {}),
+		...(opts.preflight ? { preflight: opts.preflight } : {}),
 		...(opts.notes ? { notes: opts.notes } : {}),
 		...(opts.notesInfo ? { notesInfo: opts.notesInfo } : {}),
 		...(opts.extraOptions ? { extraOptions: opts.extraOptions } : {}),

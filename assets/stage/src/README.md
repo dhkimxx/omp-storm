@@ -12,10 +12,12 @@ bun scripts/stage/bake.ts --contact /tmp/stage                       # full bake
 bun scripts/stage/bake.ts --only octopus --no-write --contact /tmp/oc  # one species, contact sheets only, writes nothing
 ```
 
-- `--check` (run by `npm run verify`, so CI fails on stale art) recomputes each sequence's source hash (its JSON and key
-  SVGs) and the bake tool's (bake.ts, png.ts, resvg version) and compares them with index.json, without rendering. It
-  fails naming every sequence whose sources changed, appeared unbaked or disappeared, every missing sheet, and a changed
-  bake tool. After changing sources (or bake.ts), run the full bake and commit the sources, sheets and index.json together.
+- `--check` (run by `npm run verify`, so CI fails on stale art) proves `assets/stage` is what a bake of the current
+  sources wrote, without rendering. It recomputes each sequence's source hash (its JSON and key SVGs) and the bake
+  tool's (bake.ts, png.ts, resvg version), hashes every sheet against the sha256 the bake recorded in index.json, checks
+  each entry's size, anchor, frame time, frame count and loop against its spec and each sheet's PNG size against those
+  frames, and fails on a PNG the index does not name. After changing sources (or bake.ts), run the full bake and commit
+  the sources, sheets and index.json together. `.gitattributes` keeps the hashed sources LF on every checkout.
 - `--only SPECIES` bakes `src/SPECIES/` only and needs `--no-write` (index.json lists every species, so a partial bake
   never writes).
 - `--contact DIR` writes `<species>-<actor>-<name>.png` (every frame, T1 at 2x then T2) and `<species>-<actor>.png` (one
@@ -23,16 +25,23 @@ bun scripts/stage/bake.ts --only octopus --no-write --contact /tmp/oc  # one spe
 - The bake prints each sequence's size and fails past the caps: 96 KiB per sequence (T1 + T2 + accent sheets),
   4 MiB for everything that ships (index.json and all sheets; `src/` is left out of the package). Same sources give
   the same bytes.
-- **Budget: aim for at most 600 KiB of baked sheets per species** (sum the sizes the bake prints). Five species and
-  their backgrounds share the 4 MiB. Slow or nearly still sequences (3.4 s breathing loops, long fades) need few frames:
-  raise their `frameMs` (170–250) rather than baking frames that barely differ.
+- **Budget: aim for at most 600 KiB of baked sheets per species** (sum the sizes the bake prints). Six species (octopus,
+  bee, ant, orca, owl, starling) and their backgrounds share the 4 MiB. Slow or nearly still sequences (3.4 s breathing
+  loops, long fades) need few frames: raise their `frameMs` (170–250) rather than baking frames that barely differ.
 
 ## Layout
 
-`src/<species>/<actor>/<name>.json`, its key SVGs beside it. `<actor>` is `director`, `worker` or `fx`. Sequence names
-are the renderer's poses: `ready`, `work`, `quiet`, `submit`, `review`, `accepted`, `unmet`, `blocked`, `excluded`,
-`rest`, `waiting-user`, `finale`, `lights-out`, `gather`; workers also play `user-steer` and `user-stop`; `fx/background`
-is the species' backdrop. A species handoff plays the leaving species' `excluded` and the arriving one's `gather`.
+`src/<species>/<actor>/<name>.json`, its key SVGs beside it. `<actor>` is `director`, `worker` or `fx`. Bake exactly the
+sequences the scene can ask for (`requestableSequences` in `src/view/stage/scene.ts`): a test fails on a requestable
+sequence that is not baked and on a baked one nothing requests.
+
+| Species | Sequences |
+|---|---|
+| octopus, bee, ant, orca | `fx/background`; director `work`, `rest`, `waiting-user`, `finale`, `lights-out`, `excluded`, `gather`; worker `ready`, `work`, `quiet`, `submit`, `review`, `accepted`, `unmet`, `blocked`, `excluded`, `rest`, `waiting-user`, `finale`, `lights-out`, `gather`, `user-steer`, `user-stop` |
+| owl | `fx/background`; director `work`, `rest`, `waiting-user`, `finale`, `lights-out`, `excluded`, `gather`, `edit` (no workers) |
+| starling | `fx/background`; director `gather`; worker `fly` (one bird of the flock) |
+
+A species handoff plays the leaving species' `excluded` and the arriving one's `gather`.
 
 ```json
 {

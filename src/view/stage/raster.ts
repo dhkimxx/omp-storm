@@ -1,5 +1,5 @@
 /**
- * The stage as pixels, for the T1 image and the T2 half-block cells: one opaque frame composited from the scene (B0:
+ * The stage as pixels, for the T1 image and the T2 half-block cells: one opaque frame composited from the scene (the image spike, `docs/spikes.md` S0:
  * one image per frame), in the stage's own night (or day) colour. Scene coordinates are braille dots (2 by 4 per cell);
  * T1 has 9x18 pixels per cell (4.5 per dot), T2 one pixel per half cell (0.5 per dot).
  *

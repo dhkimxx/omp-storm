@@ -1,6 +1,7 @@
 /**
- * B4 preview: `scripts/lane-preview.ts` can show every species, every handoff of the plan's species-change table and
- * the tour. Each scenario is cut the way the player cuts it and read through the real sequencer.
+ * The preview: `scripts/lane-preview.ts` can show every species, every handoff of the species-change table
+ * (`docs/stage.md` "종 전환") and the tour. Each scenario is cut the way the player cuts it and read through the real
+ * sequencer.
  */
 import { describe, expect, test } from "bun:test";
 import { laneViewFrame } from "../src/view/lane/frame.ts";

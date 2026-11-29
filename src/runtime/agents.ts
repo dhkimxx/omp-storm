@@ -107,6 +107,12 @@ export function noteAgentRun(id: string, runId: string, scope: string): void {
 	delete e.review;
 	delete (e as ReviewEvidenceEntry).reviewLog;
 	delete (e as ReviewEvidenceEntry).reviewLogOverflow;
+	// The lane belongs to the run that placed the worker; the next turn's start says which lane it has in the new run.
+	delete e.lane;
+	// The director's follow-ups and the user's hub turns and stops are counted per run: each run's record holds only its own.
+	e.followUps = 0;
+	delete e.userTurns;
+	delete e.userStops;
 	moveToRun(record, runId);
 }
 
@@ -115,6 +121,8 @@ export function noteAgentStart(input: {
 	name: string;
 	parentId?: string;
 	role?: string;
+	/** The lane its run placed it on (`null`: placed outside the plan); absent when the run has no spawn or grant for it. */
+	lane?: string | null;
 	runId?: string;
 	scope: string;
 	now: number;
@@ -130,6 +138,7 @@ export function noteAgentStart(input: {
 		if (input.parentId !== undefined) e.parentId = input.parentId;
 		if (input.role !== undefined) e.role = input.role;
 		if (input.runId !== undefined) noteAgentRun(input.id, input.runId, input.scope);
+		if (input.lane !== undefined) e.lane = input.lane;
 		return;
 	}
 	prune(input.now);
@@ -147,6 +156,7 @@ export function noteAgentStart(input: {
 	if (input.parentId !== undefined) entry.parentId = input.parentId;
 	if (input.role !== undefined) entry.role = input.role;
 	if (input.runId !== undefined) entry.runId = input.runId;
+	if (input.lane !== undefined) entry.lane = input.lane;
 	remember(key, entry, input.scope);
 }
 

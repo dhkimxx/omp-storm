@@ -65,6 +65,19 @@ export function busyState(state: LaneState | undefined): boolean {
 	return state === "running" || state === "quiet" || state === "reviewing";
 }
 
+let tracksMemo: { lanes: readonly LaneTrack[]; gone: readonly LaneTrack[]; all: readonly LaneTrack[] } | undefined;
+
+/**
+ * The tracks the stage reads: the drawn lanes, then the closed history of lanes the run dropped (`gone`). An index
+ * below `snapshot.lanes.length` is a drawn lane; one above it a gone lane, which no picture draws.
+ */
+export function stageTracks(snapshot: LaneSnapshot): readonly LaneTrack[] {
+	const gone = snapshot.gone;
+	if (gone === undefined || gone.length === 0) return snapshot.lanes;
+	if (tracksMemo?.lanes !== snapshot.lanes || tracksMemo.gone !== gone) tracksMemo = { lanes: snapshot.lanes, gone, all: [...snapshot.lanes, ...gone] };
+	return tracksMemo.all;
+}
+
 /** The rows 4 to 8: who works at `at`, without the phase and the gathering. */
 function workCast(snapshot: LaneSnapshot, at: number): { rule: CastRule; species: Species } {
 	let busy = 0;
@@ -74,7 +87,7 @@ function workCast(snapshot: LaneSnapshot, at: number): { rule: CastRule; species
 	let writeWaiting = false;
 	let review = false;
 	let job = false;
-	for (const lane of snapshot.lanes) {
+	for (const lane of stageTracks(snapshot)) {
 		const state = stateAt(lane, at);
 		const intent = intentOf(lane);
 		if ((state === "reserved" || state === "waiting") && intent === "write") writeWaiting = true;

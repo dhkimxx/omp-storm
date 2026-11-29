@@ -12,8 +12,10 @@
  *   keeps a frame cheap over SSH.
  * - "256": the nearest xterm 256-colour index; runs of the same index share one code.
  *
- * Every row is exactly `cw` cells wide. Text is measured in display cells, so a Korean syllable takes two.
+ * Every row is exactly `cw` cells wide as the host measures it: text is cut into graphemes and each one takes the
+ * cells the host's `visibleWidth` gives it, so a Korean syllable or an emoji takes two.
  */
+import { visibleWidth } from "../../tui/kit.ts";
 import { blue, green, grey, type Look, mix, type Rgb, red } from "./colour.ts";
 
 /** Shapes the energy-to-blend curve: perceived brightness against linear-light mixing (gentler on a light terminal). */
@@ -41,21 +43,58 @@ const TEXT = 1;
 const CONTINUATION = 2;
 
 /**
- * Display cells of one code point: 0 for control, combining and joiner characters (a name can never smuggle an escape
- * sequence into a row), 2 for East Asian wide and emoji ranges, otherwise 1.
+ * Code points that take no cell and are never drawn: control, combining and joiner characters, variation selectors
+ * and the bidi controls (a name can never smuggle an escape sequence or a text-direction override into a row).
  */
-export function charWidth(code: number): number {
-	if (code < 0x20 || (code >= 0x7f && code < 0xa0) || (code >= 0x300 && code <= 0x36f) || code === 0x200d || (code >= 0xfe00 && code <= 0xfe0f)) return 0;
-	return (code >= 0x1100 && code <= 0x115f) || (code >= 0x2e80 && code <= 0xa4cf) || (code >= 0xac00 && code <= 0xd7a3) ||
-		(code >= 0xf900 && code <= 0xfaff) || (code >= 0xfe30 && code <= 0xfe6f) || (code >= 0xff00 && code <= 0xff60) ||
-		(code >= 0xffe0 && code <= 0xffe6) || (code >= 0x1f300 && code <= 0x1faff) || (code >= 0x20000 && code <= 0x3fffd)
-		? 2 : 1;
+function unseen(code: number): boolean {
+	return code < 0x20 || (code >= 0x7f && code < 0xa0) || (code >= 0x300 && code <= 0x36f) || code === 0x61c ||
+		(code >= 0x200b && code <= 0x200f) || (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) ||
+		(code >= 0xfe00 && code <= 0xfe0f) || code === 0xfeff;
 }
 
-/** Display cells of a text (see `charWidth`). */
+/** Display cells of one code point drawn alone: 0 for the unseen ones, else what the host measures (1 or 2). */
+export function charWidth(code: number): number {
+	if (unseen(code)) return 0;
+	if (code < 0x7f) return 1;
+	if (code >= 0xac00 && code <= 0xd7a3) return 2;
+	return Math.min(2, visibleWidth(String.fromCodePoint(code)));
+}
+
+const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/**
+ * Whether every code point of `text` is a grapheme of its own whatever stands beside it (Latin, Hangul syllables,
+ * the punctuation, arrows and box glyphs the view writes): such a text is walked by code point.
+ */
+function simple(text: string): boolean {
+	for (let i = 0; i < text.length; i++) {
+		const c = text.charCodeAt(i);
+		if (c < 0x300 || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0x2010 && c <= 0x2027) || (c >= 0x2190 && c <= 0x21ff) || (c >= 0x2500 && c <= 0x259f)) continue;
+		return false;
+	}
+	return true;
+}
+
+/** The pieces of `text` a terminal draws as one glyph each: its code points when `simple`, else its graphemes without the unseen code points. */
+function glyphs(text: string): Iterable<string> {
+	if (simple(text)) return text;
+	let kept = "";
+	for (const char of text) if (!unseen(char.codePointAt(0)!)) kept += char;
+	const out: string[] = [];
+	for (const { segment } of segmenter.segment(kept)) out.push(segment);
+	return out;
+}
+
+/** Display cells of one piece of `glyphs`: 0 (not drawn), 1 or 2. */
+function glyphWidth(glyph: string): number {
+	const code = glyph.codePointAt(0)!;
+	return glyph.length === (code > 0xffff ? 2 : 1) ? charWidth(code) : Math.min(2, visibleWidth(glyph));
+}
+
+/** Display cells of a text as the canvas draws it (what the host measures for the drawn row). */
 export function textWidth(text: string): number {
 	let width = 0;
-	for (const char of text) width += charWidth(char.codePointAt(0)!);
+	for (const glyph of glyphs(text)) width += glyphWidth(glyph);
 	return width;
 }
 
@@ -152,9 +191,9 @@ export class Canvas {
 
 	/**
 	 * Puts ordinary text on the cells starting at cell (cx, cy), replacing dots there. Returns the display cells the text
-	 * occupies. A wide character (a Korean syllable) takes two cells and is never split: if it would not fit before the
-	 * right edge, drawing stops there; a wide character that starts left of the canvas is skipped whole. Control and
-	 * combining characters take no cell and are dropped. Overwriting one half of an earlier wide character clears both.
+	 * occupies. A wide glyph (a Korean syllable, an emoji) takes two cells and is never split: if it would not fit before
+	 * the right edge, drawing stops there; a wide glyph that starts left of the canvas is skipped whole. Control,
+	 * combining and bidi characters take no cell and are dropped. Overwriting one half of an earlier wide glyph clears both.
 	 */
 	text(cx: number, cy: number, text: string, colour: Rgb, energy: number = 1, bold: boolean = false): number {
 		const row = Math.floor(cy);
@@ -162,8 +201,8 @@ export class Canvas {
 		const e = energy > MAX_ENERGY ? MAX_ENERGY : energy;
 		let at = Math.floor(cx);
 		let used = 0;
-		for (const char of text) {
-			const w = charWidth(char.codePointAt(0)!);
+		for (const char of glyphs(text)) {
+			const w = glyphWidth(char);
 			if (w === 0) continue;
 			if (at + w > this.cw) break;
 			if (at >= 0) {

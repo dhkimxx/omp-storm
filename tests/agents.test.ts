@@ -16,6 +16,8 @@ import {
 	noteAgentRun,
 	noteAgentStart,
 	noteAgentUsage,
+	noteAgentUserStop,
+	noteAgentUserTurn,
 	noteRegistryAgent,
 	noteVerdictTree,
 	resetAgents,
@@ -111,17 +113,30 @@ describe("agent ledger", () => {
 	});
 
 	test("noteAgentRun moves an entry to a run, starting its run-scoped fields over; the same run is a no-op", () => {
-		start({ id: "A", name: "storm-implementer", role: "implementer", parentId: "Main", runId: "r1", now: T0 });
+		start({ id: "A", name: "storm-implementer", role: "implementer", parentId: "Main", runId: "r1", lane: "api", now: T0 });
 		change("A", T0 + 1_000);
 		review("A", { data: { overall_correctness: "correct" } }, T0 + 2_000);
+		followUp("A");
+		noteAgentUserTurn("A", LEDGER_SCOPE);
+		noteAgentUserTurn("A", LEDGER_SCOPE);
+		noteAgentUserStop("A", LEDGER_SCOPE);
 		run("A", "r1");
-		expect(listAgents()[0]).toMatchObject({ runId: "r1", changes: 1, lastChangeAt: T0 + 1_000, lastVerdict: { at: T0 + 2_000, correct: true } });
+		expect(listAgents()[0]).toMatchObject({ runId: "r1", lane: "api", followUps: 1, userTurns: 2, userStops: 1, changes: 1, lastChangeAt: T0 + 1_000, lastVerdict: { at: T0 + 2_000, correct: true } });
 		run("A", "r2");
 		expect(listAgents({ runId: "r2" })[0]).toMatchObject({ id: "A", name: "storm-implementer", role: "implementer", parentId: "Main", state: "running" });
 		expect(listAgents()[0]?.changes).toBeUndefined();
 		expect(listAgents()[0]?.lastChangeAt).toBeUndefined();
 		expect(listAgents()[0]?.lastVerdict).toBeUndefined();
 		expect(listAgents()[0]?.review).toBeUndefined();
+		// Each run's record counts only its own director follow-ups and the user's own hub turns and stops, and the lane an
+		// earlier run placed the worker on is not this run's.
+		expect(listAgents()[0]?.followUps).toBe(0);
+		expect(listAgents()[0]?.userTurns).toBeUndefined();
+		expect(listAgents()[0]?.userStops).toBeUndefined();
+		expect(listAgents()[0]?.lane).toBeUndefined();
+		// The next turn's start says which lane it has in the new run.
+		start({ id: "A", name: "storm-implementer", runId: "r2", lane: null, now: T0 + 3_000 });
+		expect(listAgents()[0]?.lane).toBeNull();
 		run("X", "r2");
 		expect(listAgents()).toHaveLength(1);
 	});

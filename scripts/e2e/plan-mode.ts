@@ -13,7 +13,9 @@
  *      submits it with `propose`; Storm does not refuse the call (omp's own plan review then opens). On the real host
  *      `propose` is not a tool of its own while `bash` is enabled: the model runs the command `propose <slug>` with
  *      `bash` (a direct `propose` call answers "Tool propose not found"), so that exact command is what Storm admits;
- *   3. the user approves the plan keeping the context; plan mode is off, and the same manual start now opens a run.
+ *   3. the user approves the plan keeping the context; plan mode is off, and the director's same `storm plan` (the one it
+ *      previewed while plan mode was on, step 1b) now opens the automatic run, which finishes with that plan;
+ *   4. the same manual start now opens a run.
  *
  * Seen on the real host (omp 19.2.1, the first run of this scenario): `/plan` toggles plan mode with no further dialog.
  *
@@ -21,7 +23,7 @@
  *   E2E_PORT=18809 E2E_WORK=/tmp/storm-e2e-plan-mode ./node_modules/.bin/bun scripts/e2e/plan-mode.ts
  */
 import { PLAN_MODE_START_REFUSAL } from "../../src/runtime/controller.ts";
-import { PLAN_PREVIEW_HEAD } from "../../src/tool/storm-tool.ts";
+import { PLAN_PREVIEW_HEAD, PLAN_PREVIEW_NEXT_AUTO } from "../../src/tool/storm-tool.ts";
 import { SUPERVISOR_REASONS } from "../../src/policy/supervisor.ts";
 import { focused, KEY, LlmCursor, prepare, startFakeLlm, type Step, StormFiles, Suite, Tui, until } from "./harness.ts";
 import { installProfile, MAIN, Sessions } from "./phase1-kit.ts";
@@ -86,7 +88,7 @@ async function main(): Promise<void> {
 			check("a manual start while plan mode is on is refused, and the screen says why", screenHas(tui, PLAN_MODE_START_REFUSAL));
 			check("no run was opened and the director got no request", files.runIds().size === before.size && llm.of("main").length === 0, JSON.stringify({ runs: files.runIds().size, main: llm.of("main").length }));
 
-			// 1b. O4: the director previews its plan with `storm plan`; the tool is offered in plan mode, answers the preview, and
+			// 1b. Plan preview: the director previews its plan with `storm plan`; the tool is offered in plan mode, answers the preview, and
 			// opens no run and spawns nothing.
 			const previewing = new LlmCursor(env);
 			const previewRuns = files.runIds();
@@ -97,15 +99,18 @@ async function main(): Promise<void> {
 				return at < 0 ? undefined : main[at + 1]?.lastTool;
 			}, 90_000, "the answer to storm plan in plan mode");
 			check("storm plan in plan mode answers the preview", preview.includes(PLAN_PREVIEW_HEAD) && preview.includes("Probe0") && preview.includes("probe-answer"), preview);
+			check("the preview's next step is the automatic start this session is set for", flat(preview).includes(flat(PLAN_PREVIEW_NEXT_AUTO)), preview);
 			check(
 				"the preview opened no run and spawned no worker",
 				files.runIds().size === previewRuns.size && !previewing.of("main").some(entry => entry.decision.tool === "task"),
 				JSON.stringify({ runs: files.runIds().size }),
 			);
 
-			// 2. The director, under automatic delegation with plan mode on, writes its plan note and submits it.
+			// 2. The director, under automatic delegation with plan mode on, writes its plan note and submits it. Once the plan
+			// is approved, the same turn goes on with the same `storm plan` the preview answered, then spawns its lane.
 			const directed = new LlmCursor(env);
-			const steps: Step[] = [{ edit: PLAN_NOTE, content: "# e2e plan\n- read the fixture\n" }, { bash: `propose ${PLAN_SLUG}` }];
+			const beforeAuto = files.runIds();
+			const steps: Step[] = [{ edit: PLAN_NOTE, content: "# e2e plan\n- read the fixture\n" }, { bash: `propose ${PLAN_SLUG}` }, ...START_STEPS];
 			const mark = await tui.submit(`plan the work, then submit it E2E-STEPS ${b64(steps)}`);
 			// Either omp's plan review opens (the call went through Storm's gate) or the call is answered at once (refused).
 			const reached = await until(() => {
@@ -125,8 +130,23 @@ async function main(): Promise<void> {
 				reached.answer ?? "(no answer: the plan review opened)",
 			);
 
-			// 3. The user approves with the context kept; plan mode is off and the same manual start now opens a run.
+			// 3. The user approves with the context kept; plan mode is off and the director's same `storm plan` opens the
+			// automatic run with that plan, which finishes.
 			if (reached.answer === undefined) await approveKeepingContext(tui, mark);
+			const opened = await until(() => {
+				const entries = directed.of("main");
+				const at = entries.findIndex(entry => entry.decision.tool === "storm");
+				return at < 0 ? undefined : entries[at + 1]?.lastTool;
+			}, 120_000, "the answer to storm plan after plan mode");
+			check("after the plan is approved the same storm plan opens an automatic run", opened.includes("자동 위임 실행(") && !opened.includes(PLAN_PREVIEW_HEAD), opened);
+			const auto = await files.finishedRun(beforeAuto, 150_000);
+			check(
+				"that run has the previewed plan and finishes with its result accepted",
+				auto.plan?.lanes.some(lane => lane.name === "Probe0") === true && auto.results?.some(row => row.id === "probe-answer" && row.state === "accepted") === true,
+				JSON.stringify({ plan: auto.plan?.lanes.map(lane => lane.name), results: auto.results }),
+			);
+
+			// 4. Plan mode stays off: the same manual start now opens a run too.
 			await Bun.sleep(2_000);
 			const startedAfter = files.runIds();
 			await tui.submit(manualStart);
@@ -139,7 +159,7 @@ async function main(): Promise<void> {
 		} finally {
 			await tui.close();
 		}
-	}, 420_000);
+	}, 600_000);
 }
 
 let code = 1;

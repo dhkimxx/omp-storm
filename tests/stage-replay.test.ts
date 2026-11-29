@@ -1,5 +1,5 @@
 /**
- * B4 record consistency: the stage never shows what the record does not say.
+ * Record consistency (`docs/stage.md` "검수 기준"): the stage never shows what the record does not say.
  *
  * Each case is a run told as ledger changes over time (`Ledger`): plans, spawns, deliveries, judgments, blocks,
  * refusals, phases, rounds, spend, the user's direct turns and stops, exclusions. Every change is one observation of
@@ -140,8 +140,11 @@ class Ledger {
 		this.emit("blocked", row.lane);
 	}
 
+	/** The user's exclusion as the controller applies it: the row leaves the scope and its lane leaves the plan. */
 	exclude(rowId: string): void {
-		this.results.get(rowId)!.scope = "excluded-by-user";
+		const row = this.results.get(rowId)!;
+		row.scope = "excluded-by-user";
+		this.lanes = this.lanes.filter(lane => lane.name !== row.lane);
 	}
 
 	setPhase(phase: RunPhase): void {
@@ -632,13 +635,62 @@ describe("the view opens late: nothing settled before it looked is played", () =
 });
 
 describe("the plan is stable frame to frame", () => {
-	test("a snapshot advanced only in time keeps the same plan", () => {
+	test("a snapshot advanced only in time keeps the same plan, also while a worker runs (the live branch)", () => {
 		const timeline = new LaneTimeline();
 		const ledger = new Ledger();
 		ledger.plan(P2);
+		ledger.spawn(P2[0]!.name, "w1", "implementer");
 		timeline.observe(ledger.record(), "working", START);
 		const a = timeline.snapshot(START + 1_000);
 		const b = timeline.snapshot(START + 2_000);
+		// A running worker makes every snapshot carry fresh lane objects (its activity): the plan must not care.
+		expect(b.lanes).not.toBe(a.lanes);
 		expect(stagePlan(b)).toBe(stagePlan(a));
+	});
+});
+
+describe("a change of the plan keeps what the record proved before it", () => {
+	test("a replan that drops the writer: the octopus that stood before it is not rewritten into a bee", () => {
+		const timeline = new LaneTimeline();
+		const ledger = new Ledger();
+		ledger.plan([lane("Reader", "explorer", [CLAW]), lane("Writer", "implementer", [BODY])]);
+		ledger.spawn("Reader", "r1", "explorer");
+		ledger.spawn("Writer", "w1", "implementer");
+		timeline.observe(ledger.record(), "working", START);
+		ledger.at = 19_990;
+		ledger.touch("r1");
+		ledger.touch("w1");
+		timeline.observe(ledger.record(), "working", START + ledger.at);
+		const before = timeline.snapshot(START + 19_990);
+		expect(stageAt(before, 19_990).species).toBe("octopus");
+		ledger.at = 20_000;
+		ledger.plan([lane("Reader", "explorer", [CLAW])]);
+		ledger.touch("r1");
+		timeline.observe(ledger.record(), "working", START + ledger.at);
+		const after = timeline.snapshot(START + 20_100);
+		// The writer is gone from the picture but not from the record the stage reads.
+		expect(after.lanes.map(track => track.name)).toEqual(["Reader"]);
+		expect(after.gone?.map(track => track.name)).toEqual(["Writer"]);
+		expect(stageAt(after, 19_990).species).toBe("octopus");
+		expect(stagePlan(after).transitions.find(item => item.at >= 20_000)).toMatchObject({ from: "octopus", to: "starling" });
+		// Nothing draws the dropped lane.
+		const scene = stageScene({ snapshot: after, moment: stageAt(after, 20_100), cols: 36, rows: 4, t: 20_100, motion: true });
+		expect(scene.individuals.every(item => item.lane < after.lanes.length)).toBe(true);
+	});
+
+	test("a result the user excluded is drawn excluded, though its lane left the plan", () => {
+		const timeline = new LaneTimeline();
+		const ledger = new Ledger();
+		ledger.plan([lane("Api", "implementer", [BODY]), lane("Docs", "implementer", [HEAD])]);
+		timeline.observe(ledger.record(), "working", START);
+		ledger.at = 5_000;
+		ledger.exclude(HEAD);
+		timeline.observe(ledger.record(), "working", START + ledger.at);
+		const snapshot = timeline.snapshot(START + 6_000);
+		const docs = snapshot.lanes.find(track => track.name === "Docs")!;
+		expect(docs.spans.at(-1)!.state).toBe("excluded");
+		expect(docs.pieces).toEqual([{ id: HEAD, state: "pending", excluded: true }]);
+		const scene = stageScene({ snapshot, moment: stageAt(snapshot, 6_000), cols: 36, rows: 4, t: 6_000, motion: true });
+		expect(scene.pieces.find(piece => piece.id === HEAD)).toMatchObject({ excluded: true, alpha: 0.35 });
 	});
 });

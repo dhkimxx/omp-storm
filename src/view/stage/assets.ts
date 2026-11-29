@@ -1,7 +1,7 @@
 /**
  * The stage's art, behind one interface: every individual plays a sequence `<species>/<actor>/<name>` and asks it for the
  * frame at a time. Both tiers are straight-alpha RGBA, so overlapping sprites, weather and background composite in one
- * pixel space (B0): a T1 frame at `T1_CELL_PX` per cell, a T2 frame at half-block resolution (one pixel per half cell;
+ * pixel space (one composited picture per frame, `docs/spikes.md` S0): a T1 frame at `T1_CELL_PX` per cell, a T2 frame at half-block resolution (one pixel per half cell;
  * the T2 renderer emits `▀` with the top pixel as foreground and the bottom as background). The T3 braille stage
  * samples the T1 frame at dot resolution. The scene decides who stands where and which sequence plays; the art only
  * says how it looks.

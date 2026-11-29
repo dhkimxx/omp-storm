@@ -11,7 +11,7 @@ import { isolationPolicyProblem } from "../discovery/settings.ts";
 import type { CredentialProbe } from "../policy/model-check.ts";
 import { teamSelectors } from "../policy/model-check.ts";
 import { type OmpModeBlock, ompModeBlock } from "../policy/omp-mode.ts";
-import { APPROVAL_CHECK, roleCredentialBlock, shadowBlock, stripEffort, teamGate, usableRole } from "../policy/spawn.ts";
+import { APPROVAL_CHECK, CREDENTIAL_LATE, credentialsLate, roleCredentialBlock, shadowBlock, stripEffort, teamGate, usableRole } from "../policy/spawn.ts";
 import { roleTitle } from "../roles.ts";
 import { isolationApplies, isolationOff } from "../runtime/lanes.ts";
 import type { ExplicitSettings, SpawnState, StormConfig } from "../types.ts";
@@ -91,11 +91,6 @@ const MODE_TEXT: Readonly<Record<"goal" | "loop" | "plan" | "vibe", { detail: st
 	vibe: { detail: "vibe 모드가 켜져 있습니다. /storm 으로 시작하면 vibe 모드를 끌지 묻고, 자동 위임은 시작하지 않습니다.", command: "/vibe" },
 };
 
-/** The explicit backend a command names: APFS on macOS, a plain copy elsewhere (works on every filesystem). */
-function backendCommand(platform: string): string {
-	return `omp config set isolation.backend ${platform === "darwin" ? "apfs" : "rcopy"}`;
-}
-
 function teamItem(state: SpawnState): PreflightItem {
 	const gate = teamGate(state);
 	const block = gate.ok ? shadowBlock(state) : gate.block;
@@ -109,49 +104,77 @@ function providers(selectors: readonly string[]): string[] {
 	return [...new Set(selectors.map(selector => selector.split("/")[0] ?? selector))];
 }
 
+/**
+ * Bare `/login`: omp's `/login <id>` knows only its OAuth provider ids and reads any other argument as a manual callback,
+ * so a provider name from a model selector is not a runnable argument. The sentence names the providers instead.
+ */
+export const LOGIN_COMMAND = "/login";
+
 function authItem(config: StormConfig, credentials: CredentialProbe | undefined): PreflightItem {
 	if (credentials === undefined) return { key: "auth", status: "notice", label: PREFLIGHT_LABEL.auth, detail: "로그인 상태를 확인하지 않았습니다." };
-	const blocked: string[] = [];
-	const missing: string[] = [];
+	const lost: string[] = [];
+	const late: string[] = [];
 	for (const [key, role] of Object.entries(config.roles)) {
 		if (!usableRole(config, key)) continue;
 		const block = roleCredentialBlock(role.agent, key, role.models, { authenticated: credentials.ok, slow: credentials.slow });
-		if (block) blocked.push(`${roleTitle(key)} 역할(${role.models.map(stripEffort).join(", ")})`);
+		if (block === undefined) continue;
+		const selectors = role.models.map(stripEffort);
+		// The gate's own split: every model only late is a late answer, not a lost login.
+		(credentialsLate(selectors, credentials.slow) ? late : lost).push(`${roleTitle(key)} 역할(${selectors.join(", ")})`);
 	}
-	for (const selector of teamSelectors(config)) if (!credentials.ok.has(selector.toLowerCase())) missing.push(selector);
-	const login = missing.length > 0 ? `/login ${providers(missing).join(" · /login ")}` : undefined;
-	if (blocked.length > 0) {
-		return {
-			key: "auth",
-			status: "blocked",
-			label: PREFLIGHT_LABEL.auth,
-			detail: `승인된 모델이 모두 인증되지 않은 역할: ${blocked.join(", ")}. 이 역할의 워커는 시작하지 않습니다. omp에서 Provider에 로그인하거나 API 키를 설정하세요.`,
-			...(login ? { command: login } : {}),
-		};
+	const missing: string[] = [];
+	const slow: string[] = [];
+	for (const selector of teamSelectors(config)) {
+		const id = selector.toLowerCase();
+		if (credentials.ok.has(id)) continue;
+		(credentials.slow.has(id) ? slow : missing).push(selector);
 	}
-	if (missing.length > 0) {
-		return {
-			key: "auth",
-			status: "notice",
-			label: PREFLIGHT_LABEL.auth,
-			detail: `인증되지 않은 모델은 빼고 시작합니다: ${missing.join(", ")}`,
-			...(login ? { command: login } : {}),
-		};
-	}
-	return { key: "auth", status: "ok", label: PREFLIGHT_LABEL.auth, detail: "모든 역할의 모델이 인증됨" };
+	const login = `omp에서 Provider(${providers(missing).join(", ")})에 로그인하거나 API 키를 설정하세요.`;
+	const recheck = `${CREDENTIAL_LATE} 잠시 뒤 /storm status 로 다시 확인하세요.`;
+	const parts: string[] = [];
+	if (lost.length > 0) parts.push(`승인된 모델이 모두 인증되지 않은 역할: ${lost.join(", ")}. 이 역할의 워커는 시작하지 않습니다.`);
+	if (late.length > 0) parts.push(`로그인 확인이 늦어 확인될 때까지 워커를 시작하지 않는 역할: ${late.join(", ")}. ${recheck}`);
+	const others = lost.length + late.length === 0;
+	if (others && missing.length > 0) parts.push(`인증되지 않은 모델은 빼고 시작합니다: ${missing.join(", ")}.`);
+	if (others && slow.length > 0) parts.push(`로그인 확인이 늦은 모델: ${slow.join(", ")}. ${recheck}`);
+	if (missing.length > 0) parts.push(login);
+	if (parts.length === 0) return { key: "auth", status: "ok", label: PREFLIGHT_LABEL.auth, detail: "모든 역할의 모델이 인증됨" };
+	return {
+		key: "auth",
+		status: others ? "notice" : "blocked",
+		label: PREFLIGHT_LABEL.auth,
+		detail: parts.join(" "),
+		...(missing.length > 0 ? { command: LOGIN_COMMAND } : {}),
+	};
 }
 
+/** What each managed-launch setting the integration needs is called, and the command that sets it. */
+function integrationFix(code: string, platform: string): { key: string; command: string; fixed: Partial<IsolationReading> } {
+	if (code === "isolation-merge-not-patch") return { key: "task.isolation.merge", command: PREFLIGHT_COMMAND.isolationMerge, fixed: { merge: "patch" } };
+	if (code === "isolation-ai-commit-helper") return { key: "task.isolation.commits", command: PREFLIGHT_COMMAND.isolationCommits, fixed: { commits: "generic" } };
+	// The explicit backend a command names: APFS on macOS, a plain copy elsewhere (works on every filesystem).
+	const backend = platform === "darwin" ? "apfs" : "rcopy";
+	return { key: "isolation.backend", command: `omp config set isolation.backend ${backend}`, fixed: { backend } };
+}
+
+/**
+ * Every isolation setting that would refuse a start, each with its own command, so one round of commands clears them
+ * all: `enabled` and `apply` are read independently, and the integration settings (when the host admits managed
+ * launches) are each read past the earlier ones by the managed launch's own predicate.
+ */
 function isolationItems(config: StormConfig, input: PreflightInput): PreflightItem[] {
 	const team = config.isolation === "isolated";
 	// A team that says isolated places every worker isolated; a shared team only its reason-marked lanes and isolated items.
 	const failing = team ? "blocked" : "notice";
 	const scope = team ? "팀 설정이 격리라 워커를 시작하지 않습니다." : "격리 레인과 isolated 항목은 시작하지 않습니다(공유 레인은 그대로 돕니다).";
 	const host = input.isolation;
+	const items: PreflightItem[] = [];
 	if (isolationOff(host)) {
 		const state = host.enabled === false ? "꺼져 있습니다" : "켜져 있는지 확인하지 못했습니다";
-		return [{ key: "task.isolation.enabled", status: failing, label: PREFLIGHT_LABEL.isolationEnabled, detail: `omp 격리가 ${state}. ${scope}`, command: PREFLIGHT_COMMAND.isolationEnabled }];
+		items.push({ key: "task.isolation.enabled", status: failing, label: PREFLIGHT_LABEL.isolationEnabled, detail: `omp 격리가 ${state}. ${scope}`, command: PREFLIGHT_COMMAND.isolationEnabled });
+	} else {
+		items.push({ key: "task.isolation.enabled", status: "ok", label: PREFLIGHT_LABEL.isolationEnabled, detail: "켜짐" });
 	}
-	const items: PreflightItem[] = [{ key: "task.isolation.enabled", status: "ok", label: PREFLIGHT_LABEL.isolationEnabled, detail: "켜짐" }];
 	if (isolationApplies(host)) {
 		const state = host.apply === true ? "켜져 있습니다" : "꺼져 있는지 확인하지 못했습니다";
 		items.push({
@@ -161,23 +184,20 @@ function isolationItems(config: StormConfig, input: PreflightInput): PreflightIt
 			detail: `격리 결과를 부모 작업 트리에 자동 적용하는 설정이 ${state}. ${scope}`,
 			command: PREFLIGHT_COMMAND.isolationApply,
 		});
-		return items;
+	} else {
+		items.push({ key: "task.isolation.apply", status: "ok", label: PREFLIGHT_LABEL.isolationApply, detail: "꺼짐" });
 	}
-	items.push({ key: "task.isolation.apply", status: "ok", label: PREFLIGHT_LABEL.isolationApply, detail: "꺼짐" });
 	if (!input.integration) return items;
-	const problem = isolationPolicyProblem(host);
-	if (problem === undefined) {
-		items.push({ key: "integration", status: "ok", label: PREFLIGHT_LABEL.integration, detail: `merge patch · backend ${String(host.backend)}` });
-		return items;
+	// `enabled` and `apply` have their items above; the rest is read as if they held, one setting at a time.
+	let rest: IsolationReading = { ...host, enabled: true, apply: false };
+	const open: PreflightItem[] = [];
+	for (let problem = isolationPolicyProblem(rest); problem !== undefined && open.length < 3; problem = isolationPolicyProblem(rest)) {
+		const fix = integrationFix(problem.code, input.platform ?? process.platform);
+		open.push({ key: fix.key, status: failing, label: `${PREFLIGHT_LABEL.integration} (${fix.key})`, detail: `${problem.reason} 통합할 격리 실행을 시작하지 않습니다.`, command: fix.command });
+		rest = { ...rest, ...fix.fixed };
 	}
-	const command =
-		problem.code === "isolation-merge-not-patch"
-			? PREFLIGHT_COMMAND.isolationMerge
-			: problem.code === "isolation-ai-commit-helper"
-				? PREFLIGHT_COMMAND.isolationCommits
-				: backendCommand(input.platform ?? process.platform);
-	items.push({ key: "integration", status: failing, label: PREFLIGHT_LABEL.integration, detail: `${problem.reason} 통합할 격리 실행을 시작하지 않습니다.`, command });
-	return items;
+	if (open.length === 0) items.push({ key: "integration", status: "ok", label: PREFLIGHT_LABEL.integration, detail: `merge patch · backend ${String(host.backend)}` });
+	return [...items, ...open];
 }
 
 function modeItem(modes: PreflightInput["modes"]): PreflightItem | undefined {

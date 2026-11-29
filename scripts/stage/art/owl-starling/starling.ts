@@ -1,4 +1,4 @@
-/** The starling flock bird (`worker/fly`) and the lead bird (`director/gather`, `director/excluded`). Run through gen.ts. */
+/** The starling flock bird (`worker/fly`) and the lead bird (`director/gather`). Run through gen.ts. */
 import { rmSync } from "node:fs";
 import { f, type Key, SRC, write } from "./owl.ts";
 
@@ -56,14 +56,5 @@ export function writeStarling(): void {
 		...flaps,
 		{ at: 1700, pose: { flap: 0.15, glow: 0.7 }, ease: "out" },
 		{ at: 2400, pose: { flap: 0, dy: -0.5, glow: 0.6 } },
-	]);
-	// Leaving: a few strong beats and it is gone.
-	write(`${root}/director`, "excluded", { w: 36, h: 27, anchor: { x: 18, y: 13 }, frameMs: 83, durationMs: 1200, loop: false }, lead, [
-		{ at: 0, pose: { flap: 0 } },
-		{ at: 200, pose: { flap: 1, dy: -0.5 } },
-		{ at: 400, pose: { flap: -1, dy: -1.5, dx: 1 } },
-		{ at: 600, pose: { flap: 1, dy: -2.5, dx: 2, op: 0.8 } },
-		{ at: 800, pose: { flap: -1, dy: -3.5, dx: 3, op: 0.5 } },
-		{ at: 1200, pose: { flap: 1, dy: -5, dx: 5, op: 0 } },
 	]);
 }

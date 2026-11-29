@@ -1,5 +1,5 @@
 /**
- * B4 performance: what one stage frame costs at every stage size the lane view can give it.
+ * Stage performance (`docs/stage.md` "성능과 크기"): what one stage frame costs at every stage size the lane view can give it.
  *
  *   node_modules/.bin/bun scripts/stage/qa-bench.ts [--frames N] [--fake]
  *
@@ -11,10 +11,10 @@
  *   (`encodeStageFrame`), which is what the host transmits; its size is checked against the 32 KiB frame budget.
  * - T2 render: the half-block rows with the phrase row (`stageCellsFrame`); its size is the bytes the terminal gets.
  *
- * Frames advance at the widget's 85 ms tick, a few warm-up frames first (palette lookup table, sheet decoding). The
+ * Frames advance at the widget's 85 ms tick, a few warm-up frames first (sheet decoding; the palette lookup fills as frames meet colours). The
  * art is the baked art (with `--fake`, the tests' procedural fake art).
- * A species whose background is not baked yet gets a stand-in background of the stage's full size, so the composite
- * always pays for one.
+ * A species whose background art is missing (the fake art has none) gets a stand-in background of the stage's full
+ * size, so the composite always pays for one; the baked art has every background.
  */
 import { performance } from "node:perf_hooks";
 import type { LaneIntent, LaneSnapshot, LaneSpan, LaneState, LaneTrack } from "../../src/view/lane/model.ts";
@@ -35,6 +35,9 @@ const ROWS = [5, 8, 12] as const;
 class WithBackgrounds implements StageAssets {
 	readonly #frames = new Map<StageTier, StageFrame>();
 
+	/** Whether any stand-in background was drawn: the report says so. */
+	standIns = false;
+
 	constructor(readonly base: StageAssets) {}
 
 	meta(id: SequenceId): SequenceMeta | undefined {
@@ -42,6 +45,7 @@ class WithBackgrounds implements StageAssets {
 		if (kept !== undefined || !id.endsWith("/fx/background")) return kept;
 		const w = 48 * T1_CELL_PX.w;
 		const h = 12 * T1_CELL_PX.h;
+		this.standIns = true;
 		return { durationMs: 4_000, loop: true, size: { w, h }, anchor: { x: 0, y: 0 } };
 	}
 
@@ -183,7 +187,7 @@ function main(): void {
 			});
 		}
 	}
-	console.log(`stage frame cost, ${frames} frames per cast after ${WARMUP} warm-up, worst of ${CASES.join("/")}; art: ${fake ? "fake" : "baked"} + stand-in backgrounds`);
+	console.log(`stage frame cost, ${frames} frames per cast after ${WARMUP} warm-up, worst of ${CASES.join("/")}; art: ${fake ? "fake" : "baked"}${assets.standIns ? " + stand-in backgrounds" : ""}`);
 	console.log(`budget: ${CPU_BUDGET_MS} ms CPU per frame (p95), ${FRAME_BUDGET_BYTES / 1024} KiB per T1 frame (base64)`);
 	console.table(table);
 	if (over > 0) process.exitCode = 1;

@@ -706,7 +706,7 @@ wait();
 			"late.mjs",
 			`import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
-const grandchild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5200)"], {
+const grandchild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 9000)"], {
 	detached: true,
 	stdio: ["ignore", "inherit", "inherit"],
 });
@@ -718,8 +718,10 @@ process.exit(0);
 		await writeScript(root, "ok.mjs", "process.exit(0);\n");
 		let grandchild = 0;
 		try {
+			// The limit must outlast the script's own start on a loaded machine: the proof needs the grandchild to exist
+			// when the limit fires, and the script exits long before it.
 			const running = runJob(
-				{ name: "late", argv: [process.execPath, "late.mjs"], timeoutMs: 100 },
+				{ name: "late", argv: [process.execPath, "late.mjs"], timeoutMs: 2_000 },
 				root,
 				[],
 				{ targetFence: true, timings: TEST_TIMINGS },

@@ -257,8 +257,21 @@ export function modelMismatchNotice(agent: string, check: Extract<ChildCheck, { 
 		return `${agent} 워커를 멈췄습니다. 호스트가 이 워커의 추론 강도를 알려 주지 않아${role} 승인된 강도(${check.approved.join(", ")}) 이하로 도는지 확인할 수 없습니다. 사용자에게 알리고, 확인되기 전에는 같은 스폰을 다시 보내지 마세요.`;
 	}
 	const what = check.reason === "effort" ? "추론 강도" : "모델";
-	const approve = roleId === undefined ? "/storm 메뉴의 승인" : `/storm 메뉴의 '역할 ${roleTitle(roleId)}에 … 승인'`;
-	return `${agent} 워커를 멈췄습니다. 실제로 쓰인 ${what}: ${check.observed}. 이 값이${role} 승인 목록(${check.approved.join(", ")})에 없습니다. ${MODEL_CHANGE_CAUSES} 사용자에게 알리고, 확인되기 전에는 같은 스폰을 다시 보내지 마세요. 사용자가 이 값을 쓰려면 ${approve} 항목으로 승인 창을 거쳐 승인하고, 아니면 허브에서 원래 모델로 되돌린 뒤 이어 가면 됩니다.`;
+	// Without the worker's role (a reused worker this run first admitted by a follow-up has no spawn row) the menu never offers
+	// the stop as its own item; the ordinary edit item is what works.
+	const approve = roleId === undefined ? "/storm 메뉴의 '모델·effort 수정'" : `/storm 메뉴의 '역할 ${roleTitle(roleId)}에 … 승인'`;
+	return `${agent} 워커의 요청을 보내지 않았습니다. 실제로 쓰인 ${what}: ${check.observed}. 이 값이${role} 승인 목록(${check.approved.join(", ")})에 없습니다. ${MODEL_CHANGE_CAUSES} 사용자에게 알리고, 같은 스폰을 다시 보내지 마세요. 사용자가 허브에서 승인된 모델로 되돌리면 이 워커는 다음 지시(허브 입력이나 후속 지시)부터 이어 갑니다. 사용자가 이 값을 ${approve} 항목으로 승인하면 새로 시작하는 워커만 그 값으로 실행되고, 이 워커는 이전 승인 목록 그대로라 이어 가지 못합니다. 그때는 그 작업을 새 워커에 보내세요.`;
+}
+
+/**
+ * The same stop as the user sees it, in the worker's own view: why its request was not sent and the two ways on. Short; the
+ * director gets the whole sentence.
+ */
+export function modelStopUserNotice(check: { reason: "model" | "effort"; observed: string }, roleId?: string): string {
+	const what = check.reason === "effort" ? "추론 강도" : "모델";
+	const role = roleId === undefined ? "이 워커의 역할" : `역할 ${roleTitle(roleId)}`;
+	const approve = roleId === undefined ? "의 '모델·effort 수정'" : `의 '역할 ${roleTitle(roleId)}에 … 승인'`;
+	return `[storm:model-mismatch] 요청을 보내지 않았습니다. ${what} ${check.observed}: ${role}의 승인 목록에 없습니다. 승인된 모델로 되돌리면(/switch, /model, /effort) 다음 지시부터 이 워커가 이어 갑니다. 이 값을 쓰려면 /storm 메뉴${approve} 항목을 고르세요. 승인 뒤에는 새 워커가 그 작업을 맡습니다.`;
 }
 
 /** Why a worker can run on what its role does not approve: the user's hub, a later extension, or the host's fallback. */

@@ -1,5 +1,5 @@
 /**
- * The T1 stage's 256-colour palette (B0: one indexed PNG per frame). It is built from what can be on stage, so the
+ * The T1 stage's 256-colour palette (one indexed PNG per frame, `docs/spikes.md` S0). It is built from what can be on stage, so the
  * same lanes and look always give the same palette: the background, a brightness ramp of the director's ice blue, of
  * every active lane colour, of the fixed meaning colours (amber waiting, red blocked, green accepted, white light) and
  * of grey, plus a hue wheel for the finale's rainbow. Brightness follows the lane view's energy rule (`canvas.ts`):
@@ -7,7 +7,7 @@
  */
 import { lookOf, mix, oklch, type Rgb } from "../lane/colour.ts";
 import { amberOf, BASE_CHROMA, BASE_HUE, greenOf, greyOf, hot, lineColour, redOf, type Tint, white } from "../lane/effects/colours.ts";
-import { paletteLut } from "./png.ts";
+import { type PaletteLookup, paletteLut } from "./png.ts";
 
 const SIZE = 256;
 const ICE_STEPS = 24;
@@ -24,12 +24,13 @@ function ramp(out: Rgb[], bg: Rgb, colour: Rgb, flash: Rgb, steps: number): void
 	for (let k = 1; k <= steps - full; k++) out.push(mix(colour, flash, k / (steps - full + 1)));
 }
 
-export interface StagePalette { key: string; plte: Uint8Array; lut: Uint8Array }
+/** `lut` belongs to `plte`: `indexedPng` fills it as frames meet colours. */
+export interface StagePalette { key: string; plte: Uint8Array; lut: PaletteLookup }
 
 const cache = new Map<string, StagePalette>();
 const CACHE_LIMIT = 4;
 
-/** The palette for these lane colours on this look; the lookup table is built once per distinct palette. */
+/** The palette for these lane colours on this look; its lookup table starts empty and is kept with it. */
 export function stagePalette(dark: boolean, laneColours: readonly Rgb[]): StagePalette {
 	const lanes = laneColours.slice(0, MAX_LANE_RAMPS);
 	const key = `${dark ? "d" : "l"}:${lanes.join(",")}`;

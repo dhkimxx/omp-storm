@@ -5,6 +5,7 @@
  */
 import type { PreflightReport } from "../report/preflight.ts";
 import type { CloseoutDraft } from "../runtime/closeout.ts";
+import type { TaskIsolationHost } from "../runtime/lanes.ts";
 import type { ProjectState } from "../state.ts";
 import type { AgentEntry, RunPlan, RunSpec } from "../types.ts";
 import type { PlanView } from "./plan-view.ts";
@@ -112,6 +113,11 @@ export interface StormToolHost {
 	 * absent or undefined means unknown, which the plan reply never reports as off.
 	 */
 	isolationEnabled?(): boolean | undefined;
+	/**
+	 * omp's `task.isolation.enabled` and `task.isolation.apply` as the spawn gate reads them at dispatch; an absent field is
+	 * unknown. The plan-mode preview asks the spawn's own predicate with these facts.
+	 */
+	isolation?(): TaskIsolationHost | Promise<TaskIsolationHost>;
 	/**
 	 * Whether omp's plan mode is on right now. While it is, `plan` only previews: it validates against the approved
 	 * team and answers what Storm would run, opening no run and putting no plan in force. Absent means off.

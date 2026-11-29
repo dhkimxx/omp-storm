@@ -3,7 +3,7 @@
  * more running lanes the heads shed spray into the empty stretch ahead of them, and a thinner shower falls wherever else
  * a gap is free. Streaks are tinted by the nearest running lane and fade out with the distance from the heads.
  */
-import { mix } from "../colour.ts";
+import { laneHueShift, mix } from "../colour.ts";
 import { hot, lineColour } from "./colours.ts";
 import { type Fx, perceived } from "./fx.ts";
 import { clamp, hash, mod } from "./math.ts";
@@ -41,7 +41,7 @@ function drop(fx: Fx, running: readonly Route[], j: number, xa: number, xb: numb
 		if (fx.busy[(dy >> 2) * fx.canvas.cw + (dx >> 1)] === 1) continue;
 		const spent = dx > fx.scene.headX ? clamp(1.6 * (1 - (dx - fx.scene.headX) / REACH)) : 1;
 		// The leading dot is white-hot, the tail the lane's own hue.
-		const colour = k === 0 ? mix(hot(fx, nearestHue(fx, running, dy)), lineColour(fx, nearestHue(fx, running, dy)), 0.35) : lineColour(fx, nearestHue(fx, running, dy) + 10 * k);
+		const colour = k === 0 ? mix(hot(fx, nearestHue(fx, running, dy)), lineColour(fx, nearestHue(fx, running, dy)), 0.35) : lineColour(fx, laneHueShift(nearestHue(fx, running, dy), 10 * k, 10 * (STREAK - 1)));
 		fx.canvas.dot(dx, dy, colour, perceived(Math.min(1.25, (k === 0 ? 1.2 : ENERGY - k * 0.12) * spent) * fx.gain, fx.dark));
 	}
 }

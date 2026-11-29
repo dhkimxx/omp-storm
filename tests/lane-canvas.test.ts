@@ -123,6 +123,42 @@ describe("canvas text", () => {
 		expect(charWidth(0x301)).toBe(0);
 	});
 
+	test("emoji and other graphemes take the cells the host measures, and a row with them stays as wide as the canvas", () => {
+		// One code point each, two cells, outside the old emoji range table.
+		for (const emoji of ["✅", "⚡", "⭐", "✨"]) expect(charWidth(emoji.codePointAt(0)!)).toBe(2);
+		// A grapheme of several code points is one glyph: a skin tone, a flag, a combining mark the table did not know.
+		for (const text of ["✅ tests", "⚡fast-path", "docs ✨", "👍🏽 ok", "🇰🇷 지역", "กั", "ab"]) expect(textWidth(text)).toBe(visibleWidth(text));
+		expect(textWidth("👍🏽")).toBe(2);
+		for (const text of ["✅ tests", "👍🏽 ok", "🇰🇷 지역", "x⚡y⭐z"]) {
+			const canvas = new Canvas(12, 1, DARK);
+			const used = canvas.text(0, 0, text, GREEN);
+			const [row] = canvas.rows("truecolor");
+			expect(used).toBe(visibleWidth(text));
+			expect(visibleWidth(row!)).toBe(12);
+			expect(plain(row!)).toBe(text + " ".repeat(12 - used));
+		}
+		// A two-cell emoji that does not fit before the right edge is not drawn.
+		const edge = new Canvas(4, 1, DARK);
+		expect(edge.text(0, 0, "abc✅", GREEN)).toBe(3);
+		expect(visibleWidth(edge.rows("256")[0]!)).toBe(4);
+	});
+
+	test("bidi controls and zero-width characters take no cell and never reach the row", () => {
+		const hidden = ["\u061c", "\u200b", "\u200c", "\u200d", "\u200e", "\u200f", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069", "\ufeff", "\ufe0f", "\u0301", "\x1b", "\x9b"];
+		for (const char of hidden) expect(charWidth(char.codePointAt(0)!)).toBe(0);
+		const text = `a${hidden.join("b")}c`;
+		expect(textWidth(text)).toBe(hidden.length + 1);
+		const canvas = new Canvas(30, 1, DARK);
+		expect(canvas.text(0, 0, text, GREEN)).toBe(hidden.length + 1);
+		const [row] = canvas.rows("truecolor");
+		expect(plain(row!).trimEnd()).toBe(`a${"b".repeat(hidden.length - 1)}c`);
+		expect(visibleWidth(row!)).toBe(30);
+		// Beside an emoji too, where the text is walked by grapheme.
+		const mixed = new Canvas(10, 1, DARK);
+		expect(mixed.text(0, 0, "✅\u202eab\u2066", GREEN)).toBe(4);
+		expect(plain(mixed.rows("truecolor")[0]!)).toBe("✅ab      ");
+	});
+
 	test("a wide character that does not fit before the right edge is not drawn, not split", () => {
 		const canvas = new Canvas(5, 1, DARK);
 		const used = canvas.text(3, 0, "한글", GREEN);

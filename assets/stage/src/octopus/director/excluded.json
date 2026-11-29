@@ -11,16 +11,16 @@
 	"keys": [
 		{
 			"at": 0,
-			"svg": "ready.a.svg"
+			"svg": "excluded.a.svg"
 		},
 		{
 			"at": 350,
-			"svg": "excluded.a.svg",
+			"svg": "excluded.b.svg",
 			"ease": "inOut"
 		},
 		{
 			"at": 800,
-			"svg": "excluded.b.svg",
+			"svg": "excluded.c.svg",
 			"ease": "out"
 		}
 	]

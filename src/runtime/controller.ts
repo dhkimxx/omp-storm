@@ -16,7 +16,7 @@ import { docsEnabled } from "../policy/docs.ts";
 import { clearRunReads, openRunReads } from "../policy/reads.ts";
 import { ompModeBlock } from "../policy/omp-mode.ts";
 import { clearWorkerSlots, formatUsd, reservedWorkers, shadowBlock, teamGate, usableRole } from "../policy/spawn.ts";
-import { tokens } from "../report/agents.ts";
+import { tokens, userTurnCounts } from "../report/agents.ts";
 import { MID_RUN_WINDOW_SHARE, RUN_START_WINDOW_SHARE, roleTitle, windowThreshold, workerRange } from "../roles.ts";
 import { isApproved, type ProjectState } from "../state.ts";
 import { assertSessionStoreSafe } from "../session-scope.ts";
@@ -280,6 +280,11 @@ const userWaits = sharedMap<string, Set<string>>("storm.controller.userWaits");
 const DRAIN_MAX_MS = 30_000;
 /** What the director reads about the ledger in one request: a few lines, never a dump. */
 const NOTICE_MAX_CHARS = 900;
+/**
+ * The row reason when a turn the user started in omp's hub changed the lane's files and ended with nothing delivered:
+ * the earlier verdict was about the files as they were before.
+ */
+export const UNDELIVERED_CHANGE_REASON = "사용자가 허브에서 시작한 차례가 이 레인의 파일을 바꾼 뒤 결과를 전달하지 않고 끝났습니다. 이전 판정은 바뀌기 전 파일에 대한 것이라 유지하지 않았습니다.";
 
 /** Why a run does not open while omp's plan mode is on; the same rule as the automatic start's. */
 export const PLAN_MODE_START_REFUSAL = "omp 계획 모드가 켜져 있어 시작하지 않았습니다. 계획 모드를 끝낸 뒤 다시 하세요.";
@@ -331,16 +336,17 @@ export function runSpawns(runId: string): SpawnRecord[] {
 }
 
 /** Where a fact about a worker reaches the director of a run, by run id; set while this process's controller owns the run. */
-const noticeSinks = sharedMap<string, (text: string) => void>("storm.controller.noticeSinks");
+const noticeSinks = sharedMap<string, (text: string, once: boolean) => void>("storm.controller.noticeSinks");
 
 /**
  * A fact the director must read that only a child's session can see (a worker stopped because it ran on a model the team
  * did not approve). It reaches the director on its next request. Only a run this thread's controller owns takes it.
+ * `once`: a line identical to one still waiting to be read is not queued again (the same fact said twice is one fact).
  */
-export function noteRunNotice(runId: string, text: string): boolean {
+export function noteRunNotice(runId: string, text: string, once = false): boolean {
 	const sink = noticeSinks.get(runId);
 	if (sink === undefined) return false;
-	sink(text);
+	sink(text, once);
 	return true;
 }
 
@@ -507,6 +513,11 @@ interface PreparedAttempt {
 	baseline?: ResultBaseline;
 	/** The user's one-shot retry this attempt consumed, so an attempt that never ran can give it back. */
 	retryTaken?: RetryTaken;
+	/**
+	 * The turn this dispatch was opened for is over and no director call carries it (a turn the user started in omp's
+	 * hub). A delivery still settles it; with none, `closeUndeliveredAttempt` or the end of the run decides it.
+	 */
+	turnEnded?: true;
 }
 
 /** What taking a retry grant changed, enough to undo it: the grant, the row's earlier reason and the stamped entry. */
@@ -1861,8 +1872,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				lastSpawnByKey.set(runId, new Map());
 				deliveryKindsByRun.set(runId, new Map());
 				expectedByRun.set(runId, new Map());
-				noticeSinks.set(runId, text => {
-					if (this.#own === own) own.notices.push(text);
+				noticeSinks.set(runId, (text, once) => {
+					if (this.#own === own && !(once && own.notices.includes(text))) own.notices.push(text);
 				});
 				openRunReads(runId);
 			} catch (error) {
@@ -2341,9 +2352,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	async discardAttempt(input: { runId: string; dispatch: string }): Promise<void> {
 		const own = this.#own;
 		if (own === undefined || own.record.runId !== input.runId || own.finalizing === true) return;
-		const prepared = own.attempts.get(input.dispatch);
+		this.#dropAttempt(own, input.dispatch);
+	}
+
+	/** `discardAttempt` for a run in hand: the dispatch leaves the open set as one whose turn never ran. */
+	#dropAttempt(own: OwnRun, dispatch: string): void {
+		const prepared = own.attempts.get(dispatch);
 		if (prepared === undefined) return;
-		own.attempts.delete(input.dispatch);
+		own.attempts.delete(dispatch);
 		// A write that never reached the worker did not use the user's retry. The grant goes first, before the fence
 		// decision below can return: several writes of one director message each open a dispatch and the grant sits on
 		// the first, which need not be the newest, so a failed write that is not the lane's newest still holds it. If a
@@ -2362,6 +2378,72 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const newest = fenceAfterDiscard(own.settledEpoch.get(prepared.lane), open);
 		if (newest === 0) own.laneAttempt.delete(prepared.lane);
 		else own.laneAttempt.set(prepared.lane, newest);
+	}
+
+	/**
+	 * The turn a dispatch was opened for is over, and no director call carries that turn (the user started it in omp's
+	 * hub). The host may still deliver its answer, which settles the dispatch as any other. With none by the end of the
+	 * run, finalization decides it as `closeUndeliveredAttempt` does instead of reading it as work the end cut off.
+	 */
+	noteAttemptTurnEnded(input: { runId: string; dispatch: string }): void {
+		const own = this.#own;
+		if (own === undefined || own.record.runId !== input.runId) return;
+		const prepared = own.attempts.get(input.dispatch);
+		if (prepared !== undefined) prepared.turnEnded = true;
+	}
+
+	/**
+	 * Closes one dispatch whose turn ended and for which the host delivered nothing (the turn was stopped or failed, or
+	 * gave an answer omp does not publish), so the lane stops reading as running and the end of the run finds nothing
+	 * of it to rewrite. The lane's write place is read again and compared with this attempt's own baseline:
+	 * - unchanged: the turn changed nothing this lane declares. The dispatch is dropped as `discardAttempt` drops one,
+	 *   and every row keeps the verdict it had.
+	 * - changed, or unreadable (which proves nothing): an earlier verdict is about files that are no longer the ones
+	 *   judged, and nothing was delivered to judge the new ones. The rows are reopened exactly as the end of a run
+	 *   reopens the rows of an attempt that never settled (`#closePendingAttempts`, which is where a director follow-up
+	 *   that never delivers ends too). Here it happens when the turn ends, the reason names the cause, and the director
+	 *   reads the rows on its next request.
+	 * A dispatch a newer attempt of the lane superseded only stops reading as open. Unknown, settled, or another run's: ignored.
+	 */
+	async closeUndeliveredAttempt(input: { runId: string; dispatch: string }): Promise<void> {
+		const own = this.#own;
+		if (own === undefined || own.record.runId !== input.runId || own.finalizing === true) return;
+		const prepared = own.attempts.get(input.dispatch);
+		if (prepared === undefined) return;
+		const superseded = (): boolean => prepared.epoch < (own.laneAttempt.get(prepared.lane) ?? 0);
+		const unchanged = superseded() || (await this.#writePlaceUnchanged(own, prepared));
+		// The read awaited: a delivery may have settled the dispatch, or the run may have ended, meanwhile.
+		if (this.#own !== own || own.finalizing === true || own.attempts.get(input.dispatch) !== prepared) return;
+		if (unchanged || superseded()) {
+			this.#dropAttempt(own, input.dispatch);
+			this.#wakeSettlementWaiters();
+			return;
+		}
+		own.attempts.delete(input.dispatch);
+		own.settledEpoch.set(prepared.lane, Math.max(own.settledEpoch.get(prepared.lane) ?? 0, prepared.epoch));
+		this.#reopenRows(own, prepared, UNDELIVERED_CHANGE_REASON, false);
+		this.#invalidateConsumers(own);
+		this.#scheduleFlush(own);
+		await this.#noteLedgerChange(own, prepared, input.dispatch).catch(() => undefined);
+		this.#wakeSettlementWaiters();
+	}
+
+	/** Whether the files this attempt's lane declares are what its own pre-write baseline recorded. A failed read is "no". */
+	async #writePlaceUnchanged(own: OwnRun, prepared: PreparedAttempt): Promise<boolean> {
+		if (prepared.baseline === undefined) return false;
+		try {
+			const capture = await captureSharedBaseline({
+				lane: prepared.lane,
+				results: prepared.results,
+				root: own.root,
+				config: own.config,
+				...(prepared.laneFiles === undefined ? {} : { laneFiles: prepared.laneFiles }),
+				artifactMode: prepared.artifactMode,
+			});
+			return capture.ok && capture.baseline.digest === prepared.baseline.digest;
+		} catch {
+			return false;
+		}
 	}
 
 	/**
@@ -2708,7 +2790,18 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (own === undefined) return undefined;
 		const stop = this.#stopNotice(own);
 		if (own.notices.length === 0 && stop === undefined) return undefined;
-		const taken = stop === undefined ? own.notices.splice(0, own.notices.length) : [stop, ...own.notices.splice(0, own.notices.length)];
+		// Whole notices up to the bound; what does not fit stays queued for the next request, so no fact is cut away.
+		// Only a single notice longer than the bound is shortened: it would otherwise never leave the queue.
+		const taken = stop === undefined ? [] : [stop];
+		let length = stop?.length ?? 0;
+		while (own.notices.length > 0) {
+			const next = own.notices[0] as string;
+			const added = next.length + (taken.length === 0 ? 0 : 1);
+			if (taken.length > 0 && length + added > NOTICE_MAX_CHARS) break;
+			own.notices.shift();
+			taken.push(next);
+			length += added;
+		}
 		const text = taken.join("\n");
 		return text.length > NOTICE_MAX_CHARS ? `${text.slice(0, NOTICE_MAX_CHARS - 1)}…` : text;
 	}
@@ -5682,33 +5775,60 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 */
 	#closePendingAttempts(own: OwnRun): boolean {
 		if (own.attempts.size === 0) return false;
-		const rows = own.record.results ?? [];
 		let changed = false;
 		for (const prepared of own.attempts.values()) {
-			for (const result of prepared.results) {
-				const row = rows.find(candidate => candidate.id === result.id);
-				if (row === undefined) continue;
-				const identity = resultContractIdentity(result);
-				if (row.identity !== undefined && row.identity !== identity) continue;
-				row.state = "unmet";
-				row.reason = compactResultReason("결과가 확정되기 전에 실행이 종료되었습니다.");
-				row.identity = identity;
-				row.origin = "attempt";
-				// Finalization, not a judgment, closed this attempt: the closeout tells it apart from a judged miss.
-				row.finalized = "unsettled";
-				delete row.attemptId;
-				this.#bindConsumed(row, prepared);
-				delete row.remedy;
-			delete row.retryRoute;
-				delete row.unblock;
-				delete row.contentVersion;
-				delete row.reviewTree;
-				changed = true;
-			}
+			if (this.#reopenRows(own, prepared, "결과가 확정되기 전에 실행이 종료되었습니다.", true)) changed = true;
 		}
 		own.attempts.clear();
 		if (this.#invalidateConsumers(own)) changed = true;
 		return changed;
+	}
+
+	/**
+	 * Reopens the rows of one attempt that ends without a settlement: each becomes unmet with `reason`, bound to no
+	 * attempt id. `atEnd` is the end of the run: finalization, not a judgment, closed the attempt, and the closeout
+	 * tells that apart from a judged miss. During a run the row goes on living, so the evidence fields a later
+	 * attempt would otherwise inherit go too.
+	 */
+	#reopenRows(own: OwnRun, prepared: PreparedAttempt, reason: string, atEnd: boolean): boolean {
+		const rows = own.record.results ?? [];
+		let changed = false;
+		for (const result of prepared.results) {
+			const row = rows.find(candidate => candidate.id === result.id);
+			if (row === undefined) continue;
+			const identity = resultContractIdentity(result);
+			if (row.identity !== undefined && row.identity !== identity) continue;
+			row.state = "unmet";
+			row.reason = compactResultReason(reason);
+			row.identity = identity;
+			row.origin = "attempt";
+			if (atEnd) row.finalized = "unsettled";
+			delete row.attemptId;
+			this.#bindConsumed(row, prepared);
+			delete row.remedy;
+			delete row.retryRoute;
+			delete row.unblock;
+			delete row.contentVersion;
+			delete row.reviewTree;
+			if (!atEnd) {
+				delete row.proof;
+				delete row.restoredFrom;
+			}
+			changed = true;
+		}
+		return changed;
+	}
+
+	/**
+	 * Before the end of the run reopens what never settled: a dispatch whose own turn was already over (`turnEnded`)
+	 * and whose lane files are still what its baseline recorded changed nothing, so it is dropped and its rows keep
+	 * their verdict. One whose files changed stays, and is reopened with the rest.
+	 */
+	async #dropUnchangedEndedTurns(own: OwnRun): Promise<void> {
+		for (const [dispatch, prepared] of [...own.attempts]) {
+			if (prepared.turnEnded !== true || own.attempts.get(dispatch) !== prepared) continue;
+			if (await this.#writePlaceUnchanged(own, prepared)) this.#dropAttempt(own, dispatch);
+		}
 	}
 
 	/** Each result row's state now, the baseline finalization compares against to mark a reopened result revoked. */
@@ -5784,6 +5904,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		for (const [row, state] of heldBefore ?? []) if (held.has(row)) held.set(row, state);
 		// No verified close can race an attempt whose terminal metadata never arrived: the row is unmet, and the run
 		// records the honest no-progress end instead of a stale verification label.
+		await this.#dropUnchangedEndedTurns(own);
 		this.#closePendingAttempts(own);
 		this.#closeUnintegrated(own);
 		this.#syncConfigRefusals(own);
@@ -8073,7 +8194,7 @@ export function summarizeRun(run: RunRecord): string {
 		// Turns the user started in the hub, and stops made there, are counted apart from the director's follow-ups.
 		const userTurns = agents.reduce((sum, agent) => sum + (agent.userTurns ?? 0), 0);
 		const userStops = agents.reduce((sum, agent) => sum + (agent.userStops ?? 0), 0);
-		const user = [...(userTurns > 0 ? [`사용자 지시 ${userTurns}회`] : []), ...(userStops > 0 ? [`사용자 정지 ${userStops}회`] : [])];
+		const user = userTurnCounts(userTurns, userStops);
 		lines.push(`- 서브에이전트: ${agents.length}개 · 재사용 ${reused}개(후속 지시 ${followUps}회)${user.length ? ` · ${user.join(" · ")}` : ""}${cleanup ? ` · ${cleanup}` : ""}`);
 	} else if (cleanup) {
 		lines.push(`- ${cleanup}`);

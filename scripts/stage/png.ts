@@ -1,13 +1,20 @@
 /**
  * A small PNG encoder for the stage bake: 8-bit greyscale+alpha (the baked sheets) and RGBA (contact sheets). Each row
  * takes whichever of the five PNG filters gives the smallest sum of absolute residuals, and the image data is deflated at
- * level 9, so the same pixels always give the same bytes.
+ * level 9, so the same pixels always give the same bytes. `pngHeader` reads back a sheet's size and format.
  */
 import { crc32, deflateSync } from "node:zlib";
 
 const SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 /** PNG colour type by channels per pixel. */
 const COLOUR_TYPE: Readonly<Record<number, number>> = { 1: 0, 2: 4, 3: 2, 4: 6 };
+
+/** A PNG's IHDR (size, bit depth, colour type), or undefined unless `bytes` starts with a PNG signature and an IHDR. */
+export function pngHeader(bytes: Uint8Array): { w: number; h: number; depth: number; colourType: number } | undefined {
+	if (bytes.length < 26 || !SIGNATURE.equals(bytes.subarray(0, 8)) || Buffer.from(bytes.subarray(12, 16)).toString("latin1") !== "IHDR") return undefined;
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	return { w: view.getUint32(16), h: view.getUint32(20), depth: bytes[24]!, colourType: bytes[25]! };
+}
 
 function chunk(type: string, data: Uint8Array): Buffer {
 	const body = Buffer.concat([Buffer.from(type, "latin1"), data]);

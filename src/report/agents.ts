@@ -46,8 +46,9 @@ export function renderAgentRows(rows: readonly AgentRow[], now: number): string 
 	for (const { entry: e, followUp } of rows) {
 		const idle = e.state === "running" ? "—" : duration(now - e.lastActivityAt);
 		const role = e.role === undefined ? e.name : roleTitle(e.role);
+		const lane = laneWord(e);
 		out.push(
-			`| ${cell(e.id)} | ${cell(role)} | ${cell(e.model ?? "—")} | ${STATE_LABEL[e.state]} | ${idle} | ${tokens(e.contextTokens)} | ${e.followUps}${userDirected(e)} | ${FOLLOW_UP_LABEL[followUp]} |`,
+			`| ${cell(e.id)} | ${cell(lane === undefined ? role : `${role} · ${lane}`)} | ${cell(e.model ?? "—")} | ${STATE_LABEL[e.state]} | ${idle} | ${tokens(e.contextTokens)} | ${e.followUps}${userDirected(e)} | ${FOLLOW_UP_LABEL[followUp]} |`,
 		);
 	}
 	return out.join("\n");
@@ -59,9 +60,11 @@ export function agentStatusSpans({ entry, followUp }: AgentRow, now: number): re
 	const state = entry.state === "running" ? STATE_LABEL[entry.state]
 		: entry.state === "idle" ? `유휴 ${duration(now - entry.lastActivityAt)}`
 		: `보관 · 유휴 ${duration(now - entry.lastActivityAt)}`;
+	const lane = laneWord(entry);
 	return [
 		[
 			{ text: `- ${entry.id}`, tone: "accent" },
+			...(lane === undefined ? [] : [{ text: ` · ${lane}`, tone: "accent" as const }]),
 			{ text: ` · ${role} · ${state}`, tone: entry.state === "running" ? "success" : "muted" },
 		],
 		[{ text: `  ${entry.model ?? "—"} · 컨텍스트 ${tokens(entry.contextTokens)}`, tone: "muted" }],
@@ -69,17 +72,34 @@ export function agentStatusSpans({ entry, followUp }: AgentRow, now: number): re
 	];
 }
 
+/**
+ * Which lane of its run the worker is: the hub lists it only by its handle (`<run>-lane-N`), so this is how the user goes
+ * from a lane on screen to its hub row. Undefined when the run recorded nothing for it.
+ */
+function laneWord(entry: AgentEntry): string | undefined {
+	if (entry.lane === undefined) return undefined;
+	return entry.lane === null ? "계획 밖" : `레인 ${entry.lane}`;
+}
+
+/**
+ * The two counters of turns the user started or stopped from omp's hub, in the one wording every surface uses: per worker in
+ * `/storm status` and `/storm agents`, as the run's total on the closeout card. Empty when both are zero.
+ */
+export function userTurnCounts(turns: number, stops: number): string[] {
+	return [...(turns > 0 ? [`사용자 지시 ${turns}회`] : []), ...(stops > 0 ? [`사용자 정지 ${stops}회`] : [])];
+}
+
 /** User-directed turns and hub stops beside the director's follow-ups; nothing when there were none. */
 function userDirected(entry: AgentEntry): string {
-	const parts = [
-		...(entry.userTurns ? [`사용자 지시 ${entry.userTurns}회`] : []),
-		...(entry.userStops ? [`사용자 정지 ${entry.userStops}회`] : []),
-	];
+	const parts = userTurnCounts(entry.userTurns ?? 0, entry.userStops ?? 0);
 	return parts.length === 0 ? "" : ` · ${parts.join(" · ")}`;
 }
 
-/** Where the user talks to a worker directly: omp's Agent Hub. Storm only points the way. */
-export const HUB_HINT = "alt+a 허브에서 대화";
+/**
+ * Where the user talks to a worker directly: omp's Agent Hub. `/hub` always opens it; the key bound to it can be remapped
+ * and is not given to extensions, so the hint names the command.
+ */
+export const HUB_HINT = "/hub에서 대화";
 
 /** Control characters, bidi marks and line separators: the same class `visible()` in `view/render.ts` escapes. */
 const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g;
@@ -105,12 +125,13 @@ function agentEvidenceSpans(entry: AgentEntry): readonly InfoSpan[] {
 }
 
 /**
- * The human report of `/storm agents`: each agent as the status view's stacked rows (identity and state, model and
+ * The human report of `/storm agents`: each agent as the status view's stacked rows (identity, lane and state, model and
  * context, follow-ups) plus one evidence row when there is any, so a 60-column terminal never wraps a wide table.
  * Every line is built from its spans and annotated in `info`; the Markdown alone is the plain fallback.
- * The model-facing table stays {@link renderAgentRows}.
+ * The model-facing table stays {@link renderAgentRows}. `withHub`: this session has omp's hub (the TUI); without it (RPC,
+ * print) no row offers one.
  */
-export function renderAgentReport(rows: readonly AgentRow[], now: number, info: InfoLine[]): string {
+export function renderAgentReport(rows: readonly AgentRow[], now: number, info: InfoLine[], withHub = false): string {
 	const out: string[] = [];
 	const styled = (spans: readonly InfoSpan[]): void => {
 		const safe = spans.map(span => (span.tone ? { text: oneLine(span.text), tone: span.tone } : { text: oneLine(span.text) }));
@@ -123,8 +144,9 @@ export function renderAgentReport(rows: readonly AgentRow[], now: number, info: 
 	}
 	for (const row of rows) {
 		const spans = agentStatusSpans(row, now);
-		// A cleaned worker has no omp records left to focus; every other row points to the hub.
-		spans.forEach((line, index) => styled(index === spans.length - 1 && row.followUp !== "cleaned" ? [...line, { text: ` · ${HUB_HINT}`, tone: "muted" }] : line));
+		// A cleaned worker has no omp records left to focus; every other row points to the hub, where there is one.
+		const hint = withHub && row.followUp !== "cleaned";
+		spans.forEach((line, index) => styled(index === spans.length - 1 && hint ? [...line, { text: ` · ${HUB_HINT}`, tone: "muted" }] : line));
 		const evidence = agentEvidenceSpans(row.entry);
 		if (evidence.length) styled(evidence);
 	}

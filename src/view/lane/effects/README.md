@@ -14,10 +14,14 @@ below are constants at the top of the file that uses them (`timing.ts` for the d
 - Fixed meanings carry their own lightness: green L 0.80/0.56 (hue 152), amber L 0.84/0.68 (hue 78), red L 0.66/0.54
   (hue 24, chroma 0.225).
 - Lane hue is `laneHue(slot)`; the slot is the timeline's stable `slot` for the lane (its index when absent), so a replan
-  does not recolour the others. No lane hue comes within ±20° (`MEANING_KEEP_OUT`) of the three meaning hues: the
-  wheel is shrunk by those bands, the golden angle spreads the slots evenly over the 240° that is left (starting at
-  250), and the result is mapped back onto the allowed arcs. A working lane never reads as blocked, waiting or accepted
-  by hue; the stage's individuals take the same colours.
+  does not recolour the others. No lane hue comes within ±30° (`MEANING_KEEP_OUT`) of the three meaning hues: the
+  wheel is shrunk by those bands (red's and amber's overlap and count as one band, 354° to 108°), the golden angle
+  spreads the slots evenly over the 186° that is left (starting at 250), and the result is mapped back onto the allowed
+  arcs. Every move of a lane's hue (the line's drift of up to ±26°, the rain's tail of up to +40°) goes through
+  `laneHueShift`, which scales the move toward a meaning hue down so the painted hue stops `MEANING_PAINT_MARGIN` (24°)
+  short of it; a lane far from every meaning hue keeps its full drift. Mixing with white, the background or a comet's
+  heat moves a drawn cell a few degrees more: no cell on screen comes within 20° of a meaning hue. A working lane never
+  reads as blocked, waiting or accepted by hue; the stage's individuals take the same colours.
 - Colour is never the only signal: state also shows in shape (dotted, double rail, thickness) and in brightness.
 
 ## Clocks

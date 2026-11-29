@@ -74,24 +74,21 @@ export const depthOf = (theme: Theme): "truecolor" | "256" | "16" => theme.depth
 /** Whether the theme is a dark one. */
 export const isDark = (theme: Theme): boolean => theme.dark;
 
-type PaintModule = {
-	defineRolePainter(kind: UiNode["kind"], role: string, painter: Painter): void;
-	rolePainterRegistrations(): ReadonlyMap<string, number>;
-};
+type PaintModule = { defineRolePainter(kind: UiNode["kind"], role: string, painter: Painter): void };
 
 /**
  * Registers terminal role painters with the host and says whether it worked. `@oh-my-pi/pi-tui/term/paint` is an
  * internal subpath of the host library: a static import that fails takes the whole extension down, so it is imported
- * here dynamically and a failure only returns false (the caller degrades). Registering a role again only overwrites, but
- * the host's registry is checked first so a second load of the extension adds nothing.
+ * here dynamically and a failure only returns false (the caller degrades). The host evaluates the extension's modules
+ * again on every load while its registry stays, so a role is always registered again: the newest load's painter
+ * draws. A painter therefore keeps nothing in module state that a node of another load would miss.
  */
 export async function registerRolePainters(
 	roles: ReadonlyArray<readonly [UiNode["kind"], string, Painter]>,
 ): Promise<boolean> {
 	try {
 		const paint = (await import("@oh-my-pi/pi-tui/term/paint")) as unknown as PaintModule;
-		const known = paint.rolePainterRegistrations();
-		for (const [kind, role, painter] of roles) if (!known.has(`${kind}|${role}`)) paint.defineRolePainter(kind, role, painter);
+		for (const [kind, role, painter] of roles) paint.defineRolePainter(kind, role, painter);
 		return true;
 	} catch {
 		return false;
