@@ -9,13 +9,14 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { grey, pack } from "../src/view/lane/colour.ts";
 import type { LanePiece, LaneSnapshot, LaneTrack } from "../src/view/lane/model.ts";
 import type { Species } from "../src/view/stage/cast.ts";
 import { sequenceId, type StageAssets } from "../src/view/stage/assets.ts";
 import { BakedAssets, STAGE_ASSETS, STAGE_ASSETS_SCHEMA } from "../src/view/stage/baked.ts";
 import { stagePalette } from "../src/view/stage/palette.ts";
 import { decodePng, indexedPng } from "../src/view/stage/png.ts";
-import { halfBlockRows, stageCellsFrame, stagePhrase, stagePicture } from "../src/view/stage/render-pixels.ts";
+import { halfBlockRows, stageCellsFrame, stageLaneColours, stagePhrase, stagePicture } from "../src/view/stage/render-pixels.ts";
 import { ARM_ROOT_RATIO, ARM_TIP_WIDTH_PX, armRadius, changeMask, pixelsPerDot, rasterStage } from "../src/view/stage/raster.ts";
 import { ANT_DIRECTOR_BASE_PX, ANT_FLOOR_PX, ANT_WORKER_FEET_PX, changeStyle, requestableSequences, stageScene } from "../src/view/stage/scene.ts";
 import { stageAt } from "../src/view/stage/sequencer.ts";
@@ -416,6 +417,46 @@ test("the octopus's arms run from its body to every arm tip on stage", () => {
 	}
 	const bee = snapshot(["running", "running"], ["read", "read"]);
 	expect(stageScene({ snapshot: bee, moment: stageAt(bee, bee.now, false), cols: 36, rows: 4, t: 0, motion: false }).arms).toEqual([]);
+});
+
+test("light octopus ink separates the body and arms from their water in T1 and T2", () => {
+	const snap = snapshot(["running", "running", "running"], ["read", "write", "write"]);
+	const [cols, rows] = [40, 7];
+	const scene = stageScene({ snapshot: snap, moment: stageAt(snap, snap.now, false), cols, rows, t: 0, motion: false });
+	const body = scene.individuals.find(item => item.lane === -1)!;
+	const arm = scene.arms[0]!;
+	const water: typeof scene = { ...scene, individuals: [], arms: [] };
+	const palette = stagePalette(false, stageLaneColours(snap, false));
+	for (const tier of ["t1", "t2"] as const) {
+		const draw = (scene: typeof water) => {
+			const { w, h, rgb } = rasterStage({ scene, snapshot: snap, tier, cols, rows, dark: false, liveT: 0, motion: false, assets: STAGE_ASSETS });
+			const pixels = tier === "t1" ? decodePng(indexedPng(rgb, w, h, palette.plte, palette.lut)).rgba : rgb;
+			const stride = tier === "t1" ? 4 : 3;
+			return (x: number, y: number): number => {
+				const i = (y * w + x) * stride;
+				return grey(pack(pixels[i]!, pixels[i + 1]!, pixels[i + 2]!)) & 0xff;
+			};
+		};
+		const actor = draw(scene);
+		const background = draw(water);
+		const k = pixelsPerDot(tier);
+		const bodyInk: number[] = [];
+		// The middle of the mantle; exclude the dark eye accents and bright rim.
+		for (let y = Math.ceil((body.y - 2.8) * k); y <= (body.y - 1) * k; y++) {
+			for (let x = Math.ceil((body.x - 2) * k); x <= (body.x + 2) * k; x++) bodyInk.push(background(x, y) - actor(x, y));
+		}
+		bodyInk.sort((a, b) => a - b);
+		expect(bodyInk[Math.floor(bodyInk.length / 2)]!, `${tier} mantle`).toBeGreaterThan(75);
+
+		// The stroke midway to the tip; allow its antialiasing to put the strongest ink in the neighboring pixel.
+		const armInk = [0.35, 0.45, 0.55, 0.65].map(u => {
+			const v = 1 - u;
+			const x = Math.floor((v * v * arm.from.x + 2 * v * u * arm.control.x + u * u * arm.to.x) * k);
+			const y = Math.floor((v * v * arm.from.y + 2 * v * u * arm.control.y + u * u * arm.to.y) * k);
+			return Math.max(...[y - 1, y, y + 1].map(py => background(x, py) - actor(x, py)));
+		});
+		expect(armInk.reduce((sum, value) => sum + value, 0) / armInk.length, `${tier} arm`).toBeGreaterThan(tier === "t1" ? 90 : 50);
+	}
 });
 
 describe("backgrounds and species changes", () => {

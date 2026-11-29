@@ -3,8 +3,8 @@
  * codes it writes, and what it costs.
  */
 import { describe, expect, test } from "bun:test";
-import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { LANE_MIN_COLUMNS, type LaneFrameOptions, laneFrame, laneLiveliness } from "../src/view/lane/frame.ts";
+import { visibleWidth } from "../src/tui/kit.ts";
+import { LANE_MIN_COLUMNS, type LaneFrameOptions, laneFrame, laneLiveliness, laneViewFrame, laneViewParts } from "../src/view/lane/frame.ts";
 import { liveliness } from "../src/view/lane/effects.ts";
 import type { LaneSnapshot, LaneSpan, LaneState, LaneTrack } from "../src/view/lane/model.ts";
 
@@ -98,6 +98,36 @@ describe("shape", () => {
 });
 
 describe("labels in the picture", () => {
+	const workerRun = snapshot(5, [lane("worker", [[0, "running"]], { progress: { met: 12, total: 40 } })]);
+	const still = options({ motion: false });
+
+	function expectWorkerRows(rows: readonly string[], cols: number): void {
+		for (const row of rows) expect(visibleWidth(row)).toBe(cols);
+		expect(plain(rows[0]!).trimEnd()).toEndWith("30s 워커 작업 중");
+		expect(plain(rows[1]!).trimEnd()).toEndWith("12/40");
+	}
+
+	test("the graph alone keeps the full worker phase, time scale and lane result count", () => {
+		for (const cols of [60, 88, 89, 90, 100]) expectWorkerRows(laneFrame(workerRun, cols, 0, still), cols);
+		expect(laneViewFrame(workerRun, 88, 0, still)).toEqual(laneFrame(workerRun, 88, 0, still));
+	});
+
+	test("the worker phase fits beside the stage, including direct placements with a spare cell", () => {
+		expect(laneViewParts(workerRun, 89 - 1, 0, still)).toBeUndefined();
+		for (const [cols, stageCols, directGraphCols] of [[89, 28, 0], [90, 28, 60], [100, 30, 68]] as const) {
+			const parts = laneViewParts(workerRun, cols, 0, still)!;
+			expect(parts.stageCols).toBe(stageCols);
+			expect(parts.graphCols).toBe(cols - stageCols - 1);
+			for (const tier of ["t2", "t3"] as const) expectWorkerRows(laneViewFrame(workerRun, cols, 0, still, tier), cols);
+			if (directGraphCols > 0) {
+				const direct = laneViewParts(workerRun, cols - 1, 0, still)!;
+				expect(direct.stageCols).toBe(stageCols);
+				expect(direct.graphCols).toBe(directGraphCols);
+				expectWorkerRows(direct.graph, directGraphCols);
+			}
+		}
+	});
+
 	test("Korean names and role words keep every column in place", () => {
 		const lanes = [
 			lane("첫번째 레인", [[0, "running"]], { label: "탐색" }),

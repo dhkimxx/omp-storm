@@ -55,14 +55,16 @@ export const STATE_WORD: Record<LaneState, string> = {
  * source is; `부모 밖 보존` without the space is the longest form that still fits the narrow right column.
  */
 export const RETAINED_STATE_WORD = "부모밖 보존";
-const PHASE_WORDS: Record<RunPhase, readonly string[]> = {
+const PHASE_WORDS: Record<RunPhase, readonly [string, ...string[]]> = {
 	working: ["진행 중"],
-	workers: ["워커 작업 중", "워커 작업"],
+	workers: ["워커 작업 중", "작업 중"],
 	"waiting-user": ["응답 대기"],
 	verifying: ["검증 중"],
-	"between-rounds": ["다음 라운드 대기", "다음 라운드", "다음 대기"],
+	"between-rounds": ["다음 라운드 대기", "라운드 대기", "대기"],
 	stopping: ["종료 정리 중", "종료 중"],
 };
+// Keep the full worker phase even at the minimum graph width beside the stage.
+const NARROW_RIGHT_COLUMNS = textWidth(PHASE_WORDS.workers[0]);
 /**
  * How early a lane in this state folds into the summary row when the lanes do not fit: higher folds first.
  * Finished lanes (6), then lanes that have not started (5 reserved, 4 waiting), then lanes whose worker is idle or whose
@@ -226,7 +228,7 @@ interface Placed {
 export function layout(snapshot: LaneSnapshot, cols: number, maxRows: number): Scene {
 	cols = Math.max(0, Math.floor(cols));
 	// --- Areas --------------------------------------------------------------------------------------------------
-	let rw = cols >= 100 ? 18 : cols >= 80 ? 14 : 11;
+	let rw = cols >= 100 ? 18 : cols >= 80 ? 14 : NARROW_RIGHT_COLUMNS;
 	let lw = clamp(Math.round(cols * 0.22), 16, 22);
 	if (cols - lw - rw - 2 < 8) {
 		lw = Math.max(4, Math.min(lw, cols - rw - 10));

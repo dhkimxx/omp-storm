@@ -5,12 +5,13 @@
  */
 import { Canvas, textWidth } from "../lane/canvas.ts";
 import { laneHue, lookOf, mix, type Rgb } from "../lane/colour.ts";
-import { amberOf, BASE_CHROMA, BASE_HUE, greenOf, greyOf, hot, lineColour, redOf, textGrey, type Tint } from "../lane/effects/colours.ts";
+import { BASE_CHROMA, BASE_HUE, greenOf, greyOf, hot, lineColour, redOf, textGrey, type Tint } from "../lane/effects/colours.ts";
 import { hash, mod } from "../lane/effects/math.ts";
 import type { LaneSnapshot } from "../lane/model.ts";
 import { type StageAssets, T1_CELL_PX, type T1Frame } from "./assets.ts";
 import { STAGE_ASSETS } from "./baked.ts";
 import { castLine } from "./cast.ts";
+import { lightActorEnergy, stageAmber } from "./palette.ts";
 import { stageAt } from "./sequencer.ts";
 import { type StageScene, stageScene } from "./scene.ts";
 
@@ -25,6 +26,8 @@ const PX_PER_DOT_Y = T1_CELL_PX.h / 4;
 const COVER = 96;
 const AMBER_BLINK_MS = 2400;
 
+const preserveEnergy = (energy: number): number => energy;
+
 function clip(text: string, width: number): string {
 	if (textWidth(text) <= width) return text;
 	let out = "";
@@ -38,7 +41,7 @@ function clip(text: string, width: number): string {
 	return `${out}…`;
 }
 
-function draw(canvas: Canvas, frame: T1Frame, anchor: { x: number; y: number }, x: number, y: number, colour: Rgb, energy: number, edge: Rgb | undefined, flip = false): void {
+function draw(canvas: Canvas, frame: T1Frame, anchor: { x: number; y: number }, x: number, y: number, colour: Rgb, energy: number, ink: (energy: number) => number, edge: Rgb | undefined, flip = false): void {
 	const dw = Math.ceil(frame.w / PX_PER_DOT_X);
 	const dh = Math.ceil(frame.h / PX_PER_DOT_Y);
 	const x0 = Math.round(x - (flip ? frame.w - anchor.x : anchor.x) / PX_PER_DOT_X);
@@ -54,7 +57,7 @@ function draw(canvas: Canvas, frame: T1Frame, anchor: { x: number; y: number }, 
 			const alpha = covered(dx, dy);
 			if (alpha < COVER) continue;
 			const rim = edge !== undefined && (covered(dx - 1, dy) < COVER || covered(dx + 1, dy) < COVER || covered(dx, dy - 1) < COVER || covered(dx, dy + 1) < COVER);
-			canvas.dot(x0 + (flip ? dw - 1 - dx : dx), y0 + dy, rim ? edge! : colour, (alpha / 255) * energy * (rim ? 1.2 : 1));
+			canvas.dot(x0 + (flip ? dw - 1 - dx : dx), y0 + dy, rim ? edge! : colour, ink(alpha / 255) * energy * (rim ? 1.2 : 1));
 		}
 	}
 }
@@ -66,6 +69,7 @@ export function paintStage(scene: StageScene, snapshot: LaneSnapshot, canvas: Ca
 	const laneColour = (lane: number): Rgb => lineColour(tint, hueOf(lane));
 	const ice = lineColour(tint, BASE_HUE, BASE_CHROMA);
 	const grey = greyOf(tint);
+	const ink = tint.dark ? preserveEnergy : lightActorEnergy;
 
 	// The floor of the species' world, faint: seabed, meadow, soil, water, branch.
 	const floorY = h - 1;
@@ -97,12 +101,13 @@ export function paintStage(scene: StageScene, snapshot: LaneSnapshot, canvas: Ca
 
 	for (const arm of scene.arms) {
 		const steps = 24;
+		const colour = laneColour(arm.lane);
 		for (let s = 0; s <= steps; s++) {
 			const u = s / steps;
 			const v = 1 - u;
 			const x = v * v * arm.from.x + 2 * v * u * arm.control.x + u * u * arm.to.x;
 			const y = v * v * arm.from.y + 2 * v * u * arm.control.y + u * u * arm.to.y;
-			canvas.dot(x, y, laneColour(arm.lane), (0.75 - 0.35 * u) * arm.alpha * light);
+			canvas.dot(x, y, colour, ink(0.75 - 0.35 * u) * arm.alpha * light);
 		}
 	}
 
@@ -113,12 +118,12 @@ export function paintStage(scene: StageScene, snapshot: LaneSnapshot, canvas: Ca
 		let colour = item.lane < 0 ? ice : laneColour(item.lane);
 		if (item.amber === true) {
 			const blink = motion ? 0.5 + 0.5 * Math.sin((liveT / AMBER_BLINK_MS) * Math.PI * 2) : 1;
-			colour = mix(ice, amberOf(tint), 0.45 + 0.55 * blink);
+			colour = mix(ice, stageAmber(tint), 0.45 + 0.55 * blink);
 		}
 		if (item.lane >= 0 && (item.state === "excluded" || item.state === "idle" || item.state === "refused")) colour = mix(colour, grey, 0.6);
 		const flash = item.flash ?? 0;
 		if (flash > 0) colour = mix(colour, greenOf(tint), flash);
-		draw(canvas, frame, meta.anchor, item.x, item.y, colour, item.alpha * light * (1 + 0.8 * flash), item.blocked === true ? redOf(tint) : undefined, item.flip === true);
+		draw(canvas, frame, meta.anchor, item.x, item.y, colour, item.alpha * light * (1 + 0.8 * flash), ink, item.blocked === true ? redOf(tint) : undefined, item.flip === true);
 	}
 
 	for (const piece of scene.pieces) {
@@ -128,11 +133,15 @@ export function paintStage(scene: StageScene, snapshot: LaneSnapshot, canvas: Ca
 		canvas.dot(piece.x + 1, piece.y, colour, energy);
 	}
 
-	for (const dot of scene.flock) canvas.dot(dot.x, dot.y, dot.lane < 0 ? ice : laneColour(dot.lane), 0.85 * light);
+	if (scene.flock.length > 0) {
+		const energy = ink(0.85) * light;
+		for (const dot of scene.flock) canvas.dot(dot.x, dot.y, dot.lane < 0 ? ice : laneColour(dot.lane), energy);
+	}
 
 	if (scene.swarm !== undefined) {
 		const { x, y, count, lanes } = scene.swarm;
-		lanes.slice(0, 12).forEach((lane, k) => canvas.dot(x - 4 + hash(k * 5 + 1) * 6, y - 3 + hash(k * 5 + 2) * 4, laneColour(lane), 0.6 * light));
+		const energy = ink(0.6) * light;
+		lanes.slice(0, 12).forEach((lane, k) => canvas.dot(x - 4 + hash(k * 5 + 1) * 6, y - 3 + hash(k * 5 + 2) * 4, laneColour(lane), energy));
 		const label = `+${count}`;
 		canvas.text(Math.max(0, Math.floor(x / 2) - label.length + 2), Math.min(canvas.ch - 2, Math.floor(y / 4)), label, textGrey(tint), 0.9);
 	}

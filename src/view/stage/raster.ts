@@ -8,11 +8,12 @@
  * drawn in the state's fixed meaning colour: amber waiting for the user, red blocked, green accepted, white otherwise.
  */
 import { laneHue, lookOf, mix, type Rgb } from "../lane/colour.ts";
-import { amberOf, BASE_CHROMA, BASE_HUE, greenOf, greyOf, hot, lineColour, redOf, textGrey, type Tint, white } from "../lane/effects/colours.ts";
+import { BASE_CHROMA, BASE_HUE, greenOf, greyOf, hot, lineColour, redOf, textGrey, type Tint, white } from "../lane/effects/colours.ts";
 import { hash, mod } from "../lane/effects/math.ts";
 import type { LaneSnapshot } from "../lane/model.ts";
 import { sequenceId, type StageAssets, type StageFrame, T1_CELL_PX } from "./assets.ts";
 import type { Species } from "./cast.ts";
+import { lightActorEnergy, stageAmber } from "./palette.ts";
 import type { StageChange, StageIndividual, StageScene } from "./scene.ts";
 
 /** Each species' world is drawn in one dim colour of the director's ice-blue family. */
@@ -111,17 +112,20 @@ const ENERGY_CURVE_LIGHT = 1.2;
 const AMBER_BLINK_MS = 2400;
 
 /** 256 shades of one colour by energy 0..1 (index = energy * 255), then the same up to the flash. */
-function shades(tint: Tint, colour: Rgb): Int32Array {
+function shades(tint: Tint, colour: Rgb, actor: boolean): Int32Array {
 	const out = new Int32Array(512);
 	const flash = tint.dark ? 0xffffff : mix(colour, 0x000000, 0.6);
 	const curve = tint.dark ? ENERGY_CURVE_DARK : ENERGY_CURVE_LIGHT;
-	for (let i = 0; i < 256; i++) out[i] = mix(tint.bg, colour, (i / 255) ** curve);
+	for (let i = 0; i < 256; i++) {
+		const e = i / 255;
+		out[i] = mix(tint.bg, colour, actor ? lightActorEnergy(e) : e ** curve);
+	}
 	for (let i = 0; i < 256; i++) out[256 + i] = mix(colour, flash, i / 255);
 	return out;
 }
 
 /** Shade tables by look and colour, kept across frames (a frame uses a dozen colours; building one costs 512 mixes). */
-const shadeTables = { dark: new Map<Rgb, Int32Array>(), light: new Map<Rgb, Int32Array>() };
+const shadeTables = { dark: new Map<Rgb, Int32Array>(), light: new Map<Rgb, Int32Array>(), lightActor: new Map<Rgb, Int32Array>() };
 const SHADE_TABLES = 256;
 
 /** The colour at `energy` (0..2) in a shade table. */
@@ -147,11 +151,12 @@ class Pixels {
 	}
 
 	/** The shade table of `colour` on this look; fetch it once per sprite or stroke, not per pixel. */
-	table(colour: Rgb): Int32Array {
-		const tables = this.tint.dark ? shadeTables.dark : shadeTables.light;
+	table(colour: Rgb, actor = false): Int32Array {
+		const ink = !this.tint.dark && actor;
+		const tables = ink ? shadeTables.lightActor : this.tint.dark ? shadeTables.dark : shadeTables.light;
 		let table = tables.get(colour);
 		if (table === undefined) {
-			table = shades(this.tint, colour);
+			table = shades(this.tint, colour, ink);
 			if (tables.size >= SHADE_TABLES) tables.clear();
 			tables.set(colour, table);
 		}
@@ -159,8 +164,8 @@ class Pixels {
 	}
 
 	/** The colour of `colour` at `energy` (0..2) on this look. */
-	shade(colour: Rgb, energy: number): Rgb {
-		return shadeIn(this.table(colour), energy);
+	shade(colour: Rgb, energy: number, actor = false): Rgb {
+		return shadeIn(this.table(colour, actor), energy);
 	}
 
 	/**
@@ -234,10 +239,15 @@ class Pixels {
 	}
 }
 
+const COVERAGE = Float64Array.from({ length: 256 }, (_, i) => i / 255);
+/** At half-cell resolution the baked box filter averages thin ink with empty space. Recover some of that coverage. */
+const LIGHT_HALF_COVERAGE = COVERAGE.map(a => a * (2 - a));
+
 /** Draws one sprite frame tinted by `colour`; `rim` paints the edge (blocked); `flip` mirrors it left to right. */
 function sprite(px: Pixels, frame: StageFrame, x0: number, y0: number, colour: Rgb, energy: number, alpha: number, rim: Rgb | undefined, flip = false): void {
 	const { w, h, rgba } = frame;
-	const table = px.table(colour);
+	const table = px.table(colour, true);
+	const coverage = !px.tint.dark && frame.tier === "t2" ? LIGHT_HALF_COVERAGE : COVERAGE;
 	const scale = energy / 255;
 	const at = (x: number, y: number): number => (x < 0 || y < 0 || x >= w || y >= h ? 0 : rgba[(y * w + x) * 4 + 3]!);
 	for (let y = 0; y < h; y++) {
@@ -247,14 +257,14 @@ function sprite(px: Pixels, frame: StageFrame, x0: number, y0: number, colour: R
 			if (a === 0) continue;
 			const edge = rim !== undefined && (at(x - 1, y) < 64 || at(x + 1, y) < 64 || at(x, y - 1) < 64 || at(x, y + 1) < 64);
 			const rgb = edge ? rim! : shadeIn(table, rgba[i]! * scale);
-			px.put(x0 + (flip ? w - 1 - x : x), y0 + y, rgb, (a / 255) * alpha);
+			px.put(x0 + (flip ? w - 1 - x : x), y0 + y, rgb, coverage[a]! * alpha);
 		}
 	}
 }
 
 /** The fixed meaning colour of an individual's accent layer. */
 function meaningOf(tint: Tint, item: StageIndividual): Rgb {
-	if (item.amber === true) return amberOf(tint);
+	if (item.amber === true) return stageAmber(tint);
 	if (item.blocked === true) return redOf(tint);
 	if ((item.flash ?? 0) > 0) return greenOf(tint);
 	return white(tint);
@@ -286,7 +296,7 @@ export function rasterStage(input: RasterInput): { w: number; h: number; rgb: Ui
 	const laneColour = (lane: number): Rgb => lineColour(tint, hueOf(lane));
 	const ice = lineColour(tint, BASE_HUE, BASE_CHROMA);
 	const grey = greyOf(tint);
-	const dot = (x: number, y: number, rgb: Rgb, energy: number, r = 0.5): void => px.disc(x * k, y * k, r * k, px.shade(rgb, energy), 1);
+	const dot = (x: number, y: number, rgb: Rgb, energy: number, r = 0.5, actor = false): void => px.disc(x * k, y * k, r * k, px.shade(rgb, energy, actor), 1);
 
 	// The species' world behind everything; during a change the two worlds meet along the change's edge. A world is
 	// drawn once per art frame and look, then copied: it is the largest layer of the picture.
@@ -353,7 +363,7 @@ export function rasterStage(input: RasterInput): { w: number; h: number; rgb: Ui
 			// From the socket to the tip's width (5.2 px wide where the tip sprite takes over), so the joint does not pinch.
 			stamps.push({ x: x * k, y: y * k, r: armRadius(u, k) });
 		}
-		px.stroke(stamps, px.shade(laneColour(arm.lane), 0.7 * light), arm.alpha * 0.9);
+		px.stroke(stamps, px.shade(laneColour(arm.lane), 0.7 * light, true), arm.alpha * 0.9);
 	}
 
 	const tierScale = tier === "t1" ? 1 : 1 / T1_CELL_PX.w;
@@ -365,7 +375,7 @@ export function rasterStage(input: RasterInput): { w: number; h: number; rgb: Ui
 		if (item.amber === true) {
 			// Colours that change every frame are stepped, so the shade tables stay few.
 			const blink = motion ? Math.round((0.5 + 0.5 * Math.sin((input.liveT / AMBER_BLINK_MS) * Math.PI * 2)) * 12) / 12 : 1;
-			colour = mix(ice, amberOf(tint), 0.45 + 0.55 * blink);
+			colour = mix(ice, stageAmber(tint), 0.45 + 0.55 * blink);
 		}
 		if (item.lane >= 0 && (item.state === "excluded" || item.state === "idle" || item.state === "refused")) colour = mix(colour, grey, 0.6);
 		const flash = item.flash ?? 0;
@@ -393,12 +403,12 @@ export function rasterStage(input: RasterInput): { w: number; h: number; rgb: Ui
 		// At T2 a bird is a pixel or two: its sprite averages to a faint dot, so the flock draws its own bright dots there.
 		// A still picture holds every bird at one wing beat; only a moving one flaps.
 		const frame = bird === undefined || tier === "t2" ? undefined : assets.frame(fly, (motion ? input.liveT : 0) + i * 37, tier);
-		if (bird === undefined || frame === undefined) return dot(item.x, item.y, colour, 0.9 * light, 0.45);
+		if (bird === undefined || frame === undefined) return dot(item.x, item.y, colour, 0.9 * light, 0.45, true);
 		sprite(px, frame, Math.round(item.x * k - bird.anchor.x * tierScale), Math.round(item.y * k - bird.anchor.y * tierScale), colour, light, 1, undefined);
 	});
 	if (scene.swarm !== undefined) {
 		const { x, y, lanes } = scene.swarm;
-		lanes.slice(0, 12).forEach((lane, i) => dot(x - 4 + hash(i * 5 + 1) * 6, y - 3 + hash(i * 5 + 2) * 4, laneColour(lane), 0.65 * light, 0.45));
+		lanes.slice(0, 12).forEach((lane, i) => dot(x - 4 + hash(i * 5 + 1) * 6, y - 3 + hash(i * 5 + 2) * 4, laneColour(lane), 0.65 * light, 0.45, true));
 	}
 	for (const bolt of scene.bolts) {
 		const fade = 1 - bolt.progress;

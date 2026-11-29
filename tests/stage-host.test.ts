@@ -241,23 +241,23 @@ describe("image rows that measure no cells (WezTerm's direct placements, iTerm2)
 	for (const program of ["WezTerm", "iTerm.app"] as const) {
 		test(`${program}: the host's erase at the end of a picture row lands on a spare cell, never on the graph's last one`, async () => {
 			const r = await rig(program, 100);
-			// "다음 라운드" is the trunk's right label and fills the graph's 11-cell right column to its last cell.
-			const out = r.show(laneRun(4), "between-rounds");
+			// The full worker phase fills the graph's 12-cell right column to its last cell.
+			const out = r.show(laneRun(4), "workers");
 			expect(r.mounted()).toBe("node");
 			expect(pictures(out)).toBe(1);
 			const stage = stageColumns(99);
-			expect(cells(r.vt, 1).trimEnd()).toEndWith("5m 다음 라운드");
+			expect(cells(r.vt, 1).trimEnd()).toEndWith("5m 워커 작업 중");
 			for (const row of PICTURE_ROWS.slice(1)) expect(cells(r.vt, row).trimEnd()).toEndWith("작업 중");
 			// The view is one column short of the terminal on every row but the status row; the erase clears that column.
 			for (const row of [...PICTURE_ROWS, 5]) expect(r.vt.grid[row]![99]).toBe(" ");
-			expect(r.vt.grid[1]![97]).toBe("드");
+			expect(r.vt.grid[1]!.slice(-3)).toEqual(["중", "", " "]);
 			// The phrase row is text: the same graph columns as the picture rows above it.
 			expect(cells(r.vt, 5, stage + 1).trimEnd()).toEndWith("작업 중");
 			expect(cells(r.vt, 5, stage + 1).length).toBe(cells(r.vt, 4, stage + 1).length);
 			// The same holds on every later frame.
-			r.show(laneRun(4), "between-rounds");
-			r.show(laneRun(4), "between-rounds", { ms: 5_000 });
-			expect(cells(r.vt, 1).trimEnd()).toEndWith("다음 라운드");
+			r.show(laneRun(4), "workers");
+			r.show(laneRun(4), "workers", { ms: 5_000 });
+			expect(cells(r.vt, 1).trimEnd()).toEndWith("워커 작업 중");
 		});
 
 		test(`${program}: nothing older stays beside the picture when the view lands on rows that held other text`, async () => {
@@ -324,22 +324,24 @@ describe("image rows that measure no cells (WezTerm's direct placements, iTerm2)
 				const tiles = row <= height ? covered : 0;
 				expect(r.vt.screen()[row]!.slice(0, stage + 1)).toBe("▒".repeat(tiles) + " ".repeat(stage + 1 - tiles));
 			}
-			expect(cells(r.vt, 1, stage + 1).trimEnd()).toEndWith("5m 다음 라운드");
+			expect(cells(r.vt, 1, stage + 1).trimEnd()).toEndWith("5m 라운드 대기");
 		});
 	}
 
 
 	test("at 89 columns the spare column leaves no room for the stage beside direct placements: half blocks there, the picture from 90", async () => {
 		const narrow = await rig("WezTerm", 89);
-		const out = narrow.show(laneRun(4));
+		const out = narrow.show(laneRun(4), "workers");
 		expect(pictures(out)).toBe(0);
 		expect(out).toContain("▀");
 		expect(narrow.vt.placements.size).toBe(0);
+		expect(cells(narrow.vt, 1)).toEndWith("5m 워커 작업 중");
 		expect(cells(narrow.vt, 5)).toStartWith("문어");
 		await narrow.stop();
 		const wide = await rig("WezTerm", 90);
-		expect(pictures(wide.show(laneRun(4)))).toBe(1);
+		expect(pictures(wide.show(laneRun(4), "workers"))).toBe(1);
 		expect(wide.vt.placements.size).toBe(4);
+		expect(cells(wide.vt, 1)).toEndWith("5m 워커 작업 중 ");
 	});
 });
 
@@ -347,12 +349,12 @@ describe("placeholder cells (kitty, Ghostty)", () => {
 	test("kitty: the view fills the terminal's width, at 89 columns too, and the picture is sent once per frame", async () => {
 		for (const columns of [89, 100]) {
 			const r = await rig("kitty", columns);
-			const out = r.show(laneRun(4), "between-rounds");
+			const out = r.show(laneRun(4), "workers");
 			expect(r.mounted()).toBe("node");
 			expect(transmits(out)).toBe(1);
 			expect(out).not.toMatch(/\x1b\[\d+X/);
-			expect(r.vt.grid[1]![columns - 2]).toBe("드");
-			expect(cells(r.vt, 1)).toEndWith("5m 다음 라운드");
+			expect(r.vt.grid[1]!.slice(-2)).toEqual(["중", ""]);
+			expect(cells(r.vt, 1)).toEndWith("5m 워커 작업 중");
 			await r.stop();
 		}
 	});
@@ -367,7 +369,7 @@ describe("placeholder cells (kitty, Ghostty)", () => {
 		expect(transmits(out)).toBe(0);
 		const stage = stageColumns(100);
 		for (const row of PICTURE_ROWS) expect(cells(r.vt, row).slice(0, stage + 1)).toBe(" ".repeat(stage + 1));
-		expect(cells(r.vt, 1)).toEndWith("5m 다음 라운드");
+		expect(cells(r.vt, 1).trimEnd()).toEndWith("5m 라운드 대기");
 	});
 });
 

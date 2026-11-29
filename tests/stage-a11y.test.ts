@@ -14,7 +14,7 @@
 import { existsSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
 import type { RunPhase } from "../src/view/appearance.ts";
-import { grey } from "../src/view/lane/colour.ts";
+import { blue, green, grey, pack, red } from "../src/view/lane/colour.ts";
 import type { LaneIntent, LaneMilestone, LaneSnapshot, LaneState, LaneTrack } from "../src/view/lane/model.ts";
 import { laneFrame } from "../src/view/lane/frame.ts";
 import type { StageAssets } from "../src/view/stage/assets.ts";
@@ -142,7 +142,40 @@ if (existsSync(new URL("index.json", STAGE_ASSETS_DIR))) ASSET_SETS.push(["baked
 
 const report = process.env.STAGE_A11Y_REPORT === "1";
 
+/** The visible foreground of each braille cell, after the requested terminal colour reduction. */
+function brailleInk(rows: readonly string[]): { x: number; rgb: number }[] {
+	const cube = [0, 95, 135, 175, 215, 255];
+	const ink: { x: number; rgb: number }[] = [];
+	// Ignore the phrase and the bottom picture row, where the world draws its floor.
+	for (const row of rows.slice(0, -2)) {
+		let x = 0;
+		let rgb = 0;
+		for (const token of row.matchAll(/\x1b\[(?:38;2;(\d+);(\d+);(\d+)|38;5;(\d+)|0)m|([⠀-⣿ ])/gu)) {
+			const [, r, g, b, index, glyph] = token;
+			if (r !== undefined) rgb = pack(Number(r), Number(g), Number(b));
+			else if (index !== undefined) {
+				const n = Number(index);
+				const gray = (n - 232) * 10 + 8;
+				rgb = n >= 232 ? pack(gray, gray, gray) : pack(cube[Math.floor((n - 16) / 36)]!, cube[Math.floor((n - 16) / 6) % 6]!, cube[(n - 16) % 6]!);
+			} else if (glyph !== undefined) {
+				if (glyph !== " " && glyph !== "⠀") ink.push({ x, rgb });
+				x++;
+			}
+		}
+	}
+	return ink;
+}
+
 for (const [artName, assets] of ASSET_SETS) {
+	test(`light Braille ink keeps arms and waiting amber readable (${artName})`, () => {
+		for (const colour of ["truecolor", "256"] as const) {
+			const options = { motion: false, dark: false, colour };
+			const work = brailleInk(stageFrame(stateSnapshot("octopus", "work"), COLS, ROWS + 1, 0, options, assets));
+			const waiting = brailleInk(stageFrame(stateSnapshot("octopus", "waiting-user"), COLS, ROWS + 1, 0, options, assets));
+			expect(work.filter(({ x, rgb }) => x >= 14 && x <= 24 && (grey(rgb) & 0xff) <= 160).length, colour).toBeGreaterThan(5);
+			expect(waiting.filter(({ x, rgb }) => x >= 6 && x <= 12 && (grey(rgb) & 0xff) <= 128 && red(rgb) > green(rgb) + 12 && green(rgb) > blue(rgb) + 15).length, colour).toBeGreaterThan(2);
+		}
+	});
 	describe(`motion off and colour removed (${artName})`, () => {
 		test("the still frame does not depend on time", () => {
 			for (const species of SPECIES) {

@@ -568,13 +568,26 @@ describe("labels", () => {
 		expect(words.size).toBe(states.length);
 	});
 
-	test("the phase word on the trunk fits its column at every width", () => {
-		for (const phase of ["working", "workers", "waiting-user", "verifying", "between-rounds", "stopping"] as const) {
-			for (const cols of [60, 80, 100]) {
-				const scene = layout(snapshot(100, [], { phases: [{ from: 0, phase }] }), cols, 12);
-				const word = scene.labels.find((l) => l.side === "right" && l.lane === -1 && l.cy === 0)!;
-				expect(word.text.length).toBeGreaterThan(0);
+	test("the director uses whole phase labels and leaves room for the time scale", () => {
+		const phaseWords = [
+			["working", "진행 중"],
+			["workers", "워커 작업 중"],
+			["waiting-user", "응답 대기"],
+			["verifying", "검증 중"],
+			["between-rounds", "라운드 대기", "다음 라운드 대기"],
+			["stopping", "종료 정리 중"],
+		] as const;
+		for (const [phase, narrow, full = narrow] of phaseWords) {
+			for (const cols of [60, 61, 68, 69, 79, 80, 89, 90, 99, 100]) {
+				const scene = layout(snapshot(5, [], { phases: [{ from: 0, phase }] }), cols, 12);
+				const word = rightOf(scene, -1);
+				const scale = scene.labels.find((l) => l.side === "scale")!;
+				expect(word.text).toBe(cols < 100 ? narrow : full);
+				expect(word.width).toBe(textWidth(word.text));
 				expect(word.cx + word.width).toBeLessThanOrEqual(cols);
+				expect(scale.text).toBe("30s");
+				expect(word.cx - (scale.cx + scale.width)).toBe(1);
+				expect(wdOf(scene)).toBeGreaterThanOrEqual(60);
 			}
 		}
 	});
