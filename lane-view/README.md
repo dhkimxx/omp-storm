@@ -36,7 +36,7 @@ node "$LV/render.mjs" --frames frames.json --out lane-view-stage.webp --cell 14 
 #    one frame as a PNG, to look at: node "$LV/render.mjs" --frames frames.json --still 9500 --out still.png --width 850 --cell 14
 
 # 3. Cut stills from the finished file at the size GitHub shows (850 px) and look at them.
-node "$LV/stills.mjs" lane-view-stage.webp stills 1200 3500 6500 9500 12500 15500
+node "$LV/stills.mjs" lane-view-stage.webp stills 1300 3600 6500 9500 12500 15500
 ```
 
 `--cell 14` draws 14 px cells: 1722 px for 120 columns, twice the 850 px GitHub shows, so the picture stays sharp on a
@@ -62,16 +62,16 @@ and six lanes), so the picture is 36 x 6 cells (324 x 108 px) over its phrase ro
 
 ## What the stage clip shows
 
-`--story stage` in `scripts/lane-clip.ts`, about 17 s of watching, one loop. The director plans six lanes and the stage
-plays its species as the record changes; every switch is a full handoff (each species stands over 3 s of run time):
+`--story stage` in `scripts/lane-clip.ts`, about 17 s of watching, one loop. The director plans six lanes. These are
+the on-screen caption intervals, including the 0.7 s dwell for a new work cast and the midpoint of each handoff:
 
 | Story time | Species | Why (the record) |
 |---|---|---|
-| 0 to 2.3 s | starlings, `팀을 모으는 중` | the start, and the plan landing at 0.6 s, gather the team |
-| 2.3 to 4.7 s | bees, `여러 갈래 조사 중` | only the two read lanes (`구조-탐색`, `자료-조사`) run |
-| 4.7 to 8.1 s | octopus, `일을 나눠 맡기는 중` | two writers with file lists join the readers: one arm per lane |
-| 8.1 to 11.0 s | ants, `하나씩 처리하는 중` | `설정-이전` (a writer without a file list) works alone and `문서` waits its turn |
-| 11.0 to 14.3 s | orcas, `검토하는 중` | the reviewer judges every submitted lane; `문서` runs and submits meanwhile, accepted lanes join the trunk |
+| 0 to 3.2 s | starlings, `팀을 모으는 중` | the start, and the plan landing at 0.6 s, gather the team |
+| 3.2 to 5.3 s | bees, `여러 갈래 조사 중` | only the two read lanes (`구조-탐색`, `자료-조사`) run |
+| 5.3 to 9.0 s | octopus, `일을 나눠 맡기는 중` | two writers with file lists join the readers: one arm per lane |
+| 9.0 to 12.0 s | ants, `하나씩 처리하는 중` | `설정-이전` (a writer without a file list) works alone and `문서` waits its turn |
+| 12.0 to 14.3 s | orcas, `검토하는 중` | the reviewer judges every submitted lane; `문서` runs and submits meanwhile, accepted lanes join the trunk |
 | 14.3 s to the end | orcas, `마무리 중` | every result is accepted: the orcas' finale, the trunk's rainbow |
 
 Two clocks: the run the widget sees lasts 26.1 s (`runPerStory: 1.5`: the fake clock moves 1.5 x 85 ms per frame), so
