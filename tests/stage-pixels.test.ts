@@ -19,10 +19,11 @@ import { stagePalette } from "../src/view/stage/palette.ts";
 import { decodePng, indexedPng } from "../src/view/stage/png.ts";
 import { halfBlockRows, stageCellsFrame, stageLaneColours, stagePhrase, stagePicture } from "../src/view/stage/render-pixels.ts";
 import { paintStage, stageFrame } from "../src/view/stage/render-braille.ts";
+import { quadrantRows } from "../src/view/stage/quadrants.ts";
 import { ARM_ROOT_RATIO, ARM_TIP_WIDTH_PX, armRadius, changeMask, pixelsPerDot, rasterStage, type RasterPicture } from "../src/view/stage/raster.ts";
 import { ANT_DIRECTOR_BASE_PX, ANT_FLOOR_PX, ANT_WORKER_FEET_PX, changeStyle, LOW_TIER_GLYPH, requestableSequences, stageScene, type StageScene } from "../src/view/stage/scene.ts";
 import { stageAt } from "../src/view/stage/sequencer.ts";
-import { actorMask, birdMask, dotClass, markAt, stateMark, type DotClass, type DotMask, type TerminalBeat, type TerminalRole } from "../src/view/stage/terminal-art.ts";
+import { actorMask, birdMask, dotClass, markAt, stateMark, type DotClass, type DotMask, type TerminalBeat } from "../src/view/stage/terminal-art.ts";
 import { FAKE_ART } from "./stage-fake-art.ts";
 import {
 	encodeStageFrame,
@@ -230,20 +231,20 @@ describe("T2 half blocks", () => {
 		expect(row).toBe("\x1b[38;2;255;0;0m\x1b[48;2;0;0;255m▀\x1b[38;2;0;255;0m\x1b[48;2;255;255;255m▀\x1b[0m");
 	});
 
-	test("the T2 stage is exactly its width on every row and ends with the phrase", () => {
+	test("the T2 stage fills its allotted width without a narration row", () => {
 		const snap = snapshot(["running", "running"], ["read", "write"]);
 		for (const cols of [28, 36, 48]) {
 			const rows = stageCellsFrame(snap, cols, 5, 1_000, { motion: true, dark: true });
 			expect(rows).toHaveLength(5);
 			for (const row of rows) expect(visibleWidth(row)).toBe(cols);
 			expect(rows.slice(0, 4).every(row => row.replace(ANSI, "") === "▀".repeat(cols))).toBe(true);
-			expect(rows[4]!.replace(ANSI, "")).toStartWith("문어 · 일을 나눠 맡기는 중");
+			expect(rows[4]!.replace(ANSI, "").trim()).toBe("");
 		}
 		const still = stageCellsFrame(snap, 36, 5, 0, { motion: false, dark: false });
 		expect(stageCellsFrame(snap, 36, 5, 9_999, { motion: false, dark: false })).toEqual(still);
 	});
 
-	test("the swarm's count is never cut from the phrase row: the cast's line gives way", () => {
+	test("hidden actors are counted without clipping the count or narrating the scene", () => {
 		const crowd = (lanes: number): LaneSnapshot => snapshot(Array.from({ length: lanes }, () => "running" as const), ["read", "write"]);
 		let crowded = 0;
 		for (const lanes of [7, 16, 30]) {
@@ -254,13 +255,10 @@ describe("T2 half blocks", () => {
 				crowded++;
 				const row = stageCellsFrame(snap, cols, 5, 0, { motion: true, dark: true }).at(-1)!;
 				expect(visibleWidth(row)).toBe(cols);
-				expect(row.replace(ANSI, "").trimEnd()).toEndWith(` 외${swarm}`);
+				expect(row.replace(ANSI, "").trimEnd()).toBe(`외${swarm}`);
 				const phrase = stagePhrase(snap, cols, 4, true, "t2");
 				expect(visibleWidth(phrase)).toBeLessThanOrEqual(cols);
-				expect(phrase).toEndWith(` 외${swarm}`);
-				// The stage's actor overflow is not the graph's folded-row count, and no word is cut in half.
-				expect(phrase).not.toContain("+");
-				expect(phrase).not.toContain("맡기…");
+				expect(phrase).toBe(`외${swarm}`);
 			}
 		}
 		expect(crowded).toBeGreaterThanOrEqual(10);
@@ -276,6 +274,9 @@ describe("choosing the tier", () => {
 		["SIXEL still", terminal({ images: "sixel", placeholders: false }), false, "t1"],
 		["no images", terminal({ images: null }), true, "t2"],
 		["SSH", terminal({ ssh: true }), true, "t2"],
+		["SSH with single-width quadrants at 256 colours", terminal({ ssh: true, truecolor: false, colors: 256, quadrants: true }), true, "t2"],
+		["SSH at 256 colours without single-width quadrants", terminal({ ssh: true, truecolor: false, colors: 256 }), true, "t3"],
+		["SSH at unknown depth stays conservative", terminal({ ssh: true, truecolor: false, quadrants: true }), true, "t3"],
 		["tmux with kitty placeholders", terminal({ multiplexer: "tmux" }), true, "t1"],
 		["tmux with direct placement", terminal({ multiplexer: "tmux", placeholders: false }), true, "t2"],
 		["256 colours", terminal({ truecolor: false }), true, "t3"],
@@ -797,11 +798,13 @@ describe("hand-authored terminal art", () => {
 			}
 			return n;
 		};
+		const mostRuns = (mask: DotMask, cls: DotClass, firstRow = 0): number =>
+			Math.max(...mask.rows.slice(firstRow).map((_, i) => runs(mask, firstRow + i, cls)));
 		const ants = actorMask("ant", "director")!;
 		expect([ants.w, ants.h]).toEqual([32, 14]);
 		expect(countDots(ants, "body")).toBeGreaterThan(40);
-		// Three separated body lobes on the thorax row, two antennae and six legs in thin ink.
-		expect(runs(ants, 4, "body")).toBeGreaterThanOrEqual(3);
+		// Narrow joins, not a filled rectangle across the three lobes.
+		expect(mostRuns(ants, "body")).toBeGreaterThanOrEqual(3);
 		expect(countDots(ants, "thin")).toBeGreaterThan(8);
 		const legColumns = new Set<number>();
 		for (let y = 10; y < ants.h; y++) for (let x = 0; x < ants.w; x++) if (dotClass(ants, x, y) === "thin") legColumns.add(x);
@@ -809,18 +812,18 @@ describe("hand-authored terminal art", () => {
 		const bees = actorMask("bee", "director")!;
 		expect(countDots(bees, "thin")).toBeGreaterThan(8);
 		expect(countDots(bees, "shade")).toBeGreaterThan(8);
-		// Octopus: eyes plus separate arms on the bottom row.
+		// Octopus: a dome with eyes above separated arm tips.
 		const octopus = actorMask("octopus", "director")!;
 		expect(countDots(octopus, "eye")).toBeGreaterThan(1);
-		expect(runs(octopus, 10, "body")).toBeGreaterThanOrEqual(4);
+		expect(mostRuns(octopus, "body", 9)).toBeGreaterThanOrEqual(4);
 		// Orca: a long body and the two-tone white flank.
 		const orca = actorMask("orca", "director")!;
 		expect(countDots(orca, "body")).toBeGreaterThan(30);
 		expect(countDots(orca, "shade")).toBeGreaterThan(8);
-		// Owl: two separate cut-out eye sockets, not coloured dots.
+		// The owl has two dark sockets even before adding an eye highlight.
 		const owl = actorMask("owl", "director")!;
 		expect(countDots(owl, "hole")).toBeGreaterThanOrEqual(8);
-		expect(runs(owl, 4, "hole")).toBeGreaterThanOrEqual(2);
+		expect(mostRuns(owl, "hole")).toBeGreaterThanOrEqual(2);
 		// Starling: spread wings are large thin/body strokes; the flock bird stays tiny.
 		const starling = actorMask("starling", "director")!;
 		expect(countDots(starling, "thin")).toBeGreaterThan(10);
@@ -831,7 +834,7 @@ describe("hand-authored terminal art", () => {
 		expect(actorMask("owl", "worker")).toBeUndefined();
 	});
 
-	test("beat poses move a limb in place: same box, boundary, anchor, mark and core", () => {
+	test("all three work poses move in place without moving their face or status mark", () => {
 		const boxOf = (mask: DotMask): readonly number[] => {
 			let x0 = mask.w;
 			let y0 = mask.h;
@@ -858,28 +861,10 @@ describe("hand-authored terminal art", () => {
 			}
 			return out;
 		};
-		// The part of a glyph that carries its identity: body lobes or mantle, stripes and the eye. Limbs move outside it.
-		// Actor masks are doubled to dots, so a designed pixel row r is dot rows 2r and 2r+1.
-		const coreAt = (species: Species, role: TerminalRole, x: number, y: number, cls: DotClass): boolean => {
-			const row = y >> 1;
-			const col = x >> 1;
-			switch (species) {
-				case "ant":
-					return role === "director" ? row >= 2 && row <= 4 : row === 1;
-				case "bee":
-					return role === "director" ? row >= 2 && row <= 5 : row === 1;
-				case "octopus":
-					return role === "director" ? row <= 3 : row === 0;
-				case "orca":
-					return role === "director" ? cls === "shade" || cls === "eye" || (col >= 4 && row >= 2 && row <= 4) : cls === "shade" || row === 1;
-				case "owl":
-				case "starling":
-					return true;
-			}
-		};
 		for (const species of ["ant", "bee", "octopus", "orca"] as const) {
 			for (const role of ["director", "worker"] as const) {
 				const base = actorMask(species, role, 0)!;
+				expect([base.w, base.h, base.ax, base.ay]).toEqual(role === "director" ? [32, 14, 16, 7] : [10, 6, 5, 3]);
 				const baseInk = inkOf(base);
 				const baseMark = markAt(base, 0, 0, stateMark("review")!);
 				for (const beat of [1, 2] as const) {
@@ -890,31 +875,40 @@ describe("hand-authored terminal art", () => {
 					expect(markAt(pose, 0, 0, stateMark("review")!), `${name} mark`).toEqual(baseMark);
 					const poseInk = inkOf(pose);
 					for (const [key, cls] of baseInk) {
-						const [x, y] = key.split(",").map(Number) as [number, number];
-						if (coreAt(species, role, x, y, cls)) expect(poseInk.get(key), `${name} core ${key}`).toBe(cls);
+						if (cls === "eye" || cls === "shade") expect(poseInk.get(key), `${name} identity cue ${key}`).toBe(cls);
 					}
-					if (beat === 1) {
-						let moved = 0;
-						for (const key of new Set([...baseInk.keys(), ...poseInk.keys()])) if (baseInk.get(key) !== poseInk.get(key)) moved++;
-						expect(moved, `${name} moves`).toBeGreaterThan(0);
-					}
+					expect(pose.rows, `${name} is visibly a different pose`).not.toEqual(base.rows);
 				}
+				expect(actorMask(species, role, 2)?.rows).not.toEqual(actorMask(species, role, 1)?.rows);
 			}
-		}
-		// Two poses repeat the base at beat 2; the bee has three distinct poses. The owl and the starlings stay as they are.
-		for (const species of ["ant", "octopus", "orca"] as const) {
-			for (const role of ["director", "worker"] as const) {
-				expect(actorMask(species, role, 2)).toBe(actorMask(species, role, 0));
-				expect(actorMask(species, role, 1)).not.toBe(actorMask(species, role, 0));
-			}
-		}
-		for (const role of ["director", "worker"] as const) {
-			expect(actorMask("bee", role, 1)).not.toBe(actorMask("bee", role, 0));
-			expect(actorMask("bee", role, 2)).not.toBe(actorMask("bee", role, 1));
 		}
 		expect(actorMask("owl", "director", 1)).toBe(actorMask("owl", "director", 0));
 		expect(actorMask("owl", "worker", 1)).toBeUndefined();
 		expect(actorMask("starling", "director", 2)).toBe(actorMask("starling", "director", 0));
+	});
+
+	test("the director's blink survives both terminal palettes at minimum stage size", () => {
+		for (const species of SPECIES) {
+			const snap = speciesSnapshot(species);
+			const scene = bareOf(sceneOf(snap, 28, 4, "t2"));
+			const { blink: _unused, ...director } = sceneOf(snap, 28, 4, "t2").individuals.find(item => item.lane < 0)!;
+			const open = { ...scene, individuals: [director] };
+			const closed = { ...scene, individuals: [{ ...director, blink: true as const }] };
+			for (const dark of [true, false]) {
+				const quadrant = (pose: StageScene): string[] => {
+					const p = rasterStage({ scene: pose, snapshot: snap, tier: "t2", cells: "quadrant", cols: 28, rows: 4, dark, liveT: 0, motion: true, assets: NO_ART });
+					return quadrantRows(p.rgb, p.w, p.h, "256");
+				};
+				const braille = (pose: StageScene): string[] => {
+					const look = lookOf(dark);
+					const canvas = new Canvas(28, 5, look);
+					paintStage(pose, snap, canvas, { dark, bg: look.background }, 0, true, NO_ART);
+					return canvas.rows("256");
+				};
+				expect(quadrant(closed), `${species} quadrant blink, dark=${dark}`).not.toEqual(quadrant(open));
+				expect(braille(closed), `${species} braille blink, dark=${dark}`).not.toEqual(braille(open));
+			}
+		}
 	});
 
 	test("a beat changes the drawn body at 28x4 in both text tiers, with the eye and anchor fixed", () => {
@@ -1163,7 +1157,7 @@ describe("hand-authored terminal art", () => {
 		expect(stagePhrase(blocked, 40, 7, false, "t3")).toContain("막힘1");
 		expect(stagePhrase(accepted, 40, 7, false, "t3")).toContain("수용1");
 		expect(stagePhrase(kept, 40, 7, false, "t3")).toContain("보존1");
-		expect(stagePhrase(work, 40, 7, false, "t3")).toBe("문어 · 일을 나눠 맡기는 중");
+		expect(stagePhrase(work, 40, 7, false, "t3")).toBe("");
 		// T2 carries the same marks, so state reads from the still picture too.
 		const t2 = (s: LaneSnapshot) => lum(pixels(s, 40, 7, true));
 		expect(differing(t2(work), t2(blocked), 20)).toBeGreaterThan(2);

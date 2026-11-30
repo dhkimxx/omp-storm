@@ -13,7 +13,7 @@
  * 0) and then clears the widget the way a finished run does (a transparent frame under the stage's key, then removal);
  * `loop` starts it again as a new run each time. `/stage-demo pause` freezes and resumes the clock, `/stage-demo stop`
  * ends the run. `PI_FORCE_IMAGE_PROTOCOL=iterm2` (or `kitty`) gives T1 in a terminal omp does not know draws images
- * (VS Code with `terminal.integrated.enableImages`); without images the stage is T2 with true colour, else T3.
+ * (VS Code with `terminal.integrated.enableImages`); over SSH, single-width quadrants use the text path even at 256 colours.
  *
  * The scenario is the widget's input: the lane timeline's `snapshot` is replaced, in this process only, by the script
  * cut at the demo clock, and every semantic change of the record (not only a phase change) reaches the widget through

@@ -1,6 +1,6 @@
 {
   "name": "omp-storm",
-  "version": "0.32.6",
+  "version": "0.32.7",
   "private": true,
   "description": "OMP Storm: plan, delegate, and verify coding, research, and operational work in omp",
   "type": "module",

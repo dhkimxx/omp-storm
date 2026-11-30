@@ -31,10 +31,24 @@ export const LOW_TIER_SLOTS = {
 /** Low tiers keep only this many results in the ring; the rest are counted exactly in a cluster. */
 export const LOW_TIER_RING = 4;
 /**
- * A text tier's work beat: one mask step per interval, clocked from the lane's real state span start. Working or
- * actively reviewing beats at 480 ms; quiet work at half that pace. Static art is beat 0.
+ * A text tier's three work poses advance on the lane's real state span clock; quiet work takes twice as long per
+ * pose. A stationary actor holds pose 0.
  */
-export const LOW_TIER_BEAT_MS = { work: 480, quiet: 960 } as const;
+export const LOW_TIER_BEAT_MS = { work: 180, quiet: 360 } as const;
+const BLINK_PERIOD_MS = 3_400;
+const BLINK_OPEN_MS = BLINK_PERIOD_MS - 260;
+
+/** Live idle poses may move gently; a closing run never acquires new ambient animation. */
+function stageCanBlink(snapshot: LaneSnapshot, at: number): boolean {
+	return snapshot.closingPending !== true && (snapshot.closedAt === undefined || at < snapshot.closedAt) && phaseAt(snapshot, at) !== "stopping";
+}
+
+/** Wait until the next change of the eyelid instead of redrawing a still stage on every tick. */
+export function stageBlinkDelay(snapshot: LaneSnapshot): number | undefined {
+	if (!stageCanBlink(snapshot, snapshot.now)) return undefined;
+	const phase = snapshot.now % BLINK_PERIOD_MS;
+	return (phase < BLINK_OPEN_MS ? BLINK_OPEN_MS : BLINK_PERIOD_MS) - phase;
+}
 
 export interface StageIndividual {
 	/** Index into `snapshot.lanes`; -1 for the director. */
@@ -57,9 +71,10 @@ export interface StageIndividual {
 	flip?: true;
 	/** A text tier: draw a dedicated species glyph of this size (dots) at `x`,`y`, not the baked sprite. */
 	glyph?: { w: number; h: number };
+	/** The short closed-eye pose. It is not a work beat or a status change. */
+	blink?: true;
 	/**
-	 * A text tier's mask step for real work: the bee cycles three phases, the ant, octopus and orca alternate. Clocked
-	 * from the run time and the lane's state span start, never from the display loop. Absent means static art.
+	 * A text tier's mask step for real work, clocked from the lane's state span start. Absent means the base pose.
 	 */
 	terminalBeat?: TerminalBeat;
 }
@@ -336,8 +351,8 @@ function stateStart(lane: LaneTrack, at: number): number {
 	return 0;
 }
 
-/** Text-tier actors whose masks carry a work beat: the bee's three phases, the others alternating. */
-const BEAT_STEPS: Readonly<Partial<Record<Species, 2 | 3>>> = { bee: 3, ant: 2, octopus: 2, orca: 2 };
+/** Text-tier species with three in-place work poses. */
+const BEATING: Readonly<Partial<Record<Species, true>>> = { bee: true, ant: true, octopus: true, orca: true };
 
 /**
  * A text tier's beat: the mask step of work that began at `start` in the record. Zero is static art; undefined is a
@@ -345,9 +360,8 @@ const BEAT_STEPS: Readonly<Partial<Record<Species, 2 | 3>>> = { bee: 3, ant: 2, 
  * a live view and a replay of the same record show the same step at the same time.
  */
 function beatAt(species: Species, start: number, interval: number, at: number): TerminalBeat | undefined {
-	const steps = BEAT_STEPS[species];
-	if (steps === undefined) return undefined;
-	return (Math.floor(Math.max(0, at - start) / interval) % steps) as TerminalBeat;
+	if (BEATING[species] !== true) return undefined;
+	return (Math.floor(Math.max(0, at - start) / interval) % 3) as TerminalBeat;
 }
 
 /** A dedicated-glyph arrangement: the director left, at most three actors in distinct slots. */
@@ -565,10 +579,8 @@ export function stageScene(input: StageSceneInput): StageScene {
 		if (sp === "owl" && snapshot.directorEditing === true) return "edit";
 		return phaseAt(snapshot, now) === "between-rounds" ? "rest" : "work";
 	};
-	// A text tier's director beats with the cast's real work, hidden lanes included: the hero can show that the team
-	// works even when only three glyph slots are drawn. Active work or review outranks quiet work and keeps the 480 ms
-	// cadence, so an earlier quiet span never slows the director; only when every eligible lane is quiet does it follow
-	// their 960 ms pace. An idle, waiting, resting or closing director (and every outgoing silhouette) stays static.
+	// An active span sets the cadence even if it began after an earlier quiet span. The director follows the quiet
+	// clock only when every eligible lane is quiet; the actual work of hidden lanes counts as well.
 	let beatStart: number | undefined;
 	let beatMs: number = LOW_TIER_BEAT_MS.work;
 	if (beatCast) {
@@ -596,6 +608,9 @@ export function stageScene(input: StageSceneInput): StageScene {
 		}
 	}
 	const directorBeat = beatStart === undefined ? undefined : beatAt(species, beatStart, beatMs, now);
+	// Keep the outgoing animal still until the cut. A live face can blink even while its body rests or waits.
+	const directorBlink = low && motion && stageCanBlink(snapshot, now) && species === moment.species &&
+		now % BLINK_PERIOD_MS >= BLINK_OPEN_MS;
 	const addDirector = (l: Layout, alpha: number, override?: { pose: string; t: number }): void => {
 		if (alpha <= 0) return;
 		const at = l.arrangement.director;
@@ -609,6 +624,7 @@ export function stageScene(input: StageSceneInput): StageScene {
 			alpha,
 			...(cast.pose === "waiting-user" ? { amber: true as const } : {}),
 			...(low ? { glyph: LOW_TIER_GLYPH.director } : {}),
+			...(directorBlink ? { blink: true as const } : {}),
 			...(directorBeat !== undefined && pose === "work" ? { terminalBeat: directorBeat } : {}),
 		});
 	};

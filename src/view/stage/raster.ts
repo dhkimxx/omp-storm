@@ -7,6 +7,9 @@
  * Colour follows the lane view's energy rule: the art is grey plus alpha, its brightness is energy, and energy takes
  * the individual's colour from the background up to the full colour and on toward the flash. An `accent` layer is
  * drawn in the state's fixed meaning colour: amber waiting for the user, red blocked, green accepted, white otherwise.
+ *
+ * T2 has two cell modes over the one scene (`StageCellMode`): half blocks are 2x2 dots per pixel, quadrants 1x2 (a
+ * picture twice as wide, so the horizontal dots stay native and only vertical pairs are sampled).
  */
 import { laneHue, lookOf, mix, type Rgb } from "../lane/colour.ts";
 import { BASE_CHROMA, BASE_HUE, greenOf, greyOf, hot, lineColour, redOf, textGrey, type Tint, white } from "../lane/effects/colours.ts";
@@ -15,6 +18,7 @@ import type { LaneSnapshot } from "../lane/model.ts";
 import { sequenceId, type StageAssets, type StageFrame, T1_CELL_PX } from "./assets.ts";
 import type { Species } from "./cast.ts";
 import { lightActorEnergy, stageAmber } from "./palette.ts";
+import type { StageCellMode } from "./quadrants.ts";
 import type { StageChange, StageIndividual, StageScene } from "./scene.ts";
 import {
 	actorMask,
@@ -120,9 +124,10 @@ export function pixelsPerDot(tier: PixelTier): number {
 	return tier === "t1" ? T1_CELL_PX.w / 2 : 0.5;
 }
 
-/** The pixel size of a stage picture of `cols` by `rows` cells. */
-export function stagePixels(tier: PixelTier, cols: number, rows: number): { w: number; h: number } {
-	return tier === "t1" ? { w: cols * T1_CELL_PX.w, h: rows * T1_CELL_PX.h } : { w: cols, h: rows * 2 };
+/** The pixel size of a stage picture of `cols` by `rows` cells; `cells` only matters to T2 (a quadrant picture is twice as wide). */
+export function stagePixels(tier: PixelTier, cols: number, rows: number, cells: StageCellMode = "half"): { w: number; h: number } {
+	if (tier === "t1") return { w: cols * T1_CELL_PX.w, h: rows * T1_CELL_PX.h };
+	return { w: cells === "quadrant" ? cols * 2 : cols, h: rows * 2 };
 }
 
 const ENERGY_CURVE_DARK = 1.8;
@@ -297,6 +302,8 @@ export interface RasterInput {
 	liveT: number;
 	motion: boolean;
 	assets: StageAssets;
+	/** T2's cell mode (default half blocks); T1 ignores it. */
+	cells?: StageCellMode;
 }
 
 export interface RasterPicture {
@@ -309,7 +316,7 @@ export interface RasterPicture {
 
 /** The stage picture as opaque RGB pixels. */
 export function rasterStage(input: RasterInput): RasterPicture {
-	if (input.tier === "t2") return halfStage(input);
+	if (input.tier === "t2") return terminalStage(input);
 	const { scene, snapshot, tier, motion, assets } = input;
 	const { w, h } = stagePixels(tier, input.cols, input.rows);
 	const tint: Tint = { dark: input.dark, bg: lookOf(input.dark).background };
@@ -472,16 +479,24 @@ export function rasterStage(input: RasterInput): RasterPicture {
 	return { w, h, rgb: px.rgb, artAvailable };
 }
 
+interface Dot { x: number; y: number }
+
 const CLASS_RANK: Readonly<Record<DotClass, number>> = { hole: 5, eye: 4, shade: 3, body: 2, thin: 1 };
 
 /**
- * T2: the terminal's own silhouette art on half-block pixels. Each hand-authored dot mask is sampled 2x2 dots to one
- * pixel; a pixel with two or more inked dots is solid, a lone dot keeps half its coverage so a leg or antenna still
- * shows. Nothing here reads the T1 sheets: at this size their 9x9 blocks average into unreadable grey.
+ * T2: the terminal's own silhouette art on cell pixels. Each hand-authored dot mask is sampled to pixels of `sx` by 2
+ * dots (half blocks 2x2, quadrants 1x2); a pixel with two or more inked dots is solid, a lone dot keeps part of its
+ * coverage so a leg or antenna still shows. Nothing here reads the T1 sheets: at this size their 9x9 blocks average
+ * into unreadable grey.
  */
-function halfStage(input: RasterInput): RasterPicture {
+function terminalStage(input: RasterInput): RasterPicture {
 	const { scene, snapshot, motion } = input;
-	const { w, h } = stagePixels("t2", input.cols, input.rows);
+	const cells = input.cells ?? "half";
+	const sx = cells === "quadrant" ? 1 : 2;
+	const { w, h } = stagePixels("t2", input.cols, input.rows, cells);
+	/** Samples along a curve, never farther apart than a dot, so a quadrant stroke has no gaps (half keeps its count). */
+	const along = (base: number, from: Dot, control: Dot, to: Dot): number =>
+		sx === 2 ? base : Math.max(base, Math.ceil(Math.hypot(control.x - from.x, control.y - from.y) + Math.hypot(to.x - control.x, to.y - control.y)));
 	const tint: Tint = { dark: input.dark, bg: lookOf(input.dark).background };
 	const px = new Pixels(w, h, tint);
 	const light = scene.light;
@@ -494,21 +509,21 @@ function halfStage(input: RasterInput): RasterPicture {
 	const showMarks = scene.width >= 64 && scene.height >= 20;
 
 	for (const cue of backgroundDots(scene.species, scene.width, scene.height, Math.floor(scene.backgroundT / 300))) {
-		px.put(cue.x >> 1, cue.y >> 1, textGrey(tint), 0.32 * light);
+		px.put(Math.floor(cue.x / sx), cue.y >> 1, textGrey(tint), 0.32 * light);
 	}
 	for (const cue of groundDots(scene.species, scene.width, scene.height)) {
 		const colour = cue.tone === "rim" ? ice : groundInk;
-		px.put(cue.x >> 1, cue.y >> 1, px.shade(colour, (cue.tone === "dim" ? 0.38 : 0.62) * light), 1);
+		px.put(Math.floor(cue.x / sx), cue.y >> 1, px.shade(colour, (cue.tone === "dim" ? 0.38 : 0.62) * light), 1);
 	}
 
 	const at = (x: number, y: number, colour: Rgb, energy: number, alpha = 1): void => {
-		px.put(Math.floor(x / 2), Math.floor(y / 2), px.shade(colour, energy), alpha);
+		px.put(Math.floor(x / sx), Math.floor(y / 2), px.shade(colour, energy), alpha);
 	};
 	if (scene.rainbow !== undefined) {
 		const director = scene.individuals.find(item => item.lane === -1);
 		const cx = director?.x ?? scene.width / 2;
 		const r = Math.min(scene.width * 0.45, scene.height * 1.1);
-		const steps = Math.ceil(r * 3);
+		const steps = Math.ceil(r * (sx === 2 ? 3 : 4));
 		for (let i = 0; i <= steps * scene.rainbow; i++) {
 			const a = Math.PI + (Math.PI * i) / steps;
 			for (let band = 0; band < 3; band++) at(cx + (r - band) * Math.cos(a), scene.height - 1 + (r - band) * 0.55 * Math.sin(a), lineColour(tint, 20 + (i / steps) * 300), 0.8 * light, 0.8);
@@ -534,13 +549,13 @@ function halfStage(input: RasterInput): RasterPicture {
 
 	for (const arm of scene.arms) {
 		const colour = laneColour(arm.lane);
-		const steps = 18;
+		const steps = along(18, arm.from, arm.control, arm.to);
 		for (let s = 0; s <= steps; s++) {
 			const u = s / steps;
 			const v = 1 - u;
 			const x = v * v * arm.from.x + 2 * v * u * arm.control.x + u * u * arm.to.x;
 			const y = v * v * arm.from.y + 2 * v * u * arm.control.y + u * u * arm.to.y;
-			px.disc(x / 2, y / 2, 0.62, px.shade(colour, (0.75 - 0.35 * u) * light, true), arm.alpha * 0.9);
+			px.disc(x / sx, y / 2, 0.62, px.shade(colour, (0.75 - 0.35 * u) * light, true), arm.alpha * 0.9);
 		}
 	}
 
@@ -549,14 +564,14 @@ function halfStage(input: RasterInput): RasterPicture {
 	for (const piece of scene.pieces) {
 		const lane = snapshot.lanes[piece.lane];
 		const look = pieceLookOf(piece.state, piece.excluded, lane?.retained === true);
-		stamp(px, pieceMask(look), Math.round(piece.x), Math.round(piece.y), () => px.shade(pieceInk(look), 1.1 * light), piece.alpha);
+		stamp(px, sx, pieceMask(look), Math.round(piece.x), Math.round(piece.y), () => px.shade(pieceInk(look), 1.1 * light), piece.alpha);
 	}
 	for (const cluster of scene.pieceClusters ?? []) {
 		const retained = cluster.lane >= 0 && snapshot.lanes[cluster.lane]?.retained === true;
 		clusterLooks(cluster).forEach((look, i) => {
 			const spot = CLUSTER_SPOTS[i]!;
 			const shown = retained && look === "accepted" ? "retained" : look;
-			stamp(px, pieceMask(shown), Math.round(cluster.x + spot.x), Math.round(cluster.y + spot.y), () => px.shade(pieceInk(shown), 1.1 * light), cluster.alpha);
+			stamp(px, sx, pieceMask(shown), Math.round(cluster.x + spot.x), Math.round(cluster.y + spot.y), () => px.shade(pieceInk(shown), 1.1 * light), cluster.alpha);
 		});
 	}
 
@@ -568,12 +583,13 @@ function halfStage(input: RasterInput): RasterPicture {
 			const from = { x: body.x + 2, y: body.y + 2 };
 			const tipX = item.x - (item.glyph === undefined ? 1 : 4);
 			const control = { x: (from.x + tipX) / 2, y: (from.y + item.y) / 2 + (item.y > body.y ? 3 : -3) };
-			for (let s = 0; s <= 12; s++) {
-				const u = s / 12;
+			const steps = along(12, from, control, { x: tipX, y: item.y });
+			for (let s = 0; s <= steps; s++) {
+				const u = s / steps;
 				const v = 1 - u;
 				const x = v * v * from.x + 2 * v * u * control.x + u * u * tipX;
 				const y = v * v * from.y + 2 * v * u * control.y + u * u * item.y;
-				px.put(Math.floor(x / 2), Math.floor(y / 2), px.shade(laneColour(item.lane), 0.75 * light, true), 0.9);
+				px.put(Math.floor(x / sx), Math.floor(y / 2), px.shade(laneColour(item.lane), 0.75 * light, true), 0.9);
 			}
 		}
 	}
@@ -581,7 +597,7 @@ function halfStage(input: RasterInput): RasterPicture {
 	const drawActor = (item: StageIndividual): void => {
 		const role = item.lane < 0 ? "director" : "worker";
 		const sprite = actorMask(scene.species, role, item.terminalBeat) ?? fallbackMask();
-		const blink = motion && scene.species === "owl" && role === "director" && Math.sin((input.liveT / 2400) * Math.PI * 2) > 0.96;
+		const blink = item.blink === true;
 		let colour = item.lane < 0 ? ice : laneColour(item.lane);
 		if (item.amber === true) colour = mix(ice, stageAmber(tint), 0.62);
 		if (item.lane >= 0 && (item.state === "excluded" || item.state === "idle" || item.state === "refused")) colour = mix(colour, grey, 0.6);
@@ -598,12 +614,12 @@ function halfStage(input: RasterInput): RasterPicture {
 			if (cls === "shade") return px.shade(white(tint), 1.05 * light);
 			return px.shade(colour, (cls === "thin" ? 0.8 : 1) * light * item.alpha, true);
 		};
-		stamp(px, sprite, x0, y0, ink, item.alpha, item.blocked === true ? redOf(tint) : undefined, blink);
+		stamp(px, sx, sprite, x0, y0, ink, item.alpha, item.blocked === true ? redOf(tint) : undefined, blink);
 		const mark = stateMark(markOf(item.state, retained, item.blocked === true, item.amber === true));
 		if (mark !== undefined && showMarks) {
 			const at = markAt(sprite, x0, y0, mark);
 			const colourOf = item.amber === true ? stageAmber(tint) : item.blocked === true ? redOf(tint) : markOf(item.state, retained, false, false) === "accepted" ? greenOf(tint) : markOf(item.state, retained, false, false) === "unmet" ? redOf(tint) : white(tint);
-			stamp(px, mark, at.x, at.y, () => px.shade(colourOf, 1.15), item.alpha);
+			stamp(px, sx, mark, at.x, at.y, () => px.shade(colourOf, 1.15), item.alpha);
 		}
 	};
 	for (const item of scene.individuals) drawActor(item);
@@ -615,7 +631,7 @@ function halfStage(input: RasterInput): RasterPicture {
 			const down = motion && Math.sin(input.liveT / 180 + i) > 0;
 			const bird = birdMask(down);
 			const colour = item.lane < 0 ? ice : laneColour(item.lane);
-			stamp(px, bird, Math.round(item.x) - bird.ax, Math.round(item.y) - bird.ay, cls => px.shade(colour, (cls === "thin" ? 0.8 : 1) * light, true), 0.95);
+			stamp(px, sx, bird, Math.round(item.x) - bird.ax, Math.round(item.y) - bird.ay, cls => px.shade(colour, (cls === "thin" ? 0.8 : 1) * light, true), 0.95);
 		});
 	}
 	if (scene.swarm !== undefined) {
@@ -625,17 +641,20 @@ function halfStage(input: RasterInput): RasterPicture {
 	return { w, h, rgb: px.rgb, artAvailable: true };
 }
 
-/** Stamps a dot mask into the half-block picture, one class per pixel (the strongest of its 2x2 dots). */
-function stamp(px: Pixels, sprite: DotMask, x0: number, y0: number, colour: (cls: DotClass) => Rgb, alpha: number, rim?: Rgb, blink = false): void {
-	// Align pixel-art masks to the half-block grid; a one-dot scene wobble would otherwise blur every 2x2 block.
-	const sx = Math.floor(x0 / 2) * 2;
-	const sy = Math.floor(y0 / 2) * 2;
-	const xa = Math.floor(sx / 2);
-	const ya = Math.floor(sy / 2);
-	const xb = Math.floor((sx + sprite.w - 1) / 2);
-	const yb = Math.floor((sy + sprite.h - 1) / 2);
+/**
+ * Stamps a dot mask into the cell picture, one class per pixel (the strongest of its `sx` by 2 dots). Half blocks align
+ * the mask to the 2x2 grid, so a one-dot scene wobble does not blur every block; quadrants keep the mask's own columns
+ * (one dot per pixel) and align only the vertical pairs.
+ */
+function stamp(px: Pixels, sx: 1 | 2, sprite: DotMask, x0: number, y0: number, colour: (cls: DotClass) => Rgb, alpha: number, rim?: Rgb, blink = false): void {
+	const left = sx === 2 ? Math.floor(x0 / 2) * 2 : x0;
+	const top = Math.floor(y0 / 2) * 2;
+	const xa = Math.floor(left / sx);
+	const ya = top / 2;
+	const xb = Math.floor((left + sprite.w - 1) / sx);
+	const yb = Math.floor((top + sprite.h - 1) / 2);
 	const lit = (x: number, y: number): boolean => {
-		for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) if (dotClass(sprite, x * 2 + dx - sx, y * 2 + dy - sy, blink) !== undefined) return true;
+		for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < sx; dx++) if (dotClass(sprite, x * sx + dx - left, y * 2 + dy - top, blink) !== undefined) return true;
 		return false;
 	};
 	for (let y = ya; y <= yb; y++) {
@@ -643,16 +662,18 @@ function stamp(px: Pixels, sprite: DotMask, x0: number, y0: number, colour: (cls
 			let best: DotClass | undefined;
 			let count = 0;
 			for (let dy = 0; dy < 2; dy++) {
-				for (let dx = 0; dx < 2; dx++) {
-					const cls = dotClass(sprite, x * 2 + dx - sx, y * 2 + dy - sy, blink);
+				for (let dx = 0; dx < sx; dx++) {
+					const cls = dotClass(sprite, x * sx + dx - left, y * 2 + dy - top, blink);
 					if (cls === undefined) continue;
 					count++;
 					if (best === undefined || CLASS_RANK[cls] > CLASS_RANK[best]) best = cls;
 				}
 			}
 			if (best === undefined) continue;
-			const edge = rim !== undefined && (!lit(x - 1, y) || !lit(x + 1, y) || !lit(x, y - 1) || !lit(x, y + 1));
-			px.put(x, y, edge ? rim! : colour(best), alpha * (count >= 2 ? 1 : 0.55));
+			const edge = best !== "hole" && rim !== undefined && (!lit(x - 1, y) || !lit(x + 1, y) || !lit(x, y - 1) || !lit(x, y + 1));
+			// Sockets erase whatever is behind an eye. A lone drawn dot otherwise keeps more of its colour in 2×2.
+			const coverage = best === "hole" || count >= 2 ? 1 : sx === 2 ? 0.55 : 0.8;
+			px.put(x, y, edge ? rim! : colour(best), alpha * coverage);
 		}
 	}
 }

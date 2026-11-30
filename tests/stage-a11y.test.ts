@@ -258,18 +258,16 @@ for (const [artName, assets] of ASSET_SETS) {
 			expect(failures).toEqual([]);
 		});
 
-		test("waiting, stopping and each species also say so in words", () => {
+		test("the stage shows only state and actor counts, never a narrated animal or phase", () => {
 			for (const species of ["octopus", "bee", "ant", "orca"] as const) {
-				const line = (state: StateName): string => castLine(stageAt(stateSnapshot(species, state), NOW, false).cast);
-				expect(line("work")).toContain(SPECIES_NAME[species]);
-				expect(line("waiting-user")).toBe(`${SPECIES_NAME[species]} · ${CAST_PHRASE["waiting-user"]}`);
-				expect(line("finale")).toBe(`${SPECIES_NAME[species]} · ${CAST_PHRASE.stopping}`);
-				expect(line("lights-out")).toBe(`${SPECIES_NAME[species]} · ${CAST_PHRASE.stopping}`);
-				// The phrase row of the bare braille still carries the same words, plus the explicit state counts.
-				const rows = glyphs(stateSnapshot(species, "waiting-user"), assets);
-				const phrase = rows[rows.length - 1]!.trim();
-				expect(phrase.startsWith(line("waiting-user"))).toBe(true);
-				expect(phrase).not.toContain("+");
+				for (const state of STATES) {
+					const rows = glyphs(stateSnapshot(species, state), assets);
+					const summary = rows.at(-1)!.trim();
+					expect(summary).not.toContain(SPECIES_NAME[species]);
+					if (summary !== "") {
+						for (const token of summary.split("·")) expect(token).toMatch(/^(?:막힘|미충족|대기|수용|보존|검토|제외|외)\d+$/u);
+					}
+				}
 			}
 		});
 	});

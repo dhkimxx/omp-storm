@@ -4343,8 +4343,7 @@ describe("the lane view switch", () => {
 		await omp.emit("session_start", {}, host.ctx);
 		await omp.command("fix it", host.ctx);
 		const lane = host.draw();
-		// Nothing is padded: a run without a plan yet draws the status row, the trunk and, at 100 columns, the stage's
-		// five rows beside it. The rows under the trunk are the stage's picture and phrase, not blank filler.
+		// At 100 columns a run without a plan can draw the whole stage beside the trunk, with a row reserved for counts.
 		expect(lane).toHaveLength(6);
 		expect(lane[0]).toStartWith(STORM_MARK);
 		expect(lane[0]).not.toMatch(RADAR);
@@ -4382,7 +4381,7 @@ describe("the lane view switch", () => {
 		await omp.command("view", host.ctx);
 		const lane = host.draw();
 		expect(lane[0]).not.toMatch(RADAR);
-		expect(lane.every(row => row.trim() !== "")).toBe(true);
+		expect(lane.slice(1).some(row => /^\s*[\u2801-\u28ff]/u.test(row.slice(0, 28)))).toBe(true);
 		await omp.emit("agent_start", {}, host.ctx);
 		await omp.emit("agent_end", {}, host.ctx);
 	});

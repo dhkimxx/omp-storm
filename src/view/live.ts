@@ -36,12 +36,12 @@ import type { CandidateProjection } from "../runtime/integration-controller-port
 import type { LaneReadinessView } from "../runtime/lanes.ts";
 import type { RunRecord } from "../types.ts";
 import { RUN_APPEARANCE, STORM_MARK, type RunPhase } from "./appearance.ts";
-import { LANE_MIN_COLUMNS, type LaneFrameOptions, laneViewFrame, laneViewLiveliness, laneViewParts } from "./lane/frame.ts";
+import { LANE_MIN_COLUMNS, type LaneFrameOptions, laneViewBlinkDelay, laneViewFrame, laneViewLiveliness, laneViewParts } from "./lane/frame.ts";
 import type { LaneSnapshot, LaneTrack } from "./lane/model.ts";
 import { LaneTimeline } from "./lane/timeline.ts";
-import { SPECIES_NAME } from "./stage/cast.ts";
-import { stageAt, stagePlan } from "./stage/sequencer.ts";
+import { stagePlan } from "./stage/sequencer.ts";
 import { phraseRow, stageLaneColours, stagePicture } from "./stage/render-pixels.ts";
+import { supportsStageQuadrants } from "./stage/quadrants.ts";
 import { joinStageRows, selectStageTier, type StageDrawTier, type StageImage, StageImageChannel, type StageTerminal } from "./stage/t1.ts";
 import {
 	type LiveMetricChip,
@@ -143,6 +143,8 @@ function prepareStagePainter(): Promise<boolean> {
 	});
 }
 
+const stageQuadrantsFit = supportsStageQuadrants(visibleWidth);
+
 /**
  * The terminal as the stage sees it. Undefined without a terminal on stdout (a pipe, a test run): the stage then keeps
  * the braille drawing every terminal can show.
@@ -150,7 +152,9 @@ function prepareStagePainter(): Promise<boolean> {
 function stageTerminal(): StageTerminal | undefined {
 	if (process.stdout.isTTY !== true) return undefined;
 	const facts = terminalFacts();
-	return facts === undefined ? undefined : { ...facts, ssh: sshSession() };
+	if (facts === undefined) return undefined;
+	const ssh = sshSession();
+	return { ...facts, ssh, ...(ssh && stageQuadrantsFit ? { quadrants: true as const } : {}) };
 }
 
 function plainTerminal(): boolean {
@@ -221,8 +225,6 @@ function radarFrame(phase: RunPhase, frame: number, theme: Theme, track: string)
 interface RadarLayout {
 	columns: number;
 	theme: Theme;
-	/** The stage's one-line phrase the header carries, when it fits. */
-	phrase: string;
 	prefix: string;
 	metrics: string;
 	track: string;
@@ -938,14 +940,15 @@ class LiveRunWidget {
 		});
 	}
 
-	/** Elapsed minutes and the quiet threshold advance even when every decorative timer is off. */
+	/** Wake for wall-clock facts or the next eyelid edge, without a repeating frame timer for a resting stage. */
 	#scheduleSemantic(): void {
 		if (this.#mount === undefined || this.#columns === 0 || this.#record.status !== "running") return this.#stopSemantic();
 		const now = this.#clock();
 		const start = Date.parse(this.#record.startedAt);
 		const minute = Number.isFinite(start) ? start + (Math.max(0, Math.floor((now - start) / 60_000)) + 1) * 60_000 : Infinity;
 		const quiet = this.#laneView && this.#timeline.nextQuietAt > now ? this.#timeline.nextQuietAt : Infinity;
-		const at = Math.min(minute, quiet);
+		const blink = this.#idleBlinkAt(now);
+		const at = Math.min(minute, quiet, blink);
 		if (this.#semanticAt === at) return;
 		this.#stopSemantic();
 		if (!Number.isFinite(at)) return;
@@ -961,10 +964,19 @@ class LiveRunWidget {
 				this.#facts = facts;
 				this.#invalidate();
 				this.#requestRender();
+			} else if (now >= blink && this.#motion && this.#timer === undefined && this.#laneShown()) {
+				this.#requestRender();
 			}
 			this.#scheduleSemantic();
 		}, at - now);
 		this.#semanticTimer.unref?.();
+	}
+
+	#idleBlinkAt(now: number): number {
+		if (!this.#motion || this.#timer !== undefined || this.#mount === undefined || !this.#laneShown()) return Infinity;
+		const rows = this.#terminalRows(this.#mount.mount.ui) ?? LANE_MIN_ROWS;
+		const delay = laneViewBlinkDelay(this.#snapshot(now), this.#columns, laneHeight(rows) - 1, this.#drawTier);
+		return delay === undefined ? Infinity : now + delay;
 	}
 
 	#stopSemantic(): void {
@@ -1044,11 +1056,13 @@ class LiveRunWidget {
 			maxRows: height - 1,
 			colour: terminal?.truecolor === true && depthOf(theme) === "truecolor" ? "truecolor" : "256",
 			dark: isDark(theme),
+			...(terminal?.quadrants === true ? { cells: "quadrant" as const } : {}),
 		};
 		const status = this.#statusRow(columns, theme);
 		const tier = this.#stageTier(terminal, theme, images);
 		const image = tier === "t1" && images !== undefined ? this.#imageRows(snapshot, columns, options, images, now, terminal) : undefined;
 		this.#drawTier = image !== undefined ? "t1" : tier === "t3" ? "t3" : "t2";
+		if (this.#timer === undefined) this.#scheduleSemantic();
 		if (image !== undefined) return [status, ...image];
 		return [status, ...laneViewFrame(snapshot, columns, this.#animTime, options, this.#drawTier === "t3" ? "t3" : "t2")];
 	}
@@ -1157,17 +1171,10 @@ class LiveRunWidget {
 		return row;
 	}
 
-	/** The stage's phrase for the one-line drawings (T4): `문어 · 일을 나눠 맡기는 중`. */
-	#phrase(theme: Theme): string {
-		const cast = stageAt(this.#snapshot(this.#clock()), undefined, false).cast;
-		return `${SPECIES_NAME[cast.species]}${sepOf(theme)}${cast.phrase}`;
-	}
-
-	/** The single status line with its radar, as before the lane view existed, with the stage's phrase where it fits. */
+	/** The compact status line and radar carry only the run's phase and facts, not a cast caption. */
 	#lineRows(columns: number, theme: Theme): readonly string[] {
-		const phrase = columns >= RADAR_COLUMNS ? this.#phrase(theme) : "";
-		const layout = this.#layout?.columns === columns && this.#layout.theme === theme && this.#layout.phrase === phrase
-			? this.#layout : (this.#layout = this.#buildLayout(columns, theme, phrase));
+		const layout = this.#layout?.columns === columns && this.#layout.theme === theme
+			? this.#layout : (this.#layout = this.#buildLayout(columns, theme));
 		if (!this.#ticking()) return layout.still;
 		return (layout.frames[this.#frame] ??= [
 			`${layout.prefix}${radarFrame(this.#phase, this.#frame, theme, layout.track)}${theme.fg("dim", "]")}`,
@@ -1175,20 +1182,18 @@ class LiveRunWidget {
 		]);
 	}
 
-	#buildLayout(columns: number, theme: Theme, phrase: string): RadarLayout {
+	#buildLayout(columns: number, theme: Theme): RadarLayout {
 		const track = isAscii(theme) ? RADAR_ASCII[this.#phase] : RADAR[this.#phase];
 		const header = `${strong(theme, theme.fg("accent", markFor(theme)))}${theme.fg("dim", sepOf(theme))}${theme.fg(this.#facts.phase.tone, this.#facts.phase.label)}`;
 		if (columns < RADAR_COLUMNS) {
-			return { columns, theme, phrase, prefix: "", metrics: "", track, still: singleRow(this.#facts, columns, theme), frames: [] };
+			return { columns, theme, prefix: "", metrics: "", track, still: singleRow(this.#facts, columns, theme), frames: [] };
 		}
 		const headerWidth = visibleWidth(markFor(theme)) + visibleWidth(sepOf(theme)) + visibleWidth(this.#facts.phase.label);
-		const free = columns - headerWidth - visibleWidth(track) - 2;
-		const said = phrase !== "" && free - 1 >= visibleWidth(sepOf(theme)) + visibleWidth(phrase) ? `${sepOf(theme)}${phrase}` : "";
-		const gap = free - visibleWidth(said);
-		const prefix = `${header}${said === "" ? "" : theme.fg("dim", said)}${" ".repeat(Math.max(1, gap))}${theme.fg("dim", "[")}`;
+		const gap = Math.max(1, columns - headerWidth - visibleWidth(track) - 2);
+		const prefix = `${header}${" ".repeat(gap)}${theme.fg("dim", "[")}`;
 		const metrics = ansiMetrics(this.#facts.chips, columns, theme);
 		const still = [`${prefix}${theme.fg(this.#facts.phase.tone, track)}${theme.fg("dim", "]")}`, metrics];
-		return { columns, theme, phrase, prefix, metrics, track, still, frames: [] };
+		return { columns, theme, prefix, metrics, track, still, frames: [] };
 	}
 
 	/**
@@ -1222,7 +1227,7 @@ class LiveRunWidget {
 				"row",
 				{ align: "baseline", gap: "none" },
 				header,
-				h("text", { spans: [span(` ${this.#phrase(theme)} `, "dim")], wrap: "none", truncate: "end", grow: 1, min: { w: "0ch" } }),
+				h("text", { spans: [span(" ")], wrap: "none", grow: 1, min: { w: "0ch" } }),
 				h("text", { spans: [span("[", "dim")], shrink: 0 }),
 				field,
 				h("text", { spans: [span("]", "dim")], shrink: 0 }),

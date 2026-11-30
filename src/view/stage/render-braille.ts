@@ -15,7 +15,7 @@ import type { LaneSnapshot } from "../lane/model.ts";
 import type { StageAssets } from "./assets.ts";
 import { STAGE_ASSETS } from "./baked.ts";
 import { lightActorEnergy, stageAmber } from "./palette.ts";
-import { stagePhraseFor } from "./render-pixels.ts";
+import { stageSummary } from "./summary.ts";
 import { stageAt } from "./sequencer.ts";
 import { type StageScene, stageScene } from "./scene.ts";
 import {
@@ -41,15 +41,15 @@ export const STAGE_MIN_ROWS = 5;
 
 export interface StageFrameOptions { motion: boolean; colour: "truecolor" | "256"; dark: boolean }
 
-const CLASS_ENERGY: Readonly<Record<DotClass, number>> = { hole: 1, eye: 1.15, shade: 1.05, body: 1, thin: 0.8 };
+const CLASS_ENERGY: Readonly<Record<Exclude<DotClass, "hole">, number>> = { eye: 1.15, shade: 1.05, body: 1, thin: 0.8 };
 const AMBER_BLINK_MS = 2400;
 
 /** Each species' world in one dim colour of the director's ice-blue family. */
 const WORLD_HUE: Readonly<Record<StageScene["species"], number>> = { octopus: 225, bee: 205, ant: 238, orca: 212, owl: 255, starling: 218 };
 
-/** Stamps a dot mask on the canvas, clipped to the picture rows: the phrase row beneath it stays text. */
+/** Stamps a dot mask in the picture rows, leaving open eye sockets unlit. */
 function stamp(canvas: Canvas, sprite: DotMask, x0: number, y0: number, colour: (cls: DotClass) => Rgb, energy: number, edge: Rgb | undefined, maxX: number, maxY: number, blink = false): void {
-	const lit = (x: number, y: number): boolean => (dotClass(sprite, x, y, blink) === undefined ? false : true);
+	const lit = (x: number, y: number): boolean => dotClass(sprite, x, y, blink) !== undefined;
 	for (let y = 0; y < sprite.h; y++) {
 		const py = y0 + y;
 		if (py < 0 || py >= maxY) continue;
@@ -57,7 +57,7 @@ function stamp(canvas: Canvas, sprite: DotMask, x0: number, y0: number, colour: 
 			const px = x0 + x;
 			if (px < 0 || px >= maxX) continue;
 			const cls = dotClass(sprite, x, y, blink);
-			if (cls === undefined) continue;
+			if (cls === undefined || cls === "hole") continue;
 			const rim = edge !== undefined && (!lit(x - 1, y) || !lit(x + 1, y) || !lit(x, y - 1) || !lit(x, y + 1));
 			canvas.dot(px, py, rim ? edge! : colour(cls), energy * CLASS_ENERGY[cls]);
 		}
@@ -73,7 +73,7 @@ export function paintStage(scene: StageScene, snapshot: LaneSnapshot, canvas: Ca
 	const grey = greyOf(tint);
 	const groundInk = lineColour(tint, WORLD_HUE[scene.species], 0.09);
 	const ink = tint.dark ? (energy: number): number => energy : lightActorEnergy;
-	// At the 28x4 minimum a separate state glyph would land on a marker; the caption carries the state there.
+	// At the 28x4 minimum a separate state glyph would land on a marker; the summary carries the state there.
 	const showMarks = scene.width >= 64 && scene.height >= 20;
 
 	for (const cue of backgroundDots(scene.species, w, h, Math.floor(scene.backgroundT / 300))) canvas.dot(cue.x, cue.y, textGrey(tint), 0.24 * light);
@@ -158,7 +158,7 @@ export function paintStage(scene: StageScene, snapshot: LaneSnapshot, canvas: Ca
 	for (const item of scene.individuals) {
 		const role = item.lane < 0 ? "director" : "worker";
 		const sprite = actorMask(scene.species, role, item.terminalBeat) ?? fallbackMask();
-		const blink = motion && scene.species === "owl" && role === "director" && Math.sin((liveT / AMBER_BLINK_MS) * Math.PI * 2) > 0.96;
+		const blink = item.blink === true;
 		let colour = item.lane < 0 ? ice : laneColour(item.lane);
 		if (item.amber === true) {
 			const pulse = motion ? 0.5 + 0.5 * Math.sin((liveT / AMBER_BLINK_MS) * Math.PI * 2) : 1;
@@ -172,7 +172,7 @@ export function paintStage(scene: StageScene, snapshot: LaneSnapshot, canvas: Ca
 		const ay = item.glyph === undefined ? sprite.ay : Math.floor(sprite.h / 2);
 		const x0 = Math.round(item.x) - (item.flip === true ? sprite.w - ax : ax);
 		const y0 = Math.round(item.y) - ay;
-		const colourOf = (cls: DotClass): Rgb => (cls === "hole" ? tint.bg : cls === "eye" ? (item.amber === true ? stageAmber(tint) : white(tint)) : cls === "shade" ? white(tint) : colour);
+		const colourOf = (cls: DotClass): Rgb => cls === "eye" ? (item.amber === true ? stageAmber(tint) : white(tint)) : cls === "shade" ? white(tint) : colour;
 		stamp(canvas, sprite, x0, y0, colourOf, item.alpha * light, item.blocked === true ? redOf(tint) : undefined, w, h, blink);
 		const mark = markOf(item.state, retained, item.blocked === true, item.amber === true);
 		const markMask = stateMark(mark);
@@ -211,7 +211,7 @@ let still: Memo | undefined;
 let canvas: Canvas | undefined;
 
 /**
- * The stage: `rows` strings of exactly `cols` cells. The last row is the phrase; the rows above are the picture.
+ * The stage: `rows` strings of exactly `cols` cells. The last row holds state and actor counts.
  * With `motion` false the result does not depend on `t` and is kept for the same snapshot and look.
  */
 export function stageFrame(snapshot: LaneSnapshot, cols: number, rows: number, t: number, options: StageFrameOptions, assets: StageAssets = STAGE_ASSETS): readonly string[] {
@@ -227,7 +227,8 @@ export function stageFrame(snapshot: LaneSnapshot, cols: number, rows: number, t
 	const tint: Tint = { dark: options.dark, bg: look.background };
 	const moment = stageAt(snapshot, snapshot.now, options.motion);
 	const scene = stageScene({ snapshot, moment, cols: width, rows: height - 1, t, motion: options.motion, assets, tier: "t3" } as Parameters<typeof stageScene>[0]);
-	canvas.text(0, height - 1, stagePhraseFor(snapshot, moment, scene, width), textGrey(tint), 1);
+	const summary = stageSummary(snapshot, moment.offStage, scene.swarm?.count, width);
+	if (summary !== "") canvas.text(0, height - 1, summary, textGrey(tint), 1);
 	paintStage(scene, snapshot, canvas, tint, t, options.motion, assets);
 	const lines = canvas.rows(options.colour);
 	if (!options.motion) still = { snapshot, cols: width, rows: height, colour: options.colour, dark: options.dark, lines };

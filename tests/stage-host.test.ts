@@ -78,12 +78,14 @@ const saved = { tty: Object.getOwnPropertyDescriptor(process.stdout, "isTTY"), e
 
 /** The real `LiveStatus` widget in a dock that the host's backend paints through its real driver into a `Vt`. */
 async function rig(
-	program: "WezTerm" | "iTerm.app" | "ghostty" | "kitty",
+	program: "WezTerm" | "iTerm.app" | "ghostty" | "kitty" | "ssh256",
 	columns: number,
 	Status: typeof LiveStatus = LiveStatus,
 	cellReport = "",
 ): Promise<Rig> {
-	const env = { TERM_PROGRAM: program, TERM: "xterm-256color", COLORTERM: "truecolor" };
+	const env: Record<string, string> = program === "ssh256"
+		? { TERM: "xterm-256color", SSH_TTY: "/dev/pts/9" }
+		: { TERM_PROGRAM: program, TERM: "xterm-256color", COLORTERM: "truecolor" };
 	for (const name of ENV) delete process.env[name];
 	Object.assign(process.env, env);
 	Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
@@ -331,7 +333,7 @@ describe("image rows that measure no cells (WezTerm's direct placements, iTerm2)
 		expect(out).toContain("▀");
 		expect(narrow.vt.placements.size).toBe(0);
 		expect(cells(narrow.vt, 1)).toEndWith("5m 워커 작업 중");
-		expect(cells(narrow.vt, 5)).toStartWith("문어");
+		expect(cells(narrow.vt, 5)).not.toContain("문어");
 		await narrow.stop();
 		const wide = await rig("WezTerm", 90);
 		expect(pictures(wide.show(laneRun(4), "workers"))).toBe(1);
@@ -366,6 +368,18 @@ describe("placeholder cells (kitty, Ghostty)", () => {
 		for (const row of PICTURE_ROWS) expect(cells(r.vt, row).slice(0, stage + 1)).toBe(`${"▀".repeat(stage)} `);
 		expect(cells(r.vt, 1).trimEnd()).toEndWith("5m 라운드 대기");
 	});
+});
+
+test("the 256-colour SSH host draws actual quadrant art beside intact graph labels", async () => {
+	const r = await rig("ssh256", 120);
+	const out = r.show(laneRun(4), "workers");
+	expect(transmits(out)).toBe(0);
+	const stage = stageColumns(120);
+	const art = PICTURE_ROWS.map(row => cells(r.vt, row).slice(0, stage)).join("\n");
+	expect(art).toMatch(/[▘▝▖▗▌▐▞▚▛▜▙▟]/u);
+	expect(out).toMatch(/\x1b\[(?:38|48);5;/u);
+	expect(out).not.toMatch(/\x1b\[(?:38|48);2;/u);
+	expect(cells(r.vt, 1).slice(stage + 1)).toContain("감독");
 });
 
 describe("a still picture is never stale", () => {

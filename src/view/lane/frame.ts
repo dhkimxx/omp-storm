@@ -19,11 +19,19 @@ import type { Scene } from "./scene.ts";
 import { STAGE_MIN_ROWS, stageFrame } from "../stage/render-braille.ts";
 import { stageBusy } from "../stage/sequencer.ts";
 import { stageCellsFrame } from "../stage/render-pixels.ts";
+import type { StageCellMode } from "../stage/quadrants.ts";
+import { stageBlinkDelay } from "../stage/scene.ts";
 
 /** Below this width the widget does not draw the lane view at all. */
 export const LANE_MIN_COLUMNS = 60;
 
-export interface LaneFrameOptions { motion: boolean; maxRows: number; colour: "truecolor" | "256"; dark: boolean }
+export interface LaneFrameOptions {
+	motion: boolean;
+	maxRows: number;
+	colour: "truecolor" | "256";
+	dark: boolean;
+	cells?: StageCellMode;
+}
 
 interface Memo {
 	snapshot: LaneSnapshot;
@@ -94,7 +102,7 @@ export function stageColumns(cols: number): number {
 export interface LaneViewParts {
 	stageCols: number;
 	graphCols: number;
-	/** The view's rows: the stage's picture rows plus its phrase row. */
+	/** The view's rows: picture rows plus room for stage counts without changing its height. */
 	rows: number;
 	graph: readonly string[];
 }
@@ -130,7 +138,7 @@ export function laneViewParts(snapshot: LaneSnapshot, cols: number, t: number, o
  * The whole lane view: the stage on the left, one blank column, the lane graph on the right, row by row. While the stage
  * is there the view is at least `STAGE_MIN_ROWS` tall (within `maxRows`); its height still follows the graph's rows, so
  * it changes only when a lane comes or goes. Too narrow or too short for a stage: the graph alone, as `laneFrame`.
- * `stage` is the text tier: half blocks (T2) or braille (T3); the image tier (T1) composes `laneViewParts` itself.
+ * `stage` chooses block cells (T2) or braille (T3); the image tier (T1) composes `laneViewParts` itself.
  */
 export function laneViewFrame(snapshot: LaneSnapshot, cols: number, t: number, options: LaneFrameOptions, stage: "t2" | "t3" = "t3"): readonly string[] {
 	const parts = laneViewParts(snapshot, cols, t, options, stage);
@@ -143,9 +151,15 @@ export function laneViewFrame(snapshot: LaneSnapshot, cols: number, t: number, o
 	return lines.map((line, i) => `${line} ${graph[i] ?? blank}`);
 }
 
-/** `laneLiveliness`, kept at full pace while the stage plays a transition, an act or a gathering. */
+/** Full pace for stage acts; otherwise the graph decides the recurring frame clock. */
 export function laneViewLiveliness(snapshot: LaneSnapshot, cols: number, maxRows: number, tier: LaneTier = "t2"): "full" | "slow" | "still" {
 	const lane = liveliness(snapshot);
 	if (lane === "full" || stageFit(snapshot, cols, maxRows, tier) === 0) return lane;
 	return stageBusy(snapshot) ? "full" : lane;
+}
+
+/** The independent eyelid clock only wakes a visible, still text stage. */
+export function laneViewBlinkDelay(snapshot: LaneSnapshot, cols: number, maxRows: number, tier: LaneTier): number | undefined {
+	if (tier === "t1" || stageFit(snapshot, cols, maxRows, tier) === 0) return undefined;
+	return stageBlinkDelay(snapshot);
 }

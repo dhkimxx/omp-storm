@@ -56,7 +56,7 @@ omp plugin install github:dhkimxx/omp-storm
 
 </div>
 
-레인 뷰와 동물 무대를 읽는 법은 [사용 안내](docs/usage.md#실행-중-화면)에 있습니다. `/storm view`로 끄고 켭니다.
+현재 무대에는 동물 이름과 설명 없이 그림과 상태 집계만 표시합니다. 자세한 내용은 [사용 안내](docs/usage.md#실행-중-화면)에 있습니다. `/storm view`로 레인 뷰를 끄고 켭니다.
 
 ## 빠른 시작
 

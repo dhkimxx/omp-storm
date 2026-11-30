@@ -328,13 +328,12 @@ describe("the lane view with its stage", () => {
 		expect([88, 89, 100, 120, 160, 200].map(stageColumns)).toEqual([0, 28, 30, 36, 48, 48]);
 	});
 
-	test("every row is exactly the width; the stage keeps five rows; its last row says the species and what it does", () => {
+	test("the stage fits exactly and leaves its summary empty when there are no states or hidden actors", () => {
 		for (const cols of [89, 100, 120, 200]) {
 			const rows = laneViewFrame(snapshot, cols, 1_000, options);
 			expect(rows).toHaveLength(5);
 			for (const row of rows) expect(visibleWidth(row)).toBe(cols);
-			expect(plain(rows)[4]!.startsWith("문어 · 일을 나눠 맡기는 중")).toBe(true);
-			expect(plain(rows).every(row => row.trim() !== "")).toBe(true);
+			expect(plain(rows)[4]!.slice(0, stageColumns(cols)).trim()).toBe("");
 		}
 		// Too narrow for a stage, or too short: the graph alone, exactly as before.
 		expect(laneViewFrame(snapshot, 88, 1_000, options)).toEqual(laneFrame(snapshot, 88, 1_000, options));
@@ -347,12 +346,13 @@ describe("the lane view with its stage", () => {
 		expect(laneViewFrame(snapshot, 120, 98_765, still)).toEqual(first);
 	});
 
-	test("the view keeps its full pace while the stage plays, even in a phase that has settled", () => {
+	test("after a handoff settles the text stage no longer needs a recurring frame clock", () => {
 		const settled = snap([{ intent: "write", steps: [[0, "running"], [30_000, "idle"]] }], { now: 31_000, phases: [[0, "workers"], [20_000, "between-rounds"]] });
 		// The lane graph has settled (its events ended long ago); the stage still hands the octopus over to the owl.
 		expect(stageAt(settled).transition).toBeDefined();
 		expect(laneViewLiveliness(settled, 120, 11)).toBe("full");
 		expect(laneViewLiveliness({ ...settled, now: 40_000 }, 120, 11)).toBe("still");
+		expect(laneViewLiveliness({ ...settled, now: 40_000, closedAt: 31_000 }, 120, 11)).toBe("still");
 	});
 
 	test("a lane row keeps its full name and its role word beside the stage; the hub's long worker name never takes the row (I1)", () => {

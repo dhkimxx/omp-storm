@@ -1098,15 +1098,14 @@ describe("the live run widget in lane mode", () => {
 		expect(narrow).toStartWith(STORM_MARK);
 	});
 
-	test("I1 and T4: the status row offers the agent hub when a lane has a worker, and the stage's phrase reaches both drawings", () => {
+	test("the hub route and run phase remain visible without an animal caption in either layout", () => {
 		const lane = laneSetup();
 		lane.show(laneRun());
 		const wide = plain(lane.component().render(120));
 		expect(wide[0]).toStartWith(STORM_MARK);
 		expect(wide[0]).toEndWith(LANE_HUB_HINT);
 		expect(visibleWidth(wide[0]!)).toBeLessThanOrEqual(120);
-		// Three writers at work: the stage's last row says so.
-		expect(wide.at(-1)).toStartWith("문어 · 일을 나눠 맡기는 중");
+		expect(wide.join("\n")).not.toMatch(/문어|일을 나눠 맡기는 중/);
 		// Use the detail route even on a crowded header rather than asking users to guess the worker handle.
 		expect(plain(lane.component().render(60))[0]).toContain("/storm agents");
 		lane.live.clear();
@@ -1116,12 +1115,13 @@ describe("the live run widget in lane mode", () => {
 		expect(plain(idle.component().render(120))[0]).not.toContain(LANE_HUB_HINT);
 		idle.live.clear();
 
-		// The single line carries the phrase between the phase and the radar when it fits.
+		// The compact view keeps the phase and radar without describing a picture that is not there.
 		const host = widgetHost();
 		const live = liveForTest();
 		live.show(host.ctx, RUN);
 		const [title] = plain(host.widgets.get(LIVE_WIDGET_KEY)!.render(120));
-		expect(title).toStartWith(`${liveHeader("working")} · 올빼미 · 직접 들여다보는 중`);
+		expect(title).toStartWith(liveHeader("working"));
+		expect(title).not.toMatch(/올빼미|직접 들여다보는 중/);
 		expect(title).toMatch(RADAR_ROW);
 		live.clear();
 	});
@@ -1368,6 +1368,33 @@ describe("the live run widget in lane mode", () => {
 		const stopped = lane.host.requestCount();
 		vi.advanceTimersByTime(5_000);
 		expect(lane.host.requestCount()).toBe(stopped);
+	});
+
+	test("a resting stage wakes for the blink edges and does not tick between them", () => {
+		vi.useFakeTimers();
+		const lane = laneSetup();
+		const run = settledRun();
+		const start = Date.parse(run.startedAt);
+		let cycle = Math.ceil((lane.clock.now - start) / 3_400) * 3_400;
+		if (cycle % 60_000 >= 56_600) cycle += 3_400;
+		lane.clock.now = start + cycle;
+		lane.show(run, "between-rounds");
+		const art = () => plain(lane.component().render(120).slice(1, 5)).map(row => row.slice(0, 28));
+		const open = art();
+		expect(vi.getTimerCount()).toBe(1);
+		const before = lane.host.requestCount();
+		const advance = (ms: number): void => {
+			lane.clock.now += ms;
+			vi.advanceTimersByTime(ms);
+		};
+		advance(3_000);
+		expect(lane.host.requestCount()).toBe(before);
+		advance(140);
+		expect(lane.host.requestCount()).toBe(before + 1);
+		expect(art()).not.toEqual(open);
+		advance(260);
+		expect(lane.host.requestCount()).toBe(before + 2);
+		expect(art()).toEqual(open);
 	});
 
 	test("with motion off the picture is still, with its colours; turning it on starts only the animation timer", async () => {

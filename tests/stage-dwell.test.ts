@@ -115,7 +115,7 @@ const firstLaneAt = (busyAt: number): LaneSnapshot => snap([{ intent: "write", s
 
 describe("a brief cast never shows", () => {
 	for (const busyAt of [2_600, GATHER_MS + CAST_DWELL_MS - 1]) {
-		test(`start, gathering, first lane busy at ${busyAt} ms: the owl never appears, in picture or phrase`, () => {
+		test(`start, gathering, first lane busy at ${busyAt} ms: the owl never reaches the stage`, () => {
 			const full = firstLaneAt(busyAt);
 			const plan = stagePlan(full);
 			expect(plan.segments.map(segment => segment.cast.species)).not.toContain("owl");
@@ -125,7 +125,6 @@ describe("a brief cast never shows", () => {
 				const moment = stageAt(live, t);
 				expect(moment.species).not.toBe("owl");
 				expect(moment.caption.phrase).not.toBe(CAST_PHRASE.solo);
-				expect(stagePhrase(live, 36, 6, true)).not.toContain(CAST_PHRASE.solo);
 			}
 			// The starlings stay, in their final formation, until the writer's cast stood its dwell; then it takes over.
 			expect(stageAt(full, busyAt + CAST_DWELL_MS - 1).cast.rule).toBe("gather");
@@ -160,14 +159,16 @@ describe("a brief cast never shows", () => {
 		expect(stagePlan(full).transitions.map(item => [item.from, item.to])).toEqual([["starling", "owl"], ["owl", "octopus"]]);
 	});
 
-	test("waiting for the user cuts in at once and leaves at once; a still frame and the text line keep the record's cast", () => {
+	test("waiting for the user cuts immediately; a still frame keeps the record's cast without naming it", () => {
 		const full = snap([{ intent: "write", steps: [[0, "running"]] }], { now: 20_000, phases: [[0, "workers"], [8_000, "waiting-user"], [9_000, "workers"]] });
 		expect(stageAt(full, 8_000)).toMatchObject({ cast: { rule: "waiting-user" }, caption: { rule: "waiting-user" } });
 		expect(stageAt(full, 9_000)).toMatchObject({ cast: { rule: "split" }, caption: { rule: "split" } });
-		// Motion off: the owl between the gathering and the first busy lane is the record's, shown and named at once.
+		// Motion off shows the record's owl between the gathering and the first busy lane.
 		const still = stageAt(firstLaneAt(2_600), 2_500, false);
 		expect(still).toMatchObject({ species: "owl", caption: { phrase: CAST_PHRASE.solo } });
-		expect(stagePhrase(prefix(firstLaneAt(2_600), 2_500), 36, 6, false)).toContain(CAST_PHRASE.solo);
+		const summary = stagePhrase(prefix(firstLaneAt(2_600), 2_500), 36, 6, false);
+		expect(summary).toContain("대기1");
+		expect(summary).not.toMatch(/올빼미|직접 들여다보는 중/);
 	});
 
 	test("the view keeps its pace while a cast waits out its dwell, so it wakes when the cast reaches the stage", () => {
@@ -253,21 +254,22 @@ describe("a text tier beats on the record clock and cuts on the caption", () => 
 	const working = (lanes: readonly (readonly [LaneIntent, LaneState])[]): LaneSnapshot =>
 		snap(lanes.map(([intent, state]) => ({ intent, steps: [[0, state]] })), { now: 60_000, milestones: [] });
 
-	test("minimum and wide stages share the record clock: 480 ms working, 960 ms quiet, three bee phases", () => {
+	test("minimum and wide stages show all three work poses on the record clock; quiet actors run at half pace", () => {
 		const octopus = working([["write", "running"]]);
 		const bee = working([["read", "running"], ["read", "running"]]);
 		for (const cols of [28, 48]) {
-			for (const [snapshot, steps] of [[octopus, [0, 1, 0, 1]], [bee, [0, 1, 2, 0]]] as const) {
-				for (const [i, at] of [0, LOW_TIER_BEAT_MS.work, 2 * LOW_TIER_BEAT_MS.work, 3 * LOW_TIER_BEAT_MS.work].entries()) {
+			for (const snapshot of [octopus, bee]) {
+				for (const [tick, step] of [0, 1, 2, 0].entries()) {
+					const at = tick * LOW_TIER_BEAT_MS.work;
 					const scene = lowScene(snapshot, at, "t2", { cols });
-					expect(beatOf(scene, 0), `${cols} cols at ${at}`).toBe(steps[i]);
-					expect(beatOf(scene, -1), `director ${cols} cols at ${at}`).toBe(steps[i]);
+					expect(beatOf(scene, 0), `${cols} cols at ${at}`).toBe(step);
+					expect(beatOf(scene, -1), `director ${cols} cols at ${at}`).toBe(step);
 				}
 			}
 		}
 		// Quiet-only work moves at half the pace: the lane and the director both hold their step on the work tick.
 		const quiet = working([["write", "quiet"], ["write", "quiet"]]);
-		for (const [at, step] of [[0, 0], [LOW_TIER_BEAT_MS.work, 0], [LOW_TIER_BEAT_MS.quiet, 1], [2 * LOW_TIER_BEAT_MS.quiet, 0]] as const) {
+		for (const [at, step] of [[0, 0], [LOW_TIER_BEAT_MS.work, 0], [LOW_TIER_BEAT_MS.quiet, 1], [2 * LOW_TIER_BEAT_MS.quiet, 2], [3 * LOW_TIER_BEAT_MS.quiet, 0]] as const) {
 			const scene = lowScene(quiet, at);
 			expect(beatOf(scene, 0), `quiet lane at ${at}`).toBe(step);
 			expect(beatOf(scene, -1), `quiet director at ${at}`).toBe(step);
@@ -282,21 +284,34 @@ describe("a text tier beats on the record clock and cuts on the caption", () => 
 	});
 
 	test("active work outranks an earlier quiet span and anchors the director's beat clock", () => {
-		// Lane 0 has been quiet since the run began; lane 1 only reaches running at 1000 ms.
+		const activeAt = LOW_TIER_BEAT_MS.quiet + 1;
 		const mixed = snap([
 			{ intent: "write", steps: [[0, "quiet"]] },
-			{ intent: "write", steps: [[0, "reserved"], [1_000, "running"]] },
+			{ intent: "write", steps: [[0, "reserved"], [activeAt, "running"]] },
 		], { now: 60_000, milestones: [] });
 		// While lane 1 is still reserved, the director follows the quiet lane's half pace.
 		expect(beatOf(lowScene(mixed, LOW_TIER_BEAT_MS.quiet), -1)).toBe(1);
-		// From the active span on, the director is anchored at 1000 ms on the 480 ms cadence: not on the quiet lane's
-		// clock, which would show step 1 at these first two frames.
-		expect(beatOf(lowScene(mixed, 1_000), -1)).toBe(0);
-		expect(beatOf(lowScene(mixed, 1_240), -1)).toBe(0);
-		expect(beatOf(lowScene(mixed, 1_480), -1)).toBe(1);
-		// The quiet lane keeps its own record-derived slow clock, a step ahead of the restarted director.
-		expect(beatOf(lowScene(mixed, 1_000), 0)).toBe(1);
-		expect(beatOf(lowScene(mixed, 1_000), 1)).toBe(0);
+		// From the active span on, the director follows that span. The quiet lane keeps its earlier clock.
+		expect(beatOf(lowScene(mixed, activeAt), -1)).toBe(0);
+		expect(beatOf(lowScene(mixed, activeAt + LOW_TIER_BEAT_MS.work - 1), -1)).toBe(0);
+		expect(beatOf(lowScene(mixed, activeAt + LOW_TIER_BEAT_MS.work), -1)).toBe(1);
+		expect(beatOf(lowScene(mixed, activeAt), 0)).toBe(1);
+		expect(beatOf(lowScene(mixed, activeAt), 1)).toBe(0);
+	});
+
+	test("an idle or waiting face can blink without a work pose, never with motion off or after closure", () => {
+		const resting = working([]);
+		const waiting = { ...resting, phases: [{ from: 0, phase: "waiting-user" as const }] };
+		const closed = { ...resting, closedAt: 3_100, phases: [{ from: 0, phase: "stopping" as const }] };
+		const directorAt = (snapshot: LaneSnapshot, at: number, motion = true) => lowScene(snapshot, at, "t2", { motion }).individuals.find(item => item.lane < 0);
+		for (const snapshot of [resting, waiting]) {
+			expect(directorAt(snapshot, 3_000)?.blink).toBeUndefined();
+			expect(directorAt(snapshot, 3_200)).toMatchObject({ blink: true });
+			expect(directorAt(snapshot, 3_200)?.terminalBeat).toBeUndefined();
+			expect(directorAt(snapshot, 3_400)?.blink).toBeUndefined();
+			expect(directorAt(snapshot, 3_200, false)?.blink).toBeUndefined();
+		}
+		expect(directorAt(closed, 3_200)?.blink).toBeUndefined();
 	});
 
 	test("a handoff holds the outgoing silhouette under the outgoing caption, then cuts once in T2 and T3", () => {

@@ -14,7 +14,7 @@ import type { Rgb } from "../lane/colour.ts";
 import { indexedPng, rgbaPng } from "./png.ts";
 import { stagePalette } from "./palette.ts";
 
-/** T1 image, T2 half blocks, T3 braille. */
+/** T1 image, T2 block cells, T3 braille dots. */
 export type StageDrawTier = "t1" | "t2" | "t3";
 
 export const FRAME_BUDGET_BYTES = 32 * 1024;
@@ -37,16 +37,18 @@ export interface StageTerminal {
 	cell?: { readonly w: number; readonly h: number };
 	/** The session runs over SSH. */
 	ssh: boolean;
+	/** The host measures every 2×2 block glyph as one cell. Used only over SSH. */
+	quadrants?: true;
 }
 
 /**
- * The tier the stage draws in. Without true colour the braille stage (T3); without images, over SSH, or in tmux
- * unless kitty draws placeholder cells: half blocks (T2). SIXEL shows a still picture only, so a moving stage there is
- * T2 too. Everything else: the image (T1).
+ * SSH stays on text: single-width quadrants use T2 in truecolor or 256 colours. Other truecolor text uses half
+ * blocks; other 256-colour text uses braille. Image protocol and multiplexer restrictions apply only off SSH.
  */
 export function selectStageTier(terminal: StageTerminal, motion: boolean): StageDrawTier {
+	if (terminal.ssh) return terminal.truecolor || (terminal.quadrants === true && (terminal.colors ?? 0) >= 256) ? "t2" : "t3";
 	if (!terminal.truecolor) return "t3";
-	if (terminal.images === null || terminal.ssh) return "t2";
+	if (terminal.images === null) return "t2";
 	if (terminal.multiplexer !== null && !(terminal.multiplexer === "tmux" && terminal.images === "kitty" && terminal.placeholders)) return "t2";
 	if (terminal.images === "sixel" && motion) return "t2";
 	return "t1";

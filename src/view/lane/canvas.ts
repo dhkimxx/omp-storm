@@ -140,7 +140,7 @@ function nearestCubeLevel(v: number): number {
 }
 
 /** The nearest xterm 256-colour index (6x6x6 cube or the grey ramp), by redmean distance. */
-function xterm256(rgb: Rgb): number {
+export function xterm256(rgb: Rgb): number {
 	const cached = indexCache.get(rgb);
 	if (cached !== undefined) return cached;
 	const r = red(rgb);
