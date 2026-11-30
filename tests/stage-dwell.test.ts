@@ -16,6 +16,7 @@ type Steps = readonly (readonly [number, LaneState])[];
 interface LaneSpec {
 	intent: LaneIntent;
 	steps: Steps;
+	slot?: number | null;
 	unscoped?: true;
 	stoppedAt?: readonly number[];
 	pieces?: readonly LanePiece[];
@@ -43,7 +44,7 @@ function snap(
 		label: "구현",
 		dependsOn: [],
 		spans: spans(spec.steps),
-		slot: i,
+		...(spec.slot === null ? {} : { slot: spec.slot ?? i }),
 		intent: spec.intent,
 		...(spec.unscoped === undefined ? {} : { unscoped: spec.unscoped }),
 		...(spec.stoppedAt === undefined ? {} : { stoppedAt: spec.stoppedAt }),
@@ -245,9 +246,9 @@ describe("a wait cuts what is queued and a stop never returns on resumed work", 
 
 describe("a text tier beats on the record clock and cuts on the caption", () => {
 	/** A text-tier scene at one record time: the same moment drives the beat, the caption and the art. */
-	const lowScene = (snapshot: LaneSnapshot, at: number, tier: "t2" | "t3" = "t2", over: { motion?: boolean; cols?: number } = {}) => {
+	const lowScene = (snapshot: LaneSnapshot, at: number, tier: "t2" | "t3" = "t2", over: { motion?: boolean; cols?: number; t?: number } = {}) => {
 		const motion = over.motion ?? true;
-		return stageScene({ snapshot, moment: stageAt(snapshot, at, motion), cols: over.cols ?? 28, rows: 4, t: at, motion, tier });
+		return stageScene({ snapshot, moment: stageAt(snapshot, at, motion), cols: over.cols ?? 28, rows: 4, t: over.t ?? at, motion, tier });
 	};
 	const beatOf = (scene: StageScene, lane: number): number | undefined => scene.individuals.find(item => item.lane === lane)?.terminalBeat;
 	/** Lanes already working from the run's first moment, with no gathering in the way. */
@@ -275,28 +276,106 @@ describe("a text tier beats on the record clock and cuts on the caption", () => 
 			expect(beatOf(scene, -1), `quiet director at ${at}`).toBe(step);
 		}
 		// A real job receipt is work: the ant's job lane and its director beat.
-		const job = working([["job", "running"]]);
+		const job = snap([{ intent: "job", startedAt: 0, steps: [[0, "running"]] }], { milestones: [] });
 		expect(beatOf(lowScene(job, LOW_TIER_BEAT_MS.work), 0)).toBe(1);
 		expect(beatOf(lowScene(job, LOW_TIER_BEAT_MS.work), -1)).toBe(1);
+		expect(lowScene(job, LOW_TIER_BEAT_MS.work).backdropStep).toBeUndefined();
 		// T1 keeps its baked loop: no text-tier beat rides along.
-		const t1 = stageScene({ snapshot: octopus, moment: stageAt(octopus, LOW_TIER_BEAT_MS.work), cols: 36, rows: 4, t: LOW_TIER_BEAT_MS.work, motion: true });
+		const t1 = stageScene({ snapshot: octopus, moment: stageAt(octopus, LOW_TIER_BEAT_MS.work), cols: 36, rows: 4, t: 1_234, motion: true });
 		expect(t1.individuals.every(item => item.terminalBeat === undefined)).toBe(true);
+		expect(t1.backgroundT).toBe(1_234);
+		expect(t1.backdropStep).toBeUndefined();
 	});
 
-	test("active work outranks an earlier quiet span and anchors the director's beat clock", () => {
-		const activeAt = LOW_TIER_BEAT_MS.quiet + 1;
+	test("staggered work and review spans change on the same two-tick boundaries with stable slot offsets", () => {
+		const staggered = snap([
+			{ intent: "review", slot: 2, steps: [[0, "reviewing"]] },
+			{ intent: "write", slot: null, steps: [[0, "reserved"], [137, "running"]] },
+			{ intent: "review", slot: 6, steps: [[0, "reserved"], [365, "reviewing"], [747, "running"]] },
+		], { milestones: [] });
+		for (const tier of ["t2", "t3"] as const) {
+			for (const [at, poses] of [
+				[479, [1, 0, 2, 1]], [480, [2, 1, 0, 2]], [600, [2, 1, 0, 2]], [719, [2, 1, 0, 2]],
+				[720, [0, 2, 1, 0]], [840, [0, 2, 1, 0]], [959, [0, 2, 1, 0]], [960, [1, 0, 2, 1]],
+			] as const) {
+				const scene = lowScene(staggered, at, tier);
+				expect([-1, 0, 1, 2].map(lane => beatOf(scene, lane)), `${tier} at ${at}`).toEqual([...poses]);
+			}
+		}
+	});
+
+	test("an active lane overrides quiet immediately without reanchoring the director's grid", () => {
 		const mixed = snap([
 			{ intent: "write", steps: [[0, "quiet"]] },
-			{ intent: "write", steps: [[0, "reserved"], [activeAt, "running"]] },
-		], { now: 60_000, milestones: [] });
-		// While lane 1 is still reserved, the director follows the quiet lane's half pace.
-		expect(beatOf(lowScene(mixed, LOW_TIER_BEAT_MS.quiet), -1)).toBe(1);
-		// From the active span on, the director follows that span. The quiet lane keeps its earlier clock.
-		expect(beatOf(lowScene(mixed, activeAt), -1)).toBe(0);
-		expect(beatOf(lowScene(mixed, activeAt + LOW_TIER_BEAT_MS.work - 1), -1)).toBe(0);
-		expect(beatOf(lowScene(mixed, activeAt + LOW_TIER_BEAT_MS.work), -1)).toBe(1);
-		expect(beatOf(lowScene(mixed, activeAt), 0)).toBe(1);
-		expect(beatOf(lowScene(mixed, activeAt), 1)).toBe(0);
+			{ intent: "write", steps: [[0, "reserved"], [481, "running"]] },
+		], { milestones: [] });
+		for (const [at, director, quiet, active] of [
+			[480, 1, 1, undefined], [481, 2, 1, 0], [719, 2, 1, 0], [720, 0, 1, 1], [960, 1, 2, 2],
+		] as const) {
+			const scene = lowScene(mixed, at);
+			expect([-1, 0, 1].map(lane => beatOf(scene, lane)), `at ${at}`).toEqual([director, quiet, active]);
+		}
+	});
+
+	test("an admitted job outside the actor cap counts; a queued job and a bee's non-readers do not", () => {
+		const hiddenJob = snap([
+			{ intent: "write", steps: [[0, "quiet"]] },
+			{ intent: "write", steps: [[0, "quiet"]] },
+			{ intent: "write", steps: [[0, "quiet"]] },
+			{ intent: "job", startedAt: 481, steps: [[0, "reserved"], [481, "running"]] },
+		], { milestones: [] });
+		expect(beatOf(lowScene(hiddenJob, 480), -1)).toBe(1);
+		const running = lowScene(hiddenJob, 720);
+		expect(running.swarm?.lanes).toEqual([3]);
+		expect(beatOf(running, 3)).toBeUndefined();
+		expect(beatOf(running, -1)).toBe(0);
+		expect(running.backdropStep).toBe(1);
+
+		const bee = snap([
+			{ intent: "read", steps: [[0, "quiet"]] },
+			{ intent: "write", steps: [[0, "reserved"], [481, "running"]] },
+		], { milestones: [] });
+		const dwelling = lowScene(bee, 720);
+		expect(dwelling.species).toBe("bee");
+		expect(dwelling.individuals.some(item => item.lane === 1 && item.state === "running")).toBe(true);
+		expect(beatOf(dwelling, 1)).toBeUndefined();
+		expect(beatOf(dwelling, -1)).toBe(1);
+		expect(dwelling.backdropStep).toBe(0);
+	});
+
+	test("flowing text backdrops step every three director beats at work and quiet rates", () => {
+		for (const tier of ["t2", "t3"] as const) {
+			for (const [intent, species] of [["read", "bee"], ["write", "octopus"], ["review", "orca"]] as const) {
+				const snapshot = working([[intent, "running"]]);
+				expect(lowScene(snapshot, 0, tier).species).toBe(species);
+				for (const [at, step] of [[0, 0], [719, 0], [720, 1], [1_439, 1], [1_440, 2]] as const) {
+					expect(lowScene(snapshot, at, tier).backdropStep, `${tier} ${species} at ${at}`).toBe(step);
+				}
+			}
+			const quiet = working([["write", "quiet"]]);
+			for (const [at, step] of [[720, 0], [1_439, 0], [1_440, 1], [2_879, 1], [2_880, 2]] as const) {
+				expect(lowScene(quiet, at, tier).backdropStep, `${tier} quiet at ${at}`).toBe(step);
+			}
+		}
+	});
+
+	test("a resting cast or working cast with no eligible lane has no backdrop or masks on the beat grid", () => {
+		const rest = snap([{ intent: "write", steps: [[0, "running"]] }], { milestones: [], phases: [[0, "workers"], [8_000, "between-rounds"]] });
+		const idle = snap([{ intent: "write", steps: [[0, "running"], [8_000, "idle"]] }], { milestones: [] });
+		const stopped = snap([{ intent: "write", steps: [[0, "running"]], stoppedAt: [8_000] }], { milestones: [] });
+		for (const tier of ["t2", "t3"] as const) {
+			const resting = lowScene(rest, 8_000, tier);
+			expect(resting.individuals.find(item => item.lane === -1)?.seq.endsWith("/rest")).toBe(true);
+			const idleCast = lowScene(idle, 8_000, tier);
+			expect(idleCast.species).toBe("octopus");
+			const stoppedCast = lowScene(stopped, 12_000, tier);
+			expect(stoppedCast.species).toBe("octopus");
+			expect(stoppedCast.individuals.some(item => item.lane === 0)).toBe(false);
+			for (const scene of [resting, idleCast, stoppedCast]) {
+				expect(scene.individuals.every(item => item.terminalBeat === undefined)).toBe(true);
+				expect(scene.backdropStep).toBeUndefined();
+			}
+		}
 	});
 
 	test("an idle or waiting face can blink without a work pose, never with motion off or after closure", () => {
@@ -330,10 +409,12 @@ describe("a text tier beats on the record clock and cuts on the caption", () => 
 			expect(outgoing.settled).toBe(true);
 			expect(outgoing.change).toBeUndefined();
 			expect(outgoing.individuals.every(item => item.seq.startsWith("bee/") && item.terminalBeat === undefined)).toBe(true);
+			expect(outgoing.backdropStep).toBeUndefined();
 			const incoming = lowScene(full, mid, tier);
 			expect(incoming.species).toBe("octopus");
 			expect(incoming.individuals.every(item => item.seq.startsWith("octopus/"))).toBe(true);
 			expect(incoming.individuals.some(item => item.terminalBeat !== undefined)).toBe(true);
+			expect(incoming.backdropStep).toBe(Math.floor(mid / 720));
 		}
 	});
 
@@ -348,16 +429,18 @@ describe("a text tier beats on the record clock and cuts on the caption", () => 
 			species: scene.species,
 			settled: scene.settled,
 			change: scene.change,
+			backdropStep: scene.backdropStep,
 			individuals: scene.individuals.map(item => [item.lane, item.seq, item.terminalBeat ?? null]),
 		});
 		for (const tier of ["t2", "t3"] as const) {
-			for (const at of [handoff.at, mid - 1, mid, mid + 1, handoff.at + handoff.ms]) {
-				expect(view(lowScene(prefix(full, at), at, tier)), `${tier} at ${at}`).toEqual(view(lowScene(full, at, tier)));
+			for (const at of [handoff.at, mid - 1, mid, mid + 1, handoff.at + handoff.ms, 14_399, 14_400]) {
+				expect(view(lowScene(prefix(full, at), at, tier)), `${tier} at ${at}`).toEqual(view(lowScene(full, at, tier, { t: at + 5_412 })));
 			}
 		}
 		// A still picture is the same art at any display time and never beats.
 		const stillA = lowScene(full, mid - 1, "t2", { motion: false });
 		expect(stillA.individuals.every(item => item.terminalBeat === undefined)).toBe(true);
+		expect(stillA.backdropStep).toBeUndefined();
 		const stillB = stageScene({ snapshot: full, moment: stageAt(full, mid - 1, false), cols: 28, rows: 4, t: 9_999, motion: false, tier: "t2" });
 		expect(stillB).toEqual(stillA);
 	});
@@ -370,26 +453,30 @@ describe("a text tier beats on the record clock and cuts on the caption", () => 
 		for (const at of [0, LOW_TIER_BEAT_MS.work, 2 * LOW_TIER_BEAT_MS.work, 60_000]) {
 			expect(beatOf(lowScene(verdicts, at), 0), `accepted at ${at}`).toBeUndefined();
 		}
-		expect(beatOf(lowScene(verdicts, LOW_TIER_BEAT_MS.work), 1)).toBe(1);
+		expect(beatOf(lowScene(verdicts, LOW_TIER_BEAT_MS.work), 1)).toBe(2);
 
 		const waited = snap([{ intent: "write", steps: [[0, "running"]] }], { now: 60_000, milestones: [], phases: [[0, "workers"], [8_000, "waiting-user"]] });
 		for (const at of [8_000, 8_000 + LOW_TIER_BEAT_MS.work]) {
 			const scene = lowScene(waited, at);
 			expect(scene.individuals.every(item => item.terminalBeat === undefined), `wait at ${at}`).toBe(true);
+			expect(scene.backdropStep).toBeUndefined();
 			expect(scene.individuals.find(item => item.lane === -1)?.seq.endsWith("/waiting-user")).toBe(true);
 		}
 		// The frame just before the wait was real work.
 		expect(beatOf(lowScene(waited, 7_999), 0)).not.toBeUndefined();
 
-		const pending = {
-			...snap([{ intent: "write", steps: [[0, "running"]] }], { now: 10_000, milestones: [], phases: [[0, "workers"], [8_000, "stopping"]] }),
-			closingPending: true as const,
-		};
+		const stopped = snap([{ intent: "write", steps: [[0, "running"]] }], { now: 10_000, milestones: [], phases: [[0, "workers"], [8_000, "stopping"]] });
+		const pending = { ...stopped, closingPending: true as const };
+		const closed = { ...stopped, closedAt: 8_100 };
 		for (const at of [8_000, 8_000 + LOW_TIER_BEAT_MS.work]) {
 			const scene = lowScene(pending, at);
 			expect(scene.individuals.every(item => item.terminalBeat === undefined), `pending closeout at ${at}`).toBe(true);
+			expect(scene.backdropStep).toBeUndefined();
 			expect(scene.individuals.find(item => item.lane === -1)?.seq.endsWith("/rest")).toBe(true);
 		}
+		const scene = lowScene(closed, 8_100);
+		expect(scene.individuals.every(item => item.terminalBeat === undefined)).toBe(true);
+		expect(scene.backdropStep).toBeUndefined();
 	});
 });
 

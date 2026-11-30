@@ -11,6 +11,7 @@ import type { LaneSnapshot, LaneTrack } from "../src/view/lane/model.ts";
 import type { StageAssets } from "../src/view/stage/assets.ts";
 import { quadrantRows, supportsStageQuadrants } from "../src/view/stage/quadrants.ts";
 import { stageCellsFrame, stagePicture } from "../src/view/stage/render-pixels.ts";
+import { stageFrame } from "../src/view/stage/render-braille.ts";
 import { rasterStage, stagePixels } from "../src/view/stage/raster.ts";
 import { stageScene, type StageScene } from "../src/view/stage/scene.ts";
 import { stageAt } from "../src/view/stage/sequencer.ts";
@@ -345,7 +346,7 @@ describe("the quadrant stage", () => {
 			const scene = only(sceneOf(36, 7), []);
 			const bg = lookOf(dark).background;
 			const bare = raster(scene, dark, "quadrant", 36, 7);
-			const cues = [...groundDots(scene.species, scene.width, scene.height), ...backgroundDots(scene.species, scene.width, scene.height, Math.floor(scene.backgroundT / 300))];
+			const cues = [...groundDots(scene.species, scene.width, scene.height, scene.backdropStep), ...backgroundDots(scene.species, scene.width, scene.height, scene.backdropStep)];
 			const wanted = new Set(cues.map(cue => `${cue.x},${cue.y >> 1}`));
 			let found = 0;
 			for (let y = 0; y < bare.h; y++) {
@@ -361,6 +362,44 @@ describe("the quadrant stage", () => {
 				for (let x = 0; x < wiped.w; x++) {
 					const same = colourOf(wiped.rgb, wiped.w, x, y) === colourOf(bare.rgb, bare.w, x, y);
 					expect(same, `${dark ? "dark" : "light"} wipe ${x},${y}`).toBe(x !== 31);
+				}
+			}
+		}
+	});
+
+	test("one gait cycle later, only the flowing details move and they stay visible in both palettes", () => {
+		const review: LaneSnapshot = { ...snap, lanes: [{ ...snap.lanes[0]!, intent: "review" }, snap.lanes[1]!] };
+		const cases = [
+			{ species: "bee", input: snapshot(["running", "running"], ["read", "read"]), maxChangedRows: 1 },
+			{ species: "octopus", input: snap, maxChangedRows: 3 },
+			{ species: "orca", input: review, maxChangedRows: 1 },
+		] as const;
+		// 720 ms is a whole three-pose cycle; the two pictures have the same actors and neither falls on a blink.
+		for (const { species, input, maxChangedRows } of cases) {
+			const early = { ...input, now: 7_200 };
+			const late = { ...input, now: 7_920 };
+			expect(stageAt(early).species).toBe(species);
+			for (const dark of [true, false]) {
+				for (const cols of [28, 43]) {
+					for (const mode of ["half", "quadrant", "braille"] as const) {
+						const draw = (at: LaneSnapshot, motion: boolean) => {
+							const options = { motion, dark, colour: "256" } as const;
+							return mode === "braille"
+								? stageFrame(at, cols, 5, 0, options, NO_ART)
+								: stageCellsFrame(at, cols, 5, 0, { ...options, cells: mode }, NO_ART);
+						};
+						const a = draw(early, true);
+						const b = draw(late, true);
+						const changed = a.filter((row, i) => row !== b[i]).length;
+						const label = `${species}, ${mode}, ${cols} cols, ${dark ? "dark" : "light"}`;
+						if (cols === 28 && species !== "orca") expect(changed, label).toBe(0);
+						else {
+							expect(changed, label).toBeGreaterThan(0);
+							expect(changed, label).toBeLessThanOrEqual(maxChangedRows);
+						}
+						expect(b.at(-1), label).toBe(a.at(-1));
+						expect(draw(late, false), label).toEqual(draw(early, false));
+					}
 				}
 			}
 		}

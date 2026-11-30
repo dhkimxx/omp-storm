@@ -23,7 +23,7 @@ import { quadrantRows } from "../src/view/stage/quadrants.ts";
 import { ARM_ROOT_RATIO, ARM_TIP_WIDTH_PX, armRadius, changeMask, pixelsPerDot, rasterStage, type RasterPicture } from "../src/view/stage/raster.ts";
 import { ANT_DIRECTOR_BASE_PX, ANT_FLOOR_PX, ANT_WORKER_FEET_PX, changeStyle, LOW_TIER_GLYPH, requestableSequences, stageScene, type StageScene } from "../src/view/stage/scene.ts";
 import { stageAt } from "../src/view/stage/sequencer.ts";
-import { actorMask, birdMask, dotClass, markAt, stateMark, type DotClass, type DotMask, type TerminalBeat } from "../src/view/stage/terminal-art.ts";
+import { actorMask, birdMask, dotClass, groundDots, markAt, stateMark, type DotClass, type DotMask, type TerminalBeat } from "../src/view/stage/terminal-art.ts";
 import { FAKE_ART } from "./stage-fake-art.ts";
 import {
 	encodeStageFrame,
@@ -807,12 +807,8 @@ describe("hand-authored terminal art", () => {
 		expect(countDots(ants, "body")).toBeGreaterThan(40);
 		// Narrow joins, not a filled rectangle across the three lobes.
 		expect(mostRuns(ants, "body")).toBeGreaterThanOrEqual(3);
-		expect(countDots(ants, "thin")).toBeGreaterThan(8);
-		const legColumns = new Set<number>();
-		for (let y = 10; y < ants.h; y++) for (let x = 0; x < ants.w; x++) if (dotClass(ants, x, y) === "thin") legColumns.add(x);
-		expect(legColumns.size).toBeGreaterThanOrEqual(6);
+		expect(runs(ants, 0, "thin")).toBe(2); // Two feelers rather than a single plume.
 		const bees = actorMask("bee", "director")!;
-		expect(countDots(bees, "thin")).toBeGreaterThan(8);
 		expect(countDots(bees, "shade")).toBeGreaterThan(8);
 		// Octopus: a dome with eyes above separated arm tips.
 		const octopus = actorMask("octopus", "director")!;
@@ -826,6 +822,11 @@ describe("hand-authored terminal art", () => {
 		const owl = actorMask("owl", "director")!;
 		expect(countDots(owl, "hole")).toBeGreaterThanOrEqual(8);
 		expect(mostRuns(owl, "hole")).toBeGreaterThanOrEqual(2);
+		expect(countDots(owl, "eye")).toBe(8);
+		expect(countDots(owl, "shade")).toBe(2);
+		// A vertical beak centered between the sockets, not a bright line across the chest.
+		expect(dotClass(owl, owl.ax, 8)).toBe("shade");
+		expect(dotClass(owl, owl.ax, 9)).toBe("shade");
 		// Starling: spread wings are large thin/body strokes; the flock bird stays tiny.
 		const starling = actorMask("starling", "director")!;
 		expect(countDots(starling, "thin")).toBeGreaterThan(10);
@@ -834,6 +835,54 @@ describe("hand-authored terminal art", () => {
 		expect(countDots(birdMask(false), "thin")).toBeGreaterThan(1);
 		// The owl has no worker: null art is honest, not a made-up animal.
 		expect(actorMask("owl", "worker")).toBeUndefined();
+	});
+
+	test("all ant poses bend three broad legs around a shared planted foot", () => {
+		for (const role of ["director", "worker"] as const) {
+			const base = actorMask("ant", role, 0)!;
+			const brace = [...base.rows[base.h - 1]!.matchAll(/\++/g)][1]?.index;
+			const footRows = new Set<string>();
+			for (const beat of [0, 1, 2] as const) {
+				const ant = actorMask("ant", role, beat)!;
+				expect(ant.rows.map(row => row.replaceAll("+", " "))).toEqual(base.rows.map(row => row.replaceAll("+", " ")));
+				const floor = ant.rows[ant.h - 1]!;
+				const feet = [...floor.matchAll(/\++/g)];
+				expect(feet).toHaveLength(3);
+				expect(feet.every(([foot]) => foot.length >= 2)).toBe(true);
+				expect(feet[1]?.index).toBe(brace);
+				footRows.add(floor);
+			}
+			expect(footRows.size).toBe(3);
+		}
+
+		const snap = speciesSnapshot("ant");
+		for (const cols of [28, 43]) {
+			const scene = sceneOf(snap, cols, 4, "t2");
+			const hero = scene.individuals.find(item => item.lane < 0)!;
+			const mask = actorMask("ant", "director")!;
+			const furrow = groundDots("ant", scene.width, scene.height).filter(dot => dot.tone === "ground");
+			expect(furrow.length).toBeGreaterThan(0);
+			expect(Math.min(...furrow.map(dot => dot.x)) - (Math.round(hero.x) + mask.w - mask.ax)).toBeGreaterThanOrEqual(4);
+		}
+	});
+
+	test("every bee pose preserves a gap between the wings after 2x2 sampling", () => {
+		for (const beat of [0, 1, 2] as const) {
+			for (const role of ["director", "worker"] as const) {
+				const bee = actorMask("bee", role, beat)!;
+				// Sample the wing area only; the feeler to its right is a separate head detail.
+				const [top, end] = role === "director" ? [2, 22] : [0, 8];
+				let wingRow = "";
+				for (let x = 0; x < end; x += 2) {
+					const hasThin = bee.rows.slice(top, top + 2).some(row => row.slice(x, x + 2).includes("+"));
+					wingRow += hasThin ? "+" : " ";
+				}
+				expect(wingRow.match(/\++/g), `${role} beat ${beat}`).toHaveLength(2);
+			}
+			for (const species of ["bee", "orca"] as const) {
+				expect(countDots(actorMask(species, "worker", beat), "shade")).toBe(1);
+			}
+		}
 	});
 
 	test("all three work poses move in place without moving their face or status mark", () => {

@@ -31,10 +31,9 @@ export const LOW_TIER_SLOTS = {
 /** Low tiers keep only this many results in the ring; the rest are counted exactly in a cluster. */
 export const LOW_TIER_RING = 4;
 /**
- * A text tier's three work poses advance on the lane's real state span clock; quiet work takes twice as long per
- * pose. A stationary actor holds pose 0.
+ * The three text-tier work poses share a run-relative grid. Work holds two 120 ms SSH ticks, quiet holds four.
  */
-export const LOW_TIER_BEAT_MS = { work: 180, quiet: 360 } as const;
+export const LOW_TIER_BEAT_MS = { work: 240, quiet: 480 } as const;
 const BLINK_PERIOD_MS = 3_400;
 const BLINK_OPEN_MS = BLINK_PERIOD_MS - 260;
 
@@ -74,7 +73,7 @@ export interface StageIndividual {
 	/** The short closed-eye pose. It is not a work beat or a status change. */
 	blink?: true;
 	/**
-	 * A text tier's mask step for real work, clocked from the lane's state span start. Absent means the base pose.
+	 * A text tier's mask step for real work, clocked from the run's shared beat grid. Absent means the base pose.
 	 */
 	terminalBeat?: TerminalBeat;
 }
@@ -154,6 +153,8 @@ export interface StageScene {
 	light: number;
 	/** Time into the background loop. */
 	backgroundT: number;
+	/** A moving text-tier backdrop's step on the director's beat grid; absent means the static backdrop. */
+	backdropStep?: number;
 	/** A species change in progress: the two backgrounds meet along the style's edge, `progress` of the way. */
 	change?: StageChange;
 }
@@ -354,14 +355,15 @@ function stateStart(lane: LaneTrack, at: number): number {
 /** Text-tier species with three in-place work poses. */
 const BEATING: Readonly<Partial<Record<Species, true>>> = { bee: true, ant: true, octopus: true, orca: true };
 
-/**
- * A text tier's beat: the mask step of work that began at `start` in the record. Zero is static art; undefined is a
- * species with no moving masks. The clock is run-relative and the caller passes the lane's real state span start, so
- * a live view and a replay of the same record show the same step at the same time.
- */
-function beatAt(species: Species, start: number, interval: number, at: number): TerminalBeat | undefined {
-	if (BEATING[species] !== true) return undefined;
-	return (Math.floor(Math.max(0, at - start) / interval) % 3) as TerminalBeat;
+/** Running and reviewing are real work; a job's running span already represents its active receipt. */
+function laneBeatMs(species: Species, track: LaneTrack, state: LaneState | undefined): number | undefined {
+	if (!busyState(state) || (species === "bee" && intentOf(track) !== "read")) return undefined;
+	return state === "quiet" ? LOW_TIER_BEAT_MS.quiet : LOW_TIER_BEAT_MS.work;
+}
+
+/** Lanes offset the pose, not the beat boundaries, so live and replay change poses at the same record times. */
+function beatAt(at: number, interval: number, offset = 0): TerminalBeat {
+	return ((Math.floor(at / interval) + offset) % 3) as TerminalBeat;
 }
 
 /** A dedicated-glyph arrangement: the director left, at most three actors in distinct slots. */
@@ -558,10 +560,13 @@ export function stageScene(input: StageSceneInput): StageScene {
 	if (cast.pose === "finale" && rainbow === undefined && closingVisible) rainbow = 1;
 
 	/**
-	 * A text tier beats only real work for the cast that actually reached the stage: a wait, a rest, a closeout, or the
-	 * outgoing silhouette still named by the caption is never made to look busy. Job receipts are real work.
+	 * A text tier beats only real work for the cast that actually reached the stage. Its outgoing caption can
+	 * still name a working silhouette during a handoff, but that silhouette must stay still until the cut.
 	 */
-	const beatCast = low && motion && moment.cast.pose === "work" && moment.cast.species === species;
+	const beatPhase = low && motion && cast.pose === "work" && moment.cast.pose === "work" &&
+		species === moment.cast.species && species === moment.species && BEATING[species] === true &&
+		(snapshot.closedAt === undefined || now < snapshot.closedAt) ? phaseAt(snapshot, now) : undefined;
+	const beatCast = beatPhase !== undefined && beatPhase !== "between-rounds" && beatPhase !== "waiting-user" && beatPhase !== "stopping";
 	/** The settled cast pose a worker holds (a wait, a rest, a visible closeout), if any. */
 	const settledPose = cast.pose === "waiting-user" || cast.pose === "rest" ? cast.pose : cast.pose === "finale" || cast.pose === "lights-out" ? (closingVisible ? cast.pose : undefined) : undefined;
 
@@ -579,35 +584,23 @@ export function stageScene(input: StageSceneInput): StageScene {
 		if (sp === "owl" && snapshot.directorEditing === true) return "edit";
 		return phaseAt(snapshot, now) === "between-rounds" ? "rest" : "work";
 	};
-	// An active span sets the cadence even if it began after an earlier quiet span. The director follows the quiet
-	// clock only when every eligible lane is quiet; the actual work of hidden lanes counts as well.
-	let beatStart: number | undefined;
-	let beatMs: number = LOW_TIER_BEAT_MS.work;
+	// The fastest eligible lane sets the director's cadence, even if it is hidden by the actor cap. No lane's
+	// span start can shift the grid. In the bee cast only the readers are eligible, including during cast dwell.
+	let directorBeatMs: number | undefined;
 	if (beatCast) {
-		let quietStart: number | undefined;
 		for (let lane = 0; lane < snapshot.lanes.length; lane++) {
-			if (offStage.has(lane)) continue;
+			if (offStage.has(lane) || userActs.has(lane)) continue;
 			const track = snapshot.lanes[lane]!;
-			const state = stateAt(track, now);
-			if (state === undefined) continue;
-			const pose = userActs.get(lane)?.pose ?? settledPose ?? LANE_POSE[state];
-			if (pose !== "work" && pose !== "quiet" && pose !== "review") continue;
-			// The bee cast is exactly the busy readers: a writer or job that has not reached the stage yet must not make
-			// the bee look busy. Every other work cast draws all of its busy lanes.
-			if (species === "bee" && intentOf(track) !== "read") continue;
-			const from = stateStart(track, now);
-			if (pose === "quiet") {
-				if (quietStart === undefined || from < quietStart) quietStart = from;
-				continue;
-			}
-			if (beatStart === undefined || from < beatStart) beatStart = from;
-		}
-		if (beatStart === undefined && quietStart !== undefined) {
-			beatStart = quietStart;
-			beatMs = LOW_TIER_BEAT_MS.quiet;
+			const interval = laneBeatMs(species, track, stateAt(track, now));
+			if (interval === undefined) continue;
+			directorBeatMs = interval;
+			if (interval === LOW_TIER_BEAT_MS.work) break;
 		}
 	}
-	const directorBeat = beatStart === undefined ? undefined : beatAt(species, beatStart, beatMs, now);
+	const directorBeat = directorBeatMs === undefined ? undefined : beatAt(now, directorBeatMs);
+	const backdropStep = directorBeatMs !== undefined && (species === "bee" || species === "octopus" || species === "orca")
+		? Math.floor(now / (3 * directorBeatMs))
+		: undefined;
 	// Keep the outgoing animal still until the cut. A live face can blink even while its body rests or waits.
 	const directorBlink = low && motion && stageCanBlink(snapshot, now) && species === moment.species &&
 		now % BLINK_PERIOD_MS >= BLINK_OPEN_MS;
@@ -643,11 +636,9 @@ export function stageScene(input: StageSceneInput): StageScene {
 			const frozen = state === "blocked" || state === "refused";
 			const local = override?.t ?? userActs.get(lane)?.t ?? (loops ? loopT * speed + (track.slot ?? lane) * 397 : frozen ? 0 : motion ? Math.max(0, now - (settledPose === undefined ? start : settledFrom)) : 1e9);
 			const at = move ? spot(lane) : laneSpot(l, lane);
-			// Only a lane proven working (running, quiet, actively reviewing) of the cast's own work beats; a verdict, a
-			// wait or a user accent holds static art. The cadence is half as fast for quiet work.
-			const beat = beatCast && (pose === "work" || pose === "quiet" || pose === "review") && (species !== "bee" || intentOf(track) === "read")
-				? beatAt(species, start, pose === "quiet" ? LOW_TIER_BEAT_MS.quiet : LOW_TIER_BEAT_MS.work, now)
-				: undefined;
+			// The lane's stable slot offsets only the pose. A user accent holds static art.
+			const interval = beatCast && !userActs.has(lane) ? laneBeatMs(species, track, state) : undefined;
+			const beat = interval === undefined ? undefined : beatAt(now, interval, track.slot ?? lane);
 			let flash = acceptingLanes.get(lane);
 			if (flash === undefined) for (const [key, value] of acceptingRows) if (key.startsWith(`${lane}:`)) { flash = value; break; }
 			individuals.push({
@@ -866,6 +857,7 @@ export function stageScene(input: StageSceneInput): StageScene {
 		rain: motion && working && !low ? Math.min(1, busy / 6) : 0,
 		light: (moment.dim ? 0.78 : 1) * (cast.pose === "lights-out" && closingVisible ? 0.7 : 1) * (change?.style === "dim" ? 1 - 0.3 * Math.sin(Math.PI * change.progress) : 1),
 		backgroundT: loopT,
+		...(backdropStep === undefined ? {} : { backdropStep }),
 		...(change === undefined ? {} : { change }),
 	};
 }

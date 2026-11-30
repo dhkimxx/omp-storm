@@ -76,8 +76,8 @@ export function dotClass(sprite: DotMask, x: number, y: number, blink = false): 
  */
 /**
  * A 32x14-dot ant, facing right: a heavy gaster, a thin waist, a small thorax and a head with a 2x2 eye.
- * Two feelers reach forward/up and six separated legs stand on the floor. The gaster, waist, thorax, head and
- * eye are identical in all three poses; only the feelers and the stepping legs move.
+ * Two feelers reach forward and three broad legs form a planted tripod. The body and feelers stay fixed;
+ * the middle foot braces while the outside legs reach and push along the same floor.
  */
 const ANT_DIRECTOR = mask(16, 7, [
 	"                         +++ +++",
@@ -89,58 +89,58 @@ const ANT_DIRECTOR = mask(16, 7, [
 	" ###########   ####### ######## ",
 	"############++ #######++####### ",
 	"############++ ######+++######  ",
-	" ###########   ++#++# +++###    ",
-	"  #########  +++ ++++  + +      ",
-	"    ######  ++  +   +   + +     ",
-	"          ++ +  +    +  +  +    ",
-	"         +      +           +   ",
+	" ###########  +++#++#+++ ###    ",
+	"  ######### ++++  ++  ++++      ",
+	"    ######++++    ++    ++++    ",
+	"          ++      ++      ++    ",
+	"        ++++      ++      ++++  ",
 ]);
-/** Ant, leading tripod: the near legs reach out, the far legs pass under the thorax. Same lobes, waist and eye. */
+/** Ant, reach: the front foot plants forward as the rear leg folds under the waist. */
 const ANT_DIRECTOR_STEP = mask(16, 7, [
-	"                    ++        ++",
-	"                      +     ++  ",
-	"                       ++ ++    ",
+	"                         +++ +++",
+	"                        +   +   ",
+	"                        + ++    ",
 	"                        ####    ",
 	"     ####              #####oo  ",
 	"   ########     #####  #####oo# ",
 	" ###########   ####### ######## ",
 	"############++ #######++####### ",
 	"############++ ######+++######  ",
-	" ###########   ++#++# ++ ###    ",
-	"  #########   ++  ++  + +       ",
-	"    ######   ++   ++  + +       ",
-	"            + +   ++   + +      ",
-	"            +      +     +      ",
+	" ###########  +++#++#+++ ###    ",
+	"  #########   +++ ++  ++++      ",
+	"    ######  ++++  ++    +++++   ",
+	"            ++    ++        ++  ",
+	"            ++    ++        ++++",
 ]);
-/** Ant, trailing tripod: the far legs reach out and the near legs pass; the middle pose is between these two. */
+/** Ant, push: the rear foot extends back while the front leg folds under the head. */
 const ANT_DIRECTOR_STRIDE = mask(16, 7, [
-	"                            ++++",
-	"                          ++    ",
-	"                        +++     ",
+	"                         +++ +++",
+	"                        +   +   ",
+	"                        + ++    ",
 	"                        ####    ",
 	"     ####              #####oo  ",
 	"   ########     #####  #####oo# ",
 	" ###########   ####### ######## ",
 	"############++ #######++####### ",
 	"############++ ######+++######  ",
-	" ###########  +++#++#  ++###    ",
-	"  ######### ++++++  ++  +++     ",
-	"    ######++  ++      + +  +    ",
-	"         +    + +     +  +  +   ",
-	"        +       +            +  ",
+	" ###########  +++#++#+++ ###    ",
+	"  ######### ++++  ++  +++       ",
+	"    ######+++     ++  ++++      ",
+	"        +++       ++    ++      ",
+	"      ++++        ++    ++++    ",
 ]);
 
 /**
  * A 32x14-dot bee, facing right: a tapered abdomen with three shade stripes, a thorax, a head with a 2x2 eye,
- * and two thin wings. The abdomen, stripes, head and eye never move; the wings are the only moving part.
+ * and two wings fanning back from the thorax. The abdomen, stripes, head and eye never move.
  */
 const BEE_DIRECTOR = mask(16, 7, [
 	"                             +++",
-	"     ++++                   +   ",
-	"  +++++++++++             ++    ",
-	"  +++   +++++++         #+###   ",
-	"     ##==#  ++++###### ######## ",
-	"  #==##==##==  #############oo# ",
+	"   ++++        ++++         +   ",
+	"  +++++++     ++++++      ++    ",
+	"    +++++++     +++++   #+###   ",
+	"     ##==#+++++ ###### ######## ",
+	"  #==##==##== +#############oo# ",
 	"###==##==##==###############oo# ",
 	"###==##==##==################## ",
 	"###==##==##==#################  ",
@@ -150,13 +150,13 @@ const BEE_DIRECTOR = mask(16, 7, [
 	"               +   +   +        ",
 	"              +    +    +       ",
 ]);
-/** Bee, upstroke: both wing bands lift above the thorax and shorten. Stripes, eye and body are unchanged. */
+/** Bee, upstroke: the two wings lift and draw closer to the thorax. */
 const BEE_DIRECTOR_RAISED = mask(16, 7, [
-	"            +++++            +++",
-	"            ++++++          +   ",
-	"               ++++       ++    ",
-	"                +++     #+###   ",
-	"     ##==#      ###### ######## ",
+	"         +++     +++         +++",
+	"        +++++    ++++       +   ",
+	"         +++++    ++++    ++    ",
+	"           ++++   ++++  #+###   ",
+	"     ##==#   +++###### ######## ",
 	"  #==##==##==  #############oo# ",
 	"###==##==##==###############oo# ",
 	"###==##==##==################## ",
@@ -167,14 +167,14 @@ const BEE_DIRECTOR_RAISED = mask(16, 7, [
 	"               +   +   +        ",
 	"              +    +    +       ",
 ]);
-/** Bee, downstroke: the wing bands sweep back low over the abdomen. Stripes, eye and body are unchanged. */
+/** Bee, downstroke: the two wings sweep back, with a gap between their tips. */
 const BEE_DIRECTOR_TUCKED = mask(16, 7, [
 	"                             +++",
-	"                            +   ",
-	"     ++++                 ++    ",
-	"  ++++++++++++          #+###   ",
-	"  +++##==#++++++###### ######## ",
-	"  #==##==##==++#############oo# ",
+	" +++++        +++++         +   ",
+	" +++++++      ++++++      ++    ",
+	"   ++++++++   ++++++++  #+###   ",
+	"     ##==#+++++ ###### ######## ",
+	"  #==##==##== +#############oo# ",
 	"###==##==##==###############oo# ",
 	"###==##==##==################## ",
 	"###==##==##==#################  ",
@@ -309,9 +309,9 @@ const OWL_DIRECTOR = mask(16, 7, [
 	"    ####.#oo#.####.#oo#.####    ",
 	"    ####.#oo#.####.#oo#.####    ",
 	"     ###.####.##=#.####.###     ",
-	"      ###....######....###      ",
-	"       #####========#####       ",
-	"        #####======#####        ",
+	"      ###....###=##....###      ",
+	"       ##################       ",
+	"        ################        ",
 	"          ##++####++##          ",
 	"            ++####++            ",
 ]);
@@ -341,53 +341,53 @@ const ANT_WORKER = mask(5, 3, [
 	"       ###",
 	"### ####o#",
 	"### ### ##",
-	" ##+###   ",
-	" + + +    ",
+	" ## ###++ ",
+	"++  ++  ++",
 ]);
-/** Ant mark, feelers wide and near feet gathered; the body and eye are unchanged. */
+/** Ant mark, reach: the front leg folds in while the other two feet brace. */
 const ANT_WORKER_STEP = mask(5, 3, [
-	"     ++  +",
+	"       + +",
 	"       ###",
 	"### ####o#",
 	"### ### ##",
-	"+## ###   ",
-	"+   + +   ",
+	" ## ###++ ",
+	"++  ++ ++ ",
 ]);
-/** Ant mark, feelers swept forward and far feet out; the body and eye are unchanged. */
+/** Ant mark, push: the rear leg folds in while the other two feet brace. */
 const ANT_WORKER_STRIDE = mask(5, 3, [
-	"   +++ ++ ",
-	"      +###",
+	"       + +",
+	"       ###",
 	"### ####o#",
 	"### ### ##",
-	" ## ###+  ",
-	"  +  + +  ",
+	" ## ###++ ",
+	" ++ ++  ++",
 ]);
-/** A compact 10x6-dot bee mark: stripes, an eye and two wings above the back. */
+/** A compact 10x6-dot bee mark: two separated wings, muted stripes and one bright accent. */
 const BEE_WORKER = mask(5, 3, [
-	" ++      +",
-	"   ++   + ",
-	"##=##=##o#",
-	" #+##=### ",
+	"++  ++   +",
+	" +   +  + ",
+	"##=##+##o#",
+	" #+##+### ",
 	"  +       ",
 	" +        ",
 ]);
-/** Bee mark, upstroke: both wings lift to the middle; stripes, eye and body are unchanged. */
+/** Bee mark, upstroke: both wings lift toward the thorax. */
 const BEE_WORKER_RAISED = mask(5, 3, [
-	"    + +  +",
-	"    + + + ",
-	"##=##=##o#",
-	" #+##=### ",
+	"  ++  ++ +",
+	"  +   + + ",
+	"##=##+##o#",
+	" #+##+### ",
 	"  +       ",
 	" +        ",
 ]);
-/** Bee mark, downstroke: the wings fold below the abdomen; stripes, eye and body are unchanged. */
+/** Bee mark, downstroke: the rear wing sweeps back while the front wing stays close to the thorax. */
 const BEE_WORKER_TUCKED = mask(5, 3, [
-	"         +",
-	"        + ",
-	"##=##=##o#",
-	" #+##=### ",
-	"  +++     ",
-	" + +      ",
+	"++    ++ +",
+	"+    ++ + ",
+	"##=##+##o#",
+	" #+##+### ",
+	"  +       ",
+	" +        ",
 ]);
 /** A compact 10x6-dot octopus mark: a mantle with two eyes and three bent arms. */
 const OCTOPUS_WORKER = mask(5, 3, [
@@ -416,12 +416,12 @@ const OCTOPUS_WORKER_REACH = mask(5, 3, [
 	"#    #  # ",
 	"     #   #",
 ]);
-/** A compact 10x6-dot orca mark: flukes, dorsal fin, a white flank patch and an eye. */
+/** A compact 10x6-dot orca mark: flukes, dorsal fin, a small white flank highlight and an eye. */
 const ORCA_WORKER = mask(5, 3, [
 	"    #     ",
 	"     #    ",
 	"#######o# ",
-	" ###==### ",
+	" ####=### ",
 	"# ######  ",
 	"    #     ",
 ]);
@@ -430,7 +430,7 @@ const ORCA_WORKER_SWIM = mask(5, 3, [
 	"  #       ",
 	"#  #      ",
 	"#######o# ",
-	"####==### ",
+	"#####=### ",
 	"  ######  ",
 	"     #    ",
 ]);
@@ -439,7 +439,7 @@ const ORCA_WORKER_DIVE = mask(5, 3, [
 	"      #   ",
 	"      #   ",
 	" ######o# ",
-	"####==### ",
+	"#####=### ",
 	"# ######  ",
 	"#  #      ",
 ]);
@@ -668,8 +668,13 @@ export const CLUSTER_SPOTS = [{ x: -3, y: -1 }, { x: 2, y: -1 }, { x: -1, y: 2 }
 // The world: ground and sparse background cues, hand placed for the smallest stage
 // ---------------------------------------------------------------------------------------------------------------
 
-/** The species' ground cue in dots: one deliberate landmark, not a floor texture. */
-export function groundDots(species: Species, w: number, h: number): CueDot[] {
+/** Two dots are one half-block pixel. A dormant world always uses its unshifted layout. */
+function leftDrift(step: number | undefined, offset: number): number {
+	return step === undefined ? 0 : ((step + offset) % 4) * 2;
+}
+
+/** One ground landmark, not a floor texture. Only the water surface moves with the backdrop. */
+export function groundDots(species: Species, w: number, h: number, step?: number): CueDot[] {
 	const out: CueDot[] = [];
 	const floor = h - 1;
 	const place = (x: number, y: number, tone: CueDot["tone"]): void => {
@@ -679,12 +684,15 @@ export function groundDots(species: Species, w: number, h: number): CueDot[] {
 	};
 	switch (species) {
 		case "ant": {
-			// Two short soil furrows and a pebble at each end; the ant itself carries the species cue.
-			const from = Math.round(w * 0.22);
-			const to = Math.round(w * 0.58);
-			for (let x = from; x <= to; x += 3) place(x, floor, "ground");
-			place(from - 3, floor - 2, "dim");
-			place(to + 3, floor - 2, "dim");
+			// Short furrows off to the right, with clear floor between them and the director's feet.
+			const from = Math.round(w * 0.82);
+			const to = Math.round(w * 0.94);
+			for (let x = from; x < to; x += 4) {
+				place(x, floor, "ground");
+				place(x + 1, floor, "ground");
+			}
+			place(from - 2, floor - 2, "dim");
+			place(to + 2, floor - 2, "dim");
 			break;
 		}
 		case "bee": {
@@ -715,14 +723,14 @@ export function groundDots(species: Species, w: number, h: number): CueDot[] {
 			break;
 		}
 		case "orca": {
-			// A broken water line above the pod, not a bright border under it.
+			// Keep both crests on the top terminal row, drifting left in different phases.
 			const crest = (x: number): void => {
 				place(x, 2, "ground");
 				place(x + 1, 1, "ground");
 				place(x + 2, 2, "ground");
 			};
-			crest(Math.round(w * 0.12));
-			crest(Math.round(w * 0.62));
+			crest(Math.round(w * 0.12) - leftDrift(step, 0));
+			crest(Math.round(w * 0.62) - leftDrift(step, 2));
 			break;
 		}
 		case "owl": {
@@ -750,7 +758,7 @@ export function groundDots(species: Species, w: number, h: number): CueDot[] {
 }
 
 /** A few world-specific specks behind the actors: pollen, a bubble trail, dusk stars. Never a texture or coarse rain. */
-export function backgroundDots(species: Species, w: number, h: number, phase: number): CueDot[] {
+export function backgroundDots(species: Species, w: number, h: number, step?: number): CueDot[] {
 	const out: CueDot[] = [];
 	const floor = h - 1;
 	const place = (x: number, y: number, tone: CueDot["tone"]): void => {
@@ -765,16 +773,20 @@ export function backgroundDots(species: Species, w: number, h: number, phase: nu
 			place(w * 0.86, floor - 3, "dim");
 			place(w * 0.3, floor - 6, "dim");
 			break;
-		case "bee":
-			// Pollen floating above the two flowers.
-			place(w * 0.18 + 3, floor - 6, "dim");
-			place(w * 0.74 - 3, floor - 5, "dim");
-			place(w * 0.46, floor - 8, "dim");
+		case "bee": {
+			// Pollen crosses the open air above the meadow, all on one terminal row.
+			const wind = w >= 64 ? step : undefined;
+			place(w * 0.10 - leftDrift(wind, 0), 1, "dim");
+			place(w * 0.60 - leftDrift(wind, 1), 2, "dim");
+			place(w - 2 - leftDrift(wind, 2), 3, "dim");
 			break;
+		}
 		case "octopus": {
-			// One rising bubble trail, three dots, moved by the existing background phase.
-			const x = Math.round(w * 0.88);
-			for (let k = 0; k < 3; k++) place(x, floor - 2 - ((phase + k * 2) % 5), "dim");
+			// Rise by a full block pixel, just clear of the widest worker slot in a roomy view.
+			const wide = w >= 64;
+			const x = wide ? w - 1 : Math.round(w * 0.88);
+			const rise = wide ? step ?? 0 : 0;
+			for (let k = 0; k < 3; k++) place(x, floor - 2 - ((rise + k * 2) % 5) * 2, "dim");
 			break;
 		}
 		case "orca":

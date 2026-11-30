@@ -505,13 +505,15 @@ function terminalStage(input: RasterInput): RasterPicture {
 	const ice = lineColour(tint, BASE_HUE, BASE_CHROMA);
 	const grey = greyOf(tint);
 	const groundInk = lineColour(tint, BACKGROUND_HUE[scene.species], BACKGROUND_CHROMA);
-	// At the 28x4 minimum a separate state glyph would land on a marker; the caption carries the state there.
+	// At the 28x4 minimum a separate state glyph would land on a marker; the summary carries the state there.
 	const showMarks = scene.width >= 64 && scene.height >= 20;
 
-	for (const cue of backgroundDots(scene.species, scene.width, scene.height, Math.floor(scene.backgroundT / 300))) {
-		px.put(Math.floor(cue.x / sx), cue.y >> 1, textGrey(tint), 0.32 * light);
+	const haze = textGrey(tint);
+	const hazeAlpha = 0.32 * light;
+	for (const cue of backgroundDots(scene.species, scene.width, scene.height, scene.backdropStep)) {
+		px.put(Math.floor(cue.x / sx), cue.y >> 1, haze, hazeAlpha);
 	}
-	for (const cue of groundDots(scene.species, scene.width, scene.height)) {
+	for (const cue of groundDots(scene.species, scene.width, scene.height, scene.backdropStep)) {
 		const colour = cue.tone === "rim" ? ice : groundInk;
 		px.put(Math.floor(cue.x / sx), cue.y >> 1, px.shade(colour, (cue.tone === "dim" ? 0.38 : 0.62) * light), 1);
 	}

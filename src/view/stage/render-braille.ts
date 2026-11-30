@@ -1,6 +1,6 @@
 /**
- * The stage on the braille canvas (T3): hand-authored dot silhouettes at 2 by 4 dots per cell, the pieces, the flock,
- * the world cue, and the one-line phrase on the stage's last row so species and state read without colour or motion.
+ * The stage on the braille canvas (T3): hand-authored dot silhouettes at 2 by 4 dots per cell, pieces, flock,
+ * world cues, and state counts below the picture.
  *
  * The braille tier does not sample the T1 sheets. At this size a 45-pixel ant becomes a few midpoint samples of its own
  * outlines; the masks in `terminal-art.ts` are drawn for the terminal, so an ant has antennae, three body beads and
@@ -76,8 +76,10 @@ export function paintStage(scene: StageScene, snapshot: LaneSnapshot, canvas: Ca
 	// At the 28x4 minimum a separate state glyph would land on a marker; the summary carries the state there.
 	const showMarks = scene.width >= 64 && scene.height >= 20;
 
-	for (const cue of backgroundDots(scene.species, w, h, Math.floor(scene.backgroundT / 300))) canvas.dot(cue.x, cue.y, textGrey(tint), 0.24 * light);
-	for (const cue of groundDots(scene.species, w, h)) canvas.dot(cue.x, cue.y, cue.tone === "rim" ? ice : groundInk, (cue.tone === "dim" ? 0.32 : 0.5) * light);
+	const haze = textGrey(tint);
+	const hazeEnergy = 0.24 * light;
+	for (const cue of backgroundDots(scene.species, w, h, scene.backdropStep)) canvas.dot(cue.x, cue.y, haze, hazeEnergy);
+	for (const cue of groundDots(scene.species, w, h, scene.backdropStep)) canvas.dot(cue.x, cue.y, cue.tone === "rim" ? ice : groundInk, (cue.tone === "dim" ? 0.32 : 0.5) * light);
 
 	// The events stand behind the actors so a piece or a spark never covers a face.
 	if (scene.rainbow !== undefined) {
