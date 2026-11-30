@@ -584,13 +584,12 @@ export function markOf(state: string | undefined, retained: boolean, blocked: bo
 	return "work";
 }
 
-/** The mark's dot position above a mask anchored at (x, y) in dots, or beside the head when the stage has no top row left. */
-export function markAt(sprite: DotMask, x: number, y: number, mark: DotMask): { x: number; y: number } {
-	const top = y - sprite.ay;
+/** Mark above the drawn mask's top-left origin, or beside it when there is no room above. */
+export function markAt(sprite: DotMask, left: number, top: number, mark: DotMask): { x: number; y: number } {
 	const above = top - mark.h - 1;
 	return above >= 0
-		? { x: x - sprite.ax + Math.max(0, Math.floor((sprite.w - mark.w) / 2)), y: above }
-		: { x: x - sprite.ax + sprite.w + 1, y: top + 1 };
+		? { x: left + Math.max(0, Math.floor((sprite.w - mark.w) / 2)), y: above }
+		: { x: left + sprite.w + 1, y: top + 1 };
 }
 
 // ---------------------------------------------------------------------------------------------------------------

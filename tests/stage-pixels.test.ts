@@ -789,6 +789,54 @@ describe("hand-authored terminal art", () => {
 		return n;
 	};
 
+	test("waiting and blocked marks appear above or beside their own actor, not detached from it", () => {
+		const waiting: LaneSnapshot = {
+			...speciesSnapshot("octopus"),
+			phases: [{ from: 0, to: 58_000, phase: "workers" }, { from: 58_000, phase: "waiting-user" }],
+		};
+		const cases = [
+			{ snap: waiting, who: -1, cols: 43, rows: 7, actor: [8, 13, 32, 14], icon: [22, 9, 3, 3] },
+			{ snap: snapshot(["blocked", "reviewing"]), who: 0, cols: 32, rows: 5, actor: [40, 3, 10, 6], icon: [51, 4, 4, 3] },
+		] as const;
+		const look = lookOf(true);
+		for (const { snap, who, cols, rows, actor, icon } of cases) {
+			const scene = sceneOf(snap, cols, rows, "t2");
+			const subject = scene.individuals.find(item => item.lane === who)!;
+			const bare = bareOf(scene);
+			const shown = { ...bare, individuals: [subject] };
+			for (const [mode, sx, sy] of [["quadrant", 1, 2], ["half", 2, 2], ["braille", 2, 4]] as const) {
+				const inside = (x: number, y: number, [left, top, w, h]: readonly [number, number, number, number]) =>
+					x >= Math.floor(left / sx) && x <= Math.floor((left + w - 1) / sx) &&
+					y >= Math.floor(top / sy) && y <= Math.floor((top + h - 1) / sy);
+				let changed: (i: number) => boolean;
+				if (mode === "braille") {
+					const draw = (frame: StageScene): string => {
+						const canvas = new Canvas(cols, rows, look);
+						paintStage(frame, snap, canvas, { dark: true, bg: look.background }, 0, false, NO_ART);
+						return canvas.rows("256").join("").replace(ANSI, "");
+					};
+					const [before, after] = [draw(bare), draw(shown)];
+					changed = i => before[i] !== after[i];
+				} else {
+					const draw = (frame: StageScene): Uint8Array =>
+						rasterStage({ scene: frame, snapshot: snap, cols, rows, tier: "t2", cells: mode, dark: true, liveT: 0, motion: false, assets: NO_ART }).rgb;
+					const [before, after] = [draw(bare), draw(shown)];
+					changed = i => before[i * 3] !== after[i * 3] || before[i * 3 + 1] !== after[i * 3 + 1] || before[i * 3 + 2] !== after[i * 3 + 2];
+				}
+				const width = (cols * 2) / sx;
+				let ink = 0;
+				for (let y = 0; y < (rows * 4) / sy; y++) {
+					for (let x = 0; x < width; x++) {
+						if (inside(x, y, actor) || !changed(y * width + x)) continue;
+						expect(inside(x, y, icon), `${mode}, lane ${who}: mark at ${x},${y}`).toBe(true);
+						ink++;
+					}
+				}
+				expect(ink, `${mode}, lane ${who}: visible mark`).toBeGreaterThan(0);
+			}
+		}
+	});
+
 	test("the hero masks carry every species' major cue, including cues that survive without colour", () => {
 		const runs = (mask: DotMask, y: number, cls: DotClass): number => {
 			let n = 0;
