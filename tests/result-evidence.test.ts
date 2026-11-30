@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,6 +10,8 @@ import {
 	type ApprovedCheckEvidence,
 	captureSharedBaseline,
 	evaluateSettledResults,
+	observeExistingArtifact,
+	RESULT_EVIDENCE_LIMITS,
 	resultBaselineDigest,
 	resultContractIdentity,
 	resultEvidenceDigest,
@@ -86,6 +89,78 @@ function reportFor(hash: string, checks: Array<{ name: string; status: CheckStat
 		})),
 	};
 }
+
+describe("existing shared artifact evidence", () => {
+	const digest = (content: string) => createHash("sha256").update(content).digest("hex");
+	const result = { id: "reference", kind: "artifact", criterion: "reference output", path: "out/ref.txt", contains: "ready" } satisfies PlanLaneResult;
+
+	test("identical contents are reviewable with a stable content version and no write attribution", async () => {
+		const root = await tempRoot("adopt");
+		await put(root, "out/ref.txt", "ready");
+		const baseline = await baselineOf(root, [result], "work", { artifactMode: "shared" });
+		const input = { root, result, attemptId: "attempt-1", sha256: digest("ready"), adoptedAt: 1 };
+		const settled = await evaluateSettledResults({
+			lane: "work", attemptId: input.attemptId, results: [result], shared: { root, baseline }, artifactMode: "shared",
+		});
+		if (!settled.ok) throw new Error(settled.reason);
+		expect(settled.report.results[0]?.state).toBe("unmet");
+
+		const observed = await observeExistingArtifact(input);
+		if (!observed.ok) throw new Error(observed.reason);
+		expect(observed.item).toEqual({
+			id: result.id,
+			identity: resultContractIdentity(result),
+			kind: result.kind,
+			criterion: result.criterion,
+			attemptId: input.attemptId,
+			state: "reviewable",
+			path: result.path,
+			digest: input.sha256,
+			adoptedAt: 1,
+			contentVersion: expect.stringMatching(/^[a-f0-9]{64}$/u),
+		});
+		const later = await observeExistingArtifact({ ...input, attemptId: "attempt-2", adoptedAt: 2 });
+		if (!later.ok) throw new Error(later.reason);
+		expect(later.item.contentVersion).toBe(observed.item.contentVersion);
+	});
+
+	test("rejects an inexact hash, missing content, unsafe path, symlinks, and a matching hash of a truncated prefix", async () => {
+		const root = await tempRoot("adopt-unsafe");
+		await put(root, "out/ref.txt", "ready");
+		const input = { root, result, attemptId: "attempt-1", sha256: digest("ready"), adoptedAt: 1 };
+		expect((await observeExistingArtifact({ ...input, sha256: digest("no") })).ok).toBe(false);
+		expect((await observeExistingArtifact({ ...input, sha256: `${input.sha256}\n` })).ok).toBe(false);
+		expect((await observeExistingArtifact({ ...input, result: { ...result, contains: "missing" } })).ok).toBe(false);
+		expect((await observeExistingArtifact({ ...input, result: { ...result, path: "out/../out/ref.txt" } })).ok).toBe(false);
+		await fs.symlink("ref.txt", path.join(root, "out/link.txt"));
+		await fs.symlink("out", path.join(root, "alias"), "dir");
+		for (const relative of ["out/link.txt", "alias/ref.txt"]) {
+			expect((await observeExistingArtifact({ ...input, result: { ...result, path: relative } })).ok).toBe(false);
+		}
+		const prefix = "x".repeat(RESULT_EVIDENCE_LIMITS.fileBytes);
+		await put(root, "out/ref.txt", `${prefix}ready`);
+		expect((await observeExistingArtifact({ ...input, sha256: digest(prefix), result: { ...result, contains: "x" } })).ok).toBe(false);
+	});
+
+	test("optional approved checks bind the observation without accepting it", async () => {
+		const root = await tempRoot("adopt-check");
+		await put(root, "out/ref.txt", "ready");
+		const input = { root, result: { ...result, check: "unit" }, attemptId: "attempt-1", sha256: digest("ready"), adoptedAt: 1 };
+		const config: StormConfig = { ...TEAM, requiredChecks: [{ name: "unit", argv: ["true"] }] };
+		const hash = configHash(config);
+		const loaded: ConfigLoad = { status: "ok", path: path.join(root, "config.json"), config, hash, warnings: [] };
+		const approval = approvalRecord(hash, { approvedAt: "2026-01-01T00:00:00.000Z" });
+		const checks = { config: loaded, approval, treeFingerprint: "tree-1" };
+		expect(await observeExistingArtifact(input)).toMatchObject({ ok: true, item: { state: "reviewable" } });
+		const report = reportFor(hash, [{ name: "unit", status: "passed" }]);
+		expect(await observeExistingArtifact({ ...input, checks: { ...checks, report } })).toMatchObject({
+			ok: true, item: { state: "reviewable", check: { name: "unit", status: "passed", configHash: hash, tree: "tree-1" } },
+		});
+		expect((await observeExistingArtifact({ ...input, checks: { ...checks, report, treeFingerprint: "other-tree" } })).ok).toBe(false);
+		const failed = reportFor(hash, [{ name: "unit", status: "failed" }]);
+		expect((await observeExistingArtifact({ ...input, checks: { ...checks, report: failed } })).ok).toBe(false);
+	});
+});
 
 describe("shared change evidence", () => {
 	test("a pre-existing dirty file is not a change; a real edit after the baseline is", async () => {

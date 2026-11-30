@@ -17,6 +17,7 @@ import {
 	type ArtifactEvidenceSource,
 	captureSharedBaseline,
 	evaluateSettledResults,
+	observeExistingArtifact,
 	type ResultEvidenceItem,
 	resultContractIdentity,
 } from "../src/runtime/result-evidence.ts";
@@ -131,6 +132,47 @@ const changeResult = (id: string, file: string): PlanLaneResult => ({
 	criterion: "the accepted line is present",
 	path: file,
 	contains: "accepted line",
+});
+
+describe("adopted shared artifact", () => {
+	const result: PlanLaneResult = { id: "reference", kind: "artifact", criterion: "reference output", path: "out/ref.txt", contains: "ready" };
+
+	test("persists the exact receipt and re-proves current bytes only for a fresh review", async () => {
+		const file = await write("out/ref.txt", "ready");
+		const observed = await observeExistingArtifact({ root, result, attemptId: ATTEMPT, sha256: sha256("ready"), adoptedAt: 1 });
+		if (!observed.ok) throw new Error(observed.reason);
+		const proof = captureCheckpointProof(observed.item);
+		if (proof === undefined) throw new Error("missing checkpoint proof");
+		expect(proof).toEqual({ item: observed.item });
+		const row = forgedRow(result, proof, { state: "reviewable" });
+		const input = { row, result, root, forReview: true as const };
+		expect(await revalidateCheckpointProof(input)).toEqual({ ok: true });
+		expect((await revalidateCheckpointProof({ row, result, root })).ok).toBe(false);
+		expect((await revalidateCheckpointProof({ row: { ...row, state: "accepted" }, result, root })).ok).toBe(false);
+		expect((await revalidateCheckpointProof({ ...input, isolated: true })).ok).toBe(false);
+		expect((await revalidateCheckpointProof({ ...input, row: { ...row, attemptId: "other-attempt" } })).ok).toBe(false);
+		for (const item of [
+			{ ...proof.item, path: "out/other.txt" },
+			{ ...proof.item, adoptedAt: -1 },
+			{ ...proof.item, contentVersion: sha256("forged content version") },
+		]) {
+			expect((await revalidateCheckpointProof({ ...input, row: forgedRow(result, { item }, { state: "reviewable" }) })).ok).toBe(false);
+		}
+		const artifact: ArtifactEvidenceSource = { attemptId: ATTEMPT, path: file };
+		expect(captureCheckpointProof(observed.item, artifact)).toBeUndefined();
+		expect((await revalidateCheckpointProof({ ...input, row: { ...row, proof: { ...proof, artifact } } })).ok).toBe(false);
+
+		await write("out/ref.txt", "ready but changed");
+		expect((await revalidateCheckpointProof(input)).ok).toBe(false);
+		await write("out/ref.txt", "ready");
+		expect(await revalidateCheckpointProof(input)).toEqual({ ok: true });
+		const checkResult = { ...result, check: "unit" };
+		const checked = await observeExistingArtifact({ root, result: checkResult, attemptId: ATTEMPT, sha256: sha256("ready"), adoptedAt: 1 });
+		if (!checked.ok) throw new Error(checked.reason);
+		const checkedRow = storedRow(checkResult, checked.item);
+		const refusal = await revalidateCheckpointProof({ ...input, row: { ...checkedRow, state: "reviewable" }, result: checkResult });
+		expect(refusal).toMatchObject({ ok: false, reason: expect.stringContaining("필수 검사") });
+	});
 });
 
 describe("accepted change", () => {

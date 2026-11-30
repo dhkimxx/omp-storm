@@ -26,9 +26,11 @@ import { constants as fsConstants, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import * as path from "node:path";
+import { MAX_CHECK_NAME_LENGTH } from "../config/schema.ts";
 import { withJosa } from "../josa.ts";
 import { MAX_RESULT_ID, MAX_RESULT_PATH, parseLaneResults } from "../plan/validate.ts";
 import type { ApprovalRecord, ConfigLoad, LaneResultKind, PlanLaneResult, StormConfig } from "../types.ts";
+import { ATTEMPT_REF } from "./attempt-report.ts";
 import { checkGate, type CheckEvidence, type CheckReport, type CheckStatus } from "./checks.ts";
 
 export type { LaneResultKind, PlanLaneResult };
@@ -212,6 +214,8 @@ export interface ResultEvidenceItem {
 	digest?: string;
 	/** The pre-attempt digest when a shared file was observed before and after. */
 	previousDigest?: string;
+	/** When the user attested to an already-present shared artifact, without attributing a write to the attempt. */
+	adoptedAt?: number;
 	/** A declared path existed before the attempt and is absent after it; there is no postimage digest. */
 	absent?: true;
 	/** Present for a pathless change: every declared lane file's before/after fact. */
@@ -421,6 +425,7 @@ export function resultEvidenceDigest(report: Omit<ResultEvidenceReport, "digest"
 				item.check === undefined ? null : [item.check.name, item.check.status, item.check.configHash, item.check.tree],
 				item.citation === undefined ? null : [item.citation.path, item.citation.line ?? null, item.citation.digest ?? null],
 				item.checkDeferred === true ? 1 : null,
+				...(item.adoptedAt === undefined ? [] : [item.adoptedAt]),
 			]),
 		]),
 	);
@@ -898,6 +903,72 @@ async function evaluateChange(
 }
 
 // ── Artifact evidence ───────────────────────────────────────────────────────────────────────
+
+/** Attest to the exact bytes of an already-present plan artifact; a separate review and any approved check still apply. */
+export async function observeExistingArtifact(input: {
+	root: string;
+	result: LaneResult;
+	attemptId: string;
+	sha256: string;
+	adoptedAt: number;
+	signal?: AbortSignal;
+	checks?: ApprovedCheckEvidence;
+}): Promise<{ ok: true; item: ResultEvidenceItem } | { ok: false; reason: string }> {
+	const fail = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
+	const { result, attemptId, sha256: expected, adoptedAt, signal, checks } = input;
+	if (signal?.aborted) return fail("기존 산출물 확인이 취소되었습니다.");
+	if (typeof expected !== "string" || expected.length !== 64 || !DIGEST.test(expected)) return fail("SHA-256은 소문자 16진수 64자리여야 합니다.");
+	if (typeof attemptId !== "string" || !ATTEMPT_REF.test(attemptId) || UNSAFE_LINE.test(attemptId)) return fail("호스트 시도 id가 올바르지 않습니다.");
+	if (!Number.isSafeInteger(adoptedAt) || adoptedAt <= 0) return fail("기존 산출물 확인 시각이 올바르지 않습니다.");
+	if (result?.kind !== "artifact") return fail("선언된 artifact 결과만 기존 산출물로 확인할 수 있습니다.");
+	const { check, ...fileContract } = result;
+	if (check !== undefined && labelProblem(check, MAX_CHECK_NAME_LENGTH, "검사 이름") !== undefined) return fail("검사 이름이 올바르지 않습니다.");
+	// The approved check is a separate controller gate. Parse only the file contract here, without a synthetic config.
+	const parsed = parseLaneResults([fileContract]);
+	const declared = parsed.ok ? parsed.results[0] : undefined;
+	const relative = safeRelativePath(declared?.path, RESULT_EVIDENCE_LIMITS.pathChars);
+	if (declared === undefined || relative === undefined || declared.id !== result.id || declared.criterion !== result.criterion) {
+		return fail("산출물 계약에 안전한 상대 파일 경로가 필요합니다.");
+	}
+	if (typeof input.root !== "string" || input.root === "") return fail("작업 트리 경로가 비어 있습니다.");
+	let state: FileState;
+	try {
+		const root = await fs.realpath(input.root);
+		if (!(await fs.stat(root)).isDirectory()) return fail("작업 트리가 디렉터리가 아닙니다.");
+		const candidate = path.join(root, relative);
+		const parent = path.dirname(candidate);
+		if (!isWithin(root, candidate) || await fs.realpath(parent) !== parent) return fail("산출물 경로가 작업 트리를 벗어나거나 심볼릭 링크를 지납니다.");
+		state = await readRegularFile(candidate, RESULT_EVIDENCE_LIMITS.fileBytes, { remaining: RESULT_EVIDENCE_LIMITS.totalBytes });
+	} catch {
+		return fail("작업 트리에서 선언된 산출물 파일을 읽을 수 없습니다.");
+	}
+	if (signal?.aborted) return fail("기존 산출물 확인이 취소되었습니다.");
+	if (state.kind !== "file") return fail(`산출물을 일반 파일로 읽을 수 없습니다(${unsafeDetail(state) ?? state.kind}).`);
+	if (state.truncated || state.bytes !== state.content.length) return fail("산출물 전체를 읽어 SHA-256을 확인할 수 없습니다.");
+	if (state.digest !== expected) return fail("산출물의 SHA-256이 입력한 값과 다릅니다.");
+	if (declared.contains !== undefined && !fileContentIncludes(state, declared.contains)) return fail("산출물 내용에 요구 문자열이 없습니다.");
+	let checkView: ResultCheckView | undefined;
+	if (check !== undefined && checks !== undefined) {
+		const checked = evaluateCheck(checks, check);
+		if (!checked.ok) return checked;
+		checkView = { name: check, status: checked.evidence.status, configHash: checked.configHash, tree: checked.tree };
+	}
+	const item: ResultEvidenceItem = {
+		id: declared.id,
+		identity: resultContractIdentity(result),
+		kind: "artifact",
+		criterion: declared.criterion,
+		attemptId,
+		state: "reviewable",
+		path: relative,
+		digest: state.digest,
+		adoptedAt,
+		...(checkView === undefined ? {} : { check: checkView }),
+	};
+	const contentVersion = contentVersionOf(item);
+	if (contentVersion === undefined) return fail("산출물의 내용 버전을 확인할 수 없습니다.");
+	return { ok: true, item: { ...item, contentVersion } };
+}
 
 interface PatchSection {
 	added: string[];

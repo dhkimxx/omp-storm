@@ -806,9 +806,9 @@ function detail(value: unknown, max = DETAIL_MAX): string | undefined {
 
 const REVIEW_RECEIPT = /^[0-9a-f]{32}$/u;
 
-/** A reviewable answer's receipt and anchor when both are safe to name; anything else is no scoped review. */
+/** A result's scoped receipt and anchor when both are safe to name. */
 function answerReview(gate: Unverified): { receipt: string; citation: string } | undefined {
-	if (gate.resultKind !== "answer" || gate.resultReview === undefined || gate.result === undefined) return undefined;
+	if ((gate.resultKind !== "answer" && gate.resultKind !== "artifact") || gate.resultReview === undefined || gate.result === undefined) return undefined;
 	const { receipt, citation } = gate.resultReview;
 	if (typeof receipt !== "string" || !REVIEW_RECEIPT.test(receipt)) return undefined;
 	const anchor = detail(citation, 120);
@@ -865,6 +865,7 @@ function resultInstruction(gate: Unverified, reviewer?: string): string {
 			const scoped = answerReview(gate);
 			if (scoped !== undefined) {
 				const reviewer = who === undefined ? "an approved reviewer" : `\`${who}\``;
+				if (gate.resultKind === "artifact") return `Next: have ${reviewer} review the existing ${label} at \`${scoped.citation}\` and scope its final results verdict to receipt \`${scoped.receipt}\`. Do not rerun or change the artifact.`;
 				return `Next: send ${reviewer} the answer ${label} exactly as its producer returned it and its cited source \`${scoped.citation}\` (receipt \`${scoped.receipt}\`); its final yield must add \`results: [{"id": "${target.id ?? ""}", "receipt": "${scoped.receipt}", "citation": "${scoped.citation}", "verdict": "correct" | "incorrect"}]\`. A tree or change verdict does not settle an answer.`;
 			}
 			if (gate.resultKind === "answer") {
@@ -919,7 +920,7 @@ function roundInstruction(gate: Unverified, reviewer?: string): string {
 	}
 }
 
-/** Reviewable answers waiting for a reviewer, the reviewer turns they take and how many reviewers may run at once. */
+/** Scoped submissions waiting for review, their reviewer turns and usable concurrency. */
 export interface AnswerReviewLoad {
 	answers: number;
 	batches: number;
@@ -927,24 +928,23 @@ export interface AnswerReviewLoad {
 }
 
 /**
- * How the director gets every waiting answer reviewed this round. Storm appends the next unsent batch to each approved
- * reviewer task or follow-up itself, so the director only sends the turns: as many as there are batches, never more
- * reviewers at once than the role allows, the rest as new tasks or follow-ups once a reviewer finishes.
+ * The director sends reviewer turns, not evidence text: Storm appends the next unsent batch to each approved
+ * reviewer task or follow-up. Send as many as there are batches, within the approved concurrency.
  */
 function answerBatchInstruction(load: AnswerReviewLoad, reviewer: string | undefined): string {
 	const who = reviewer === undefined ? "the approved reviewer" : `\`${detail(reviewer, 40) ?? reviewer}\``;
-	const answers = `${load.answers} reviewable answer${load.answers === 1 ? "" : "s"}`;
+	const submissions = `${load.answers} reviewable submission${load.answers === 1 ? "" : "s"}`;
 	const tasks = `${load.batches} review task${load.batches === 1 ? "" : "s"}`;
 	const queue =
 		load.batches > load.slots
 			? ` Run at most ${load.slots} at once; send each remaining one as a new task or a follow-up once a reviewer finishes.`
 			: "";
-	return `Next: Storm holds ${answers} waiting for review in ${load.batches} batch${load.batches === 1 ? "" : "es"}. Send ${who} ${tasks} this round, one per batch.${queue} Storm appends the next unsent batch (answers, receipts and anchors) to each ${who} task or follow-up; write a plain review task; pasted answers or receipts are not needed. A tree or change verdict does not settle an answer.`;
+	return `Next: Storm holds ${submissions} waiting for review in ${load.batches} batch${load.batches === 1 ? "" : "es"}. Send ${who} ${tasks} this round, one per batch.${queue} Storm appends the next unsent batch (evidence, receipts and anchors) to each ${who} task or follow-up; write a plain review task; pasted receipts are not needed. A tree or change verdict does not settle a scoped submission.`;
 }
 
-/** Whether the gate's own next action is the scoped review of an answer, which the batch instruction replaces. */
+/** Whether the gate's scoped review action is replaced by the batch instruction. */
 function answerReviewGate(gate: Unverified): boolean {
-	if (gate.cause !== "results" || gate.resultKind !== "answer") return false;
+	if (gate.cause !== "results") return false;
 	const remedy = gate.resultRemedy ?? (gate.resultState === "reviewable" ? "review" : undefined);
 	return remedy === "review" && answerReview(gate) !== undefined;
 }

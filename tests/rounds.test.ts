@@ -1145,7 +1145,7 @@ describe("S3 directed result feedback", () => {
 		const batched = (answers: number, batches: number, slots: number): string =>
 			buildRoundMessage({ runId: "run-3", round: 2, gate, reviewer: "storm-reviewer", answerReviews: { answers, batches, slots } });
 		const queued = batched(9, 3, 2);
-		expect(queued).toContain("9 reviewable answers");
+		expect(queued).toContain("9 reviewable submissions");
 		expect(queued).toContain("3 review tasks");
 		expect(queued).toContain("at most 2 at once");
 		// Storm appends the packets itself: the director is not asked to paste one answer's receipt.

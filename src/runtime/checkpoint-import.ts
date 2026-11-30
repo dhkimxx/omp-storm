@@ -34,13 +34,14 @@ import {
 	type ResultEvidenceItem,
 	type ResultEvidenceLimits,
 	captureSharedBaseline,
+	observeExistingArtifact,
 	resolveResultLimits,
 	resultContractIdentity,
 } from "./result-evidence.ts";
 import { ATTEMPT_ID_MAX_CHARS } from "./attempt-report.ts";
 import { locateResult, projectAcceptedResult } from "./result-location.ts";
 
-/** The bounded proof one accepted row keeps: the S1 item and, for an isolated artifact, its host-bound source. */
+/** The bounded proof one row keeps: the S1 item and, for an isolated artifact, its host-bound source. */
 export interface ResultProof {
 	item: ResultEvidenceItem;
 	artifact?: ArtifactEvidenceSource;
@@ -113,7 +114,17 @@ function isWithin(root: string, candidate: string): boolean {
  */
 function normalizeItem(value: unknown, bounds: Readonly<ResultEvidenceLimits>): ResultEvidenceItem | undefined {
 	if (!isRecord(value)) return undefined;
-	if (value.state !== "accepted" && !(value.state === "reviewable" && value.kind === "change")) return undefined;
+	const adoptedAt = value.adoptedAt;
+	if (adoptedAt !== undefined) {
+		if (typeof adoptedAt !== "number" || !Number.isSafeInteger(adoptedAt) || adoptedAt <= 0) return undefined;
+		if (value.kind !== "artifact" || value.state !== "reviewable" ||
+			value.previousDigest !== undefined || value.artifact !== undefined || value.observations !== undefined ||
+			value.absent !== undefined || value.citation !== undefined || value.checkDeferred !== undefined) {
+			return undefined;
+		}
+	} else if (value.state !== "accepted" && !(value.state === "reviewable" && value.kind === "change")) {
+		return undefined;
+	}
 	if (typeof value.id !== "string" || !RESULT_ID_RE.test(value.id)) return undefined;
 	const identity = digestValue(value.identity);
 	if (identity === undefined) return undefined;
@@ -133,6 +144,7 @@ function normalizeItem(value: unknown, bounds: Readonly<ResultEvidenceLimits>): 
 	if (value.digest !== undefined && digest === undefined) return undefined;
 	const previousDigest = value.previousDigest === undefined ? undefined : digestValue(value.previousDigest);
 	if (value.previousDigest !== undefined && previousDigest === undefined) return undefined;
+	if (adoptedAt !== undefined && (resultPath === undefined || digest === undefined)) return undefined;
 	let absent: true | undefined;
 	if (value.absent !== undefined) {
 		if (value.absent !== true || value.kind !== "change") return undefined;
@@ -196,6 +208,7 @@ function normalizeItem(value: unknown, bounds: Readonly<ResultEvidenceLimits>): 
 		...(resultPath === undefined ? {} : { path: resultPath }),
 		...(digest === undefined ? {} : { digest }),
 		...(previousDigest === undefined ? {} : { previousDigest }),
+		...(adoptedAt === undefined ? {} : { adoptedAt }),
 		...(absent === undefined ? {} : { absent }),
 		...(observations === undefined ? {} : { observations }),
 		contentVersion,
@@ -247,7 +260,7 @@ function selfConsistent(item: ResultEvidenceItem): boolean {
 }
 
 /**
- * The persistent proof of one accepted S1 item, bounded to validated scalars. `artifact` is attached only for an
+ * The persistent proof of an accepted or reviewable S1 item, bounded to validated scalars. `artifact` is attached only for an
  * `artifact` result whose evidence says it was a retained source; a mixed lane's single artifact source is not
  * evidence for a `change` or `answer` row. Returns undefined when no safe proof can be stored, and then the caller
  * imports nothing for that row.
@@ -255,6 +268,7 @@ function selfConsistent(item: ResultEvidenceItem): boolean {
 export function captureCheckpointProof(item: ResultEvidenceItem, artifact?: ArtifactEvidenceSource): ResultProof | undefined {
 	const normalized = normalizeItem(item, resolveResultLimits(undefined));
 	if (normalized === undefined || !selfConsistent(normalized)) return undefined;
+	if (normalized.adoptedAt !== undefined && artifact !== undefined) return undefined;
 	if (normalized.kind !== "artifact" || normalized.artifact === undefined) {
 		// A shared artifact evaluated as an integrated change keeps no retained source; a change/answer never has one.
 		return { item: normalized };
@@ -276,7 +290,7 @@ export interface CheckpointProofInput {
 	artifactsDir?: string;
 	/** The planned lane's mode; an isolated artifact needs a retained host source. */
 	isolated?: boolean;
-	/** Re-prove a change's location only; the caller must still obtain a fresh review. */
+	/** Re-prove a change or adopted artifact only for a fresh review. */
 	forReview?: true;
 }
 
@@ -331,7 +345,7 @@ export function normalizeCheckpointContract(value: unknown): PlanLaneResult | un
  * Whether one accepted stored row still holds now. The record alone accepts nothing: answers are re-read at exactly
  * the saved citation anchor, integrated changes/artifact outputs are re-located in the current parent, and a retained
  * artifact is read only from a non-symlink path physically below this session's artifacts dir. A reviewed change
- * may be located for a fresh judgement, never accepted on an old verdict. Check-backed rows always reopen.
+ * or adopted artifact may be located for a fresh judgment, never accepted on an old verdict. Check-backed rows always reopen.
  */
 export async function revalidateCheckpointProof(input: CheckpointProofInput): Promise<CheckpointProofCheck> {
 	if (!isRecord(input) || !isRecord(input.row) || !isRecord(input.result)) return fail("저장된 결과 근거의 형식이 올바르지 않습니다.");
@@ -340,7 +354,12 @@ export async function revalidateCheckpointProof(input: CheckpointProofInput): Pr
 	if (typeof result.id !== "string" || !RESULT_ID_RE.test(result.id)) return fail("현재 결과 계약의 id가 올바르지 않습니다.");
 	if (typeof result.kind !== "string" || !(KINDS as readonly string[]).includes(result.kind)) return fail("현재 결과 계약의 종류가 올바르지 않습니다.");
 	if (row.id !== result.id) return fail("저장된 결과 근거가 현재 요구와 다른 id입니다.");
-	const reviewing = input.forReview === true && result.kind === "change";
+	const bounds = resolveResultLimits(undefined);
+	const proof = row.proof;
+	if (!isRecord(proof)) return fail("저장된 결과 근거가 없습니다.");
+	const item = normalizeItem(proof.item, bounds);
+	if (item === undefined) return fail("저장된 결과 근거의 형식이 올바르지 않습니다.");
+	const reviewing = input.forReview === true && (result.kind === "change" || item.adoptedAt !== undefined);
 	if (row.state !== "accepted" && !(reviewing && row.state === "reviewable")) return fail("저장된 결과 근거가 수용 상태가 아닙니다.");
 	if (row.origin === "review" && !reviewing) return fail("리뷰로 수용된 결과는 현재 트리에서 새 판정이 필요합니다.");
 	const attemptId = labelValue(row.attemptId);
@@ -355,16 +374,28 @@ export async function revalidateCheckpointProof(input: CheckpointProofInput): Pr
 	if (identity !== resultContractIdentity(result)) return fail("저장된 결과 계약이 현재 요구와 다릅니다.");
 	if (result.check !== undefined) return fail("필수 검사가 걸린 결과는 현재 트리에서 검사 근거를 다시 확인해야 합니다.");
 
-	const bounds = resolveResultLimits(undefined);
-	const proof = row.proof;
-	if (!isRecord(proof)) return fail("저장된 결과 근거가 없습니다.");
-	const item = normalizeItem(proof.item, bounds);
-	if (item === undefined) return fail("저장된 결과 근거의 형식이 올바르지 않습니다.");
 	if (item.state !== "accepted" && !reviewing) return fail("저장된 변경은 새 판정이 필요합니다.");
 	if (item.id !== result.id || item.kind !== result.kind) return fail("저장된 결과 근거가 현재 요구와 다릅니다.");
 	if (item.identity !== identity || item.attemptId !== attemptId) return fail("저장된 결과 근거의 계약이나 시도가 행과 다릅니다.");
 	if (item.contentVersion !== contentVersion) return fail("저장된 결과 근거의 내용 버전이 행과 다릅니다.");
 	if (!selfConsistent(item)) return fail("저장된 결과 근거에 다시 확인할 내용 다이제스트가 없습니다.");
+
+	if (item.adoptedAt !== undefined) {
+		if (!reviewing || input.isolated === true || proof.artifact !== undefined ||
+			item.path !== result.path || item.digest === undefined || item.criterion !== result.criterion) {
+			return fail("기존 공유 산출물 근거는 같은 계약의 새 리뷰에만 사용할 수 있습니다.");
+		}
+		const observed = await observeExistingArtifact({
+			root: input.root,
+			result,
+			attemptId,
+			sha256: item.digest,
+			adoptedAt: item.adoptedAt,
+		});
+		if (!observed.ok) return observed;
+		if (observed.item.contentVersion !== contentVersion) return fail("저장된 산출물의 내용 버전이 현재 파일과 다릅니다.");
+		return { ok: true };
+	}
 
 	let artifact: ArtifactEvidenceSource | undefined;
 	if (proof.artifact !== undefined) {

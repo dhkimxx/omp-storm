@@ -33,7 +33,7 @@ import { noteResumePointer } from "../src/runtime/resume.ts";
 import { readRun } from "../src/runtime/run.ts";
 import type { TreeReading } from "../src/runtime/tree.ts";
 import type { AgentEntry, PlanLaneResult, RunPlan, RunResult } from "../src/types.ts";
-import { fakeSession, until, type FakeSession } from "./fake-session.ts";
+import { fakeSession, SESSION_TEAM, until, type FakeSession } from "./fake-session.ts";
 import { agentEntry, treeOf } from "./fixtures.ts";
 
 const T0 = Date.parse("2026-11-20T09:00:00Z");
@@ -407,6 +407,115 @@ describe("answer receipts through the run", () => {
 	});
 });
 
+describe("existing shared artifact review", () => {
+	const id = "saved-reference";
+	const content = "historical receipt, exact bytes\n";
+	const sha256 = createHash("sha256").update(content).digest("hex");
+	const result: PlanLaneResult = { id, kind: "artifact", path: NOTE, criterion: "contains a complete historical receipt" };
+
+	const intake = async (options: { rounds?: number; extra?: PlanLaneResult; check?: string } = {}) => {
+		const agents: AgentEntry[] = [];
+		const config = options.check === undefined ? SESSION_TEAM : {
+			...SESSION_TEAM, requiredChecks: [{ name: "receipt-check", argv: ["/bin/sh", "-c", options.check] }],
+		};
+		const h = fakeSession({ root, agents, tree, config, now: () => T0 + 10 });
+		await writeFile(path.join(root, NOTE), content);
+		const runId = await h.start({ task: "review the existing reference", rounds: options.rounds ?? 1 });
+		const artifact = options.check === undefined ? result : { ...result, check: "receipt-check" };
+		const results = options.extra === undefined ? [artifact] : [artifact, options.extra];
+		const plan = planFor([{ name: "reference", kind: "code", role: "implementer", results }], { implementer: 1 });
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		expect(await h.controller.adoptSharedArtifact(h.ctx, id, "0".repeat(64))).toMatchObject({ ok: false });
+		expect(row(h, id)?.state).toBe("pending");
+		expect(await h.controller.adoptSharedArtifact(h.ctx, id, sha256)).toMatchObject({ ok: true });
+		expect(row(h, id)).toMatchObject({ state: "reviewable", proof: { item: { digest: sha256 } } });
+		return { h, agents, runId, plan };
+	};
+
+	test("unchanged shared bytes are accepted only after an exact reviewer verdict", async () => {
+		const { h, agents, runId } = await intake();
+		const receipt = receiptFor(h, runId, id);
+		expect(h.controller.takeAnswerReviewBatch()).toContain(`SHA-256 ${sha256}`);
+		agents.push(verdict(h, T0 + 15, true, [scopedEntry(id, receipt, "correct", NOTE)]));
+		await h.turn();
+		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === id))
+			.toMatchObject({ state: "accepted", origin: "review", proof: { item: { digest: sha256 } } });
+	});
+
+	test("the next round queues independent review instead of another producer", async () => {
+		const { h, runId } = await intake({ rounds: 2 });
+		const admission = await h.controller.prepareAttempt({
+			runId, lane: "reference", spawnKey: "reference", parentId: "main", dispatch: "rerun",
+			followUp: false, artifactMode: "shared", startedAt: T0,
+		});
+		expect(admission).toMatchObject({ ok: false, reason: expect.stringContaining("독립 리뷰") });
+		const before = h.sent.length;
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length > before);
+		expect(h.sent.at(-1)).toContain("1 reviewable submission waiting for review");
+		await h.controller.finish("interrupted");
+	});
+
+	test("a same-lane attempt for a different result leaves the pinned artifact waiting for review", async () => {
+		const extra = { id: "new-report", kind: "change", path: REPORT, criterion: "a new report" } satisfies PlanLaneResult;
+		const { h, agents, runId, plan } = await intake({ extra });
+		const receipt = receiptFor(h, runId, id);
+		const spawnKey = await admit(h, plan, agents, "reference");
+		await answerAttempt(h, runId, "reference", spawnKey, "no-change", "", []);
+		expect(row(h, "new-report")?.state).toBe("unmet");
+		expect(row(h, id)?.state).toBe("reviewable");
+		expect(h.controller.takeAnswerReviewBatch()).toContain(receipt);
+		await h.controller.finish("interrupted");
+	});
+
+	test.each([
+		["test -s note.md", "accepted", "passed"],
+		["test -s missing.md", "reviewable", "failed"],
+	] as const)("a correct scoped verdict still needs its approved check (%s)", async (check, state, status) => {
+		const { h, agents, runId } = await intake({ rounds: 3, check });
+		agents.push(verdict(h, T0 + 15, true, [scopedEntry(id, receiptFor(h, runId, id), "correct", NOTE)]));
+		const before = h.sent.length;
+		await h.turn();
+		h.timers.fire();
+		await until(async () => h.sent.length > before || (await readRun(h.sessionDir, runId))?.endedAt !== undefined);
+		const current = h.controller.active() ?? await readRun(h.sessionDir, runId);
+		expect(current?.checks?.find(item => item.name === "receipt-check")?.status).toBe(status);
+		expect(current?.results?.find(item => item.id === id)?.state).toBe(state);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a generic tree verdict does not accept a registered artifact", async () => {
+		const { h, agents, runId } = await intake();
+		agents.push(verdict(h, T0 + 15, true));
+		await h.turn();
+		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === id)?.state).toBe("reviewable");
+	});
+
+	test("a matching receipt cannot accept bytes replaced after intake", async () => {
+		const { h, agents, runId } = await intake();
+		const receipt = receiptFor(h, runId, id);
+		await writeFile(path.join(root, NOTE), "not the reviewed receipt\n");
+		agents.push(verdict(h, T0 + 15, true, [scopedEntry(id, receipt, "correct", NOTE)]));
+		await h.turn();
+		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === id)?.state).toBe("unmet");
+	});
+
+	test("continuation rehashes the same file and issues a new review receipt without another experiment", async () => {
+		const { h, runId: oldRunId } = await intake();
+		const oldReceipt = receiptFor(h, oldRunId, id);
+		const old = await h.controller.finish("interrupted");
+		expect(old?.results?.find(item => item.id === id)?.state).toBe("reviewable");
+		await noteResumePointer(h.sessionDir, { repoId: h.repo.repoId, root: h.repo.root }, old!);
+		const runId = await h.start({ task: "continue the review", resumeOf: oldRunId, rounds: 2 });
+		expect(row(h, id)).toMatchObject({ state: "reviewable", restoredFrom: oldRunId });
+		const fresh = receiptFor(h, runId, id);
+		expect(fresh).not.toBe(oldReceipt);
+		expect(h.controller.takeAnswerReviewBatch()).toContain(fresh);
+		await h.controller.finish("interrupted");
+	});
+});
+
 describe("answer review bound to the current submission", () => {
 	const SUBMITTED = T0 + 10;
 	const ANSWER = "Authentication is turned off in this deployment.";
@@ -656,7 +765,7 @@ describe("answer review batches", () => {
 		h.timers.fire();
 		await until(() => h.sent.length > before);
 		const message = h.sent.at(-1) ?? "";
-		expect(message).toContain(`${ids.length} reviewable answers`);
+		expect(message).toContain(`${ids.length} reviewable submissions`);
 		expect(message).toContain(`${batches.length} review tasks`);
 		expect(receiptsIn(h.controller.takeAnswerReviewBatch()).length).toBe(batches[0]?.length);
 		await h.controller.finish("interrupted");
@@ -671,7 +780,7 @@ describe("answer review batches", () => {
 		await h.turn();
 		h.timers.fire();
 		await until(() => h.sent.length > before);
-		expect(h.sent.at(-1)).toContain(`${ids.length - first.length} reviewable answers`);
+		expect(h.sent.at(-1)).toContain(`${ids.length - first.length} reviewable submissions`);
 		const rest: string[] = [];
 		for (let batch = h.controller.takeAnswerReviewBatch(); batch !== undefined; batch = h.controller.takeAnswerReviewBatch()) rest.push(...receiptsIn(batch));
 		expect(rest).toHaveLength(ids.length - first.length);

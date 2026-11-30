@@ -7,7 +7,7 @@
  * busy. Spawn decisions arrive from any session in the process (children included), so they are collected per run in
  * module scope.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { ApprovalStore } from "../approval/store.ts";
@@ -140,7 +140,7 @@ import {
 	type RoundProgress,
 } from "./rounds.ts";
 import { answerReviewAnchor, answerReviewPacket, answerReviewReceipt, answerReviewVerdict, type AnswerReviewSubject } from "./answer-review.ts";
-import { captureSharedBaseline, evaluateSettledResults, ISOLATED_CHANGE_REASON, resultContractIdentity, verifyAnswerReceipt, type AnswerCitation, type ApprovedCheckEvidence, type ArtifactEvidenceSource, type ResultBaseline, type ResultEvidenceItem } from "./result-evidence.ts";
+import { captureSharedBaseline, evaluateSettledResults, ISOLATED_CHANGE_REASON, observeExistingArtifact, resultContractIdentity, verifyAnswerReceipt, type AnswerCitation, type ApprovedCheckEvidence, type ArtifactEvidenceSource, type ResultBaseline, type ResultEvidenceItem } from "./result-evidence.ts";
 import { locateResult, projectAcceptedResult } from "./result-location.ts";
 import type {
 	AdmissionKey, AdmissionSubject, ConsumedInput, FrozenIntegrationAdmission, IntegrationCandidateId, IntegrationCheck,
@@ -758,7 +758,7 @@ interface AnswerSubject {
 const ANSWER_BATCH_CHARS = 24_000;
 /** Head quoted for an answer whose whole packet would not fit one batch; the reviewer reads the rest at its producer. */
 const ANSWER_EXCERPT_CHARS = 4_000;
-const ANSWER_BATCH_HEAD = "[storm:answer-review] Storm's scoped answer review input (not a verdict). Judge every answer below and add one results entry for each.";
+const ANSWER_BATCH_HEAD = "[storm:answer-review] Storm's scoped result review input (not a verdict). Judge every submission below and add one results entry for each.";
 
 /** One reviewable answer's packet with the receipt that marks it handed out. */
 interface AnswerPacket {
@@ -972,6 +972,21 @@ function integratedStrengthening(previous: RunPlan, next: RunPlan): Set<string> 
  */
 function rowWitness(row: RunResult): string {
 	return JSON.stringify([row.state, row.origin ?? null, row.attemptId ?? null, row.contentVersion ?? null]);
+}
+
+type AdoptedArtifact = ResultEvidenceItem & { kind: "artifact"; adoptedAt: number; path: string; digest: string; contentVersion: string };
+
+function adoptedArtifactOf(row: RunResult | undefined): AdoptedArtifact | undefined {
+	const item = row?.proof?.item;
+	if (row === undefined || item?.kind !== "artifact" || item.adoptedAt === undefined || item.path === undefined || item.digest === undefined ||
+		item.contentVersion === undefined || item.id !== row.id || item.identity !== row.identity || item.attemptId !== row.attemptId ||
+		item.contentVersion !== row.contentVersion) return undefined;
+	return item as AdoptedArtifact;
+}
+
+/** A pinned file that still awaits a verdict or holds one. It does not belong to later producer attempts. */
+function hasAdoptedSubmission(row: RunResult | undefined): boolean {
+	return (row?.state === "reviewable" || row?.state === "accepted") && adoptedArtifactOf(row) !== undefined;
 }
 
 /** One accepted row's usable location: a retained isolated artifact, the current parent, or an answer's own proof. */
@@ -2016,6 +2031,75 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		};
 	}
 
+	/** Direct user operation: attach current bytes to a planned shared artifact, never grant a verdict. */
+	async adoptSharedArtifact(ctx: ExtensionContext, id: string, sha256: string): Promise<{ ok: true; text: string } | { ok: false; reason: string }> {
+		const own = this.#own;
+		const live = this.liveCheck(ctx);
+		if (own === undefined || ctx.agent.kind !== "main" || !live().ok) {
+			return { ok: false, reason: "현재 이 세션에서 진행 중인 Storm 실행이 없습니다." };
+		}
+		this.#syncResults(own);
+		const plan = own.record.plan;
+		const lane = plan?.lanes.find(candidate => candidate.results?.some(result => result.id === id));
+		const result = lane?.results?.find(candidate => candidate.id === id);
+		const row = own.record.results?.find(candidate => candidate.id === id);
+		if (plan === undefined || lane === undefined || result?.kind !== "artifact" || result.path === undefined ||
+			row === undefined || row.scope === "excluded-by-user" || row.identity !== resultContractIdentity(result)) {
+			return { ok: false, reason: "현재 계획에 포함된 경로가 있는 산출물 결과 id를 지정하세요." };
+		}
+		if (lane.job !== undefined || this.#rowIsolated(own, row)) {
+			return { ok: false, reason: "격리 워커나 정형 작업의 산출물 대신 공유 파일을 등록할 수 없습니다." };
+		}
+		if (usableRole(own.config, "reviewer") === undefined) {
+			return { ok: false, reason: "기존 산출물을 판정할 승인된 리뷰어가 필요합니다." };
+		}
+		if (row.state === "accepted") return { ok: false, reason: "이미 수용된 결과는 덮어쓰지 않습니다." };
+		const laneBusy = (): boolean => {
+			if (own.settling.has(lane.name)) return true;
+			for (const attempt of own.attempts.values()) if (attempt.lane === lane.name) return true;
+			return false;
+		};
+		if (laneBusy()) return { ok: false, reason: "이 레인의 실행과 정산이 끝난 뒤 등록하세요." };
+		const before = rowWitness(row);
+		const epoch = own.laneAttempt.get(lane.name);
+		const attemptId = `adopt:${randomUUID()}`;
+		const observed = await observeExistingArtifact({
+			root: own.root, result, attemptId, sha256, adoptedAt: this.deps.now(), signal: own.abort.signal,
+		});
+		if (!observed.ok) return observed;
+		if (lane.dependsOn?.length) {
+			const needed = new Set(lane.dependsOn.map(input => input.lane));
+			const blocked = dependencyBlock(lane, await this.#readLaneReadiness(own, plan, needed));
+			if (blocked !== undefined) return { ok: false, reason: blocked };
+		}
+		const currentRow = own.record.results?.find(candidate => candidate.id === id);
+		if (!live().ok || own.record.plan !== plan || currentRow !== row || currentRow.scope === "excluded-by-user" ||
+			rowWitness(row) !== before || own.laneAttempt.get(lane.name) !== epoch || laneBusy()) {
+			return { ok: false, reason: "확인 중 실행·계획·결과가 바뀌어 등록하지 않았습니다." };
+		}
+		const proof = captureCheckpointProof(observed.item);
+		if (proof === undefined || observed.item.contentVersion === undefined) {
+			return { ok: false, reason: "정확한 산출물 근거를 만들지 못했습니다." };
+		}
+		const consumed = inputSnapshot(plan, lane, own.record.results);
+		row.state = "reviewable";
+		row.origin = "attempt";
+		row.attemptId = attemptId;
+		row.contentVersion = observed.item.contentVersion;
+		row.proof = proof;
+		row.reason = compactResultReason(`기존 ${result.path}의 SHA-256을 확인했습니다. 파일은 바꾸지 않았으며 독립 리뷰가 필요합니다.`);
+		if (consumed.length > 0) row.consumed = consumed;
+		else delete row.consumed;
+		delete row.restoredFrom;
+		delete row.reviewTree;
+		delete row.remedy;
+		delete row.retryRoute;
+		delete row.unblock;
+		this.#invalidateConsumers(own);
+		this.#scheduleFlush(own);
+		return { ok: true, text: `${id}: 기존 산출물을 검토 가능으로 등록했습니다. 독립 리뷰 전에는 수용하지 않습니다.` };
+	}
+
 	/**
 	 * Current facts for the prerequisite edges of a task/follow-up admission. It reads the run's own result ledger and
 	 * re-locates every accepted result at its current source: an isolated artifact only from its verified retained
@@ -2066,7 +2150,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				let retained: LaneResultReadiness["retained"];
 				let retainedReason: string | undefined;
 				let integrated = false;
-				if (state === "accepted" || (state === "reviewable" && row?.restoredFrom !== undefined && result.kind === "change")) {
+				if (state === "accepted" || (state === "reviewable" &&
+					(adoptedArtifactOf(row) !== undefined || (row?.restoredFrom !== undefined && result.kind === "change")))) {
 					// An accepted result is usable only from the location S1 can still prove now: a retained source for an
 					// isolated artifact, the current parent for shared content. A revert or a vanished patch blocks consumers.
 					const location = await this.#acceptedLocation(own, result, isolated, row);
@@ -2157,15 +2242,24 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		isolated: boolean | undefined,
 		row: RunResult | undefined,
 	): Promise<AcceptedLocation> {
+		const adopted = adoptedArtifactOf(row);
 		const restoredSubmission = row?.restoredFrom !== undefined && row.proof !== undefined &&
 			result.kind === "change" && (row.state === "reviewable" || row.origin === "review");
-		if (row === undefined || (row.state !== "accepted" && !restoredSubmission) || row.attemptId === undefined) {
+		if (row === undefined || (row.state !== "accepted" && !restoredSubmission && !(adopted !== undefined && row.state === "reviewable")) || row.attemptId === undefined) {
 			return { ok: false, reason: "수용된 결과가 없습니다." };
 		}
 		// An accepted row whose recorded producer versions changed is no longer proof, even before a later pass writes
 		// the invalidation reason: a consumer must not start from it.
 		if (hasStaleInputs(row, own.record.results ?? [])) {
 			return { ok: false, reason: "선행 결과가 바뀌어 이전 근거를 다시 확인해야 합니다." };
+		}
+		if (adopted !== undefined) {
+			if (isolated === true) return { ok: false, reason: "격리 레인에는 공유 파일 등록 근거를 사용할 수 없습니다." };
+			const requiresCheck = row.state === "accepted" && result.check !== undefined;
+			const checks = requiresCheck ? await this.#approvedCheckEvidence(own) : undefined;
+			if (requiresCheck && checks === undefined) return { ok: false, reason: "현재 작업 트리의 승인된 필수 검사 근거가 없습니다." };
+			const current = await this.#observeAdoptedArtifact(own, result, adopted, checks);
+			return current.ok ? { ok: true, integrated: row.state === "accepted" } : current;
 		}
 		// An isolated change is judged only from the exact current integration receipt. With integration disabled the
 		// 0.29.0 refusal stands; with it enabled, a missing or drifted receipt is a named location failure, never credit
@@ -2277,14 +2371,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			return { ok: false, reason: "사용자가 범위에서 제외한 결과의 레인입니다. 다시 계획하거나 스폰하지 말고 남은 계획을 진행하세요." };
 		}
 		if (lane?.results === undefined || lane.results.length === 0) return { ok: true };
-		if (own.restoredLanes.has(lane.name)) {
+		const registered = (result: PlanLaneResult): boolean => hasAdoptedSubmission(own.record.results?.find(row => row.id === result.id));
+		if (own.restoredLanes.has(lane.name) || lane.results.some(registered)) {
 			await this.#revokeUnlocatedAccepted(own, true);
 			if (this.#own !== own || own.record.plan?.lanes.find(candidate => candidate.name === input.lane) !== lane) {
-				return { ok: false, reason: "체크포인트 확인 중 실행 또는 계획이 바뀌었습니다." };
+				return { ok: false, reason: "보존 결과를 확인하는 중 실행 또는 계획이 바뀌었습니다." };
 			}
-			if (lane.results.every(result => own.record.results?.some(row => row.id === result.id &&
-				(row.state === "accepted" || (row.state === "reviewable" && row.restoredFrom !== undefined))))) {
-				return { ok: false, reason: "[storm:checkpoint-kept] 결과를 현재 근거로 복원했습니다. 남은 레인 또는 새 리뷰를 진행하세요." };
+			if (this.#hasKeptLaneResults(own, lane)) {
+				return { ok: false, reason: "[storm:checkpoint-kept] 보존된 결과가 이미 있습니다. 남은 레인 또는 독립 리뷰를 진행하세요." };
 			}
 		}
 		// The same dispatch is prepared once; a repeated call keeps the first, honest before state.
@@ -2299,9 +2393,10 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (exhausted) {
 			return { ok: false, reason: "호스트 재시도·대체 경로가 소진된 같은 레인/경로입니다. 이 레인을 다시 스폰하지 말고, 필수 결과를 다른 승인된 역할·파일·목표의 레인으로 이관하거나 조건을 바꾼 뒤 계획을 다시 내세요." };
 		}
+		const results = lane.results.some(registered) ? lane.results.filter(result => !registered(result)) : lane.results;
 		const capture = await captureSharedBaseline({
 			lane: lane.name,
-			results: lane.results,
+			results,
 			root: own.root,
 			config: own.config,
 			...(lane.files === undefined ? {} : { laneFiles: lane.files }),
@@ -2317,6 +2412,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		}
 		if (own.record.plan?.lanes.find(candidate => candidate.name === input.lane) !== lane) {
 			return { ok: false, reason: "기준선을 만드는 동안 계획이 바뀌어 작업을 시작하지 않았습니다. 새 계획 아래에서 다시 스폰하세요." };
+		}
+		if (results.some(registered)) {
+			return { ok: false, reason: "기준선을 만드는 동안 기존 결과가 등록되었습니다. 등록한 파일은 리뷰에 두고 남은 결과만 진행하세요." };
 		}
 		const retry = own.retry;
 		let retryTaken: RetryTaken | undefined;
@@ -2346,7 +2444,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			epoch,
 			route,
 			artifactMode: input.artifactMode,
-			results: lane.results,
+			results,
 			...(lane.isolationReason !== undefined || own.config.isolation === "isolated" ? { isolated: true as const } : {}),
 			...(consumed.length === 0 ? {} : { consumed }),
 			declaredInputs: declared,
@@ -2584,7 +2682,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	#unstartedLanes(own: OwnRun, plan: RunPlan): PlanLane[] {
 		const rows = own.record.results ?? [];
 		return plan.lanes.filter(candidate => {
-			if (own.restoredLanes.has(candidate.name) || own.lanes.agentForLane(candidate.name) !== undefined) return false;
+			if (this.#hasKeptLaneResults(own, candidate) || own.lanes.agentForLane(candidate.name) !== undefined) return false;
 			if ([...own.attempts.values()].some(prepared => prepared.lane === candidate.name) || own.settled.has(candidate.name)) return false;
 			if (candidate.job !== undefined && own.record.jobs?.some(job => job.lane === candidate.name)) return false;
 			const results = candidate.results ?? [];
@@ -2900,7 +2998,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				const old = oldRows.get(result.id);
 				const identical = old != null && old.lane === lane.name && old.identity === row.identity;
 				const consumed = identical ? previousInputs(old) : false;
-				const forReview = result.kind === "change" && (old?.state === "reviewable" || old?.origin === "review");
+				const adopted = adoptedArtifactOf(old);
+				const forReview = adopted !== undefined || (result.kind === "change" && (old?.state === "reviewable" || old?.origin === "review"));
 				// A reviewable or review-accepted answer cannot be rebound here: its verdict scoped a receipt of the previous
 				// run, and the verbatim answer a new review would need was never persisted. It reopens to its producer
 				// (the lane stays outside `restoredLanes` and reruns) instead of waiting on a review nobody can bind.
@@ -3132,16 +3231,57 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				};
 	}
 
+	#adoptedReviewSubject(own: OwnRun, row: RunResult): (AnswerReviewSubject & { receipt: string; item: AdoptedArtifact }) | undefined {
+		const item = adoptedArtifactOf(row);
+		const result = this.#plannedResult(own, row.id);
+		if (row.state !== "reviewable" || item === undefined || result?.kind !== "artifact" ||
+			this.#rowIsolated(own, row) || resultContractIdentity(result) !== item.identity) return undefined;
+		const scoped: AnswerReviewSubject = {
+			runId: own.record.runId, resultId: row.id, attemptId: item.attemptId, contentVersion: item.contentVersion,
+			citation: { path: item.path }, seenAt: Math.max(item.adoptedAt, Date.parse(own.record.startedAt)),
+		};
+		const receipt = answerReviewReceipt(scoped);
+		return receipt === undefined ? undefined : { ...scoped, receipt, item };
+	}
+
+	/** Re-read the exact registered artifact under the current contract, not a reviewer's statement about it. */
+	async #observeAdoptedArtifact(own: OwnRun, result: PlanLaneResult, item: AdoptedArtifact, checks?: ApprovedCheckEvidence) {
+		if (result.kind !== "artifact" || result.path !== item.path || resultContractIdentity(result) !== item.identity) {
+			return { ok: false as const, reason: "등록된 산출물이 현재 결과 계약과 다릅니다." };
+		}
+		const current = await observeExistingArtifact({
+			root: own.root, result, attemptId: item.attemptId, sha256: item.digest, adoptedAt: item.adoptedAt,
+			...(checks === undefined ? {} : { checks }),
+		});
+		if (current.ok && current.item.contentVersion !== item.contentVersion) {
+			return { ok: false as const, reason: "등록된 산출물의 내용 버전이 달라졌습니다." };
+		}
+		return current;
+	}
+
 	/**
-	 * The packets of every reviewable answer this run can bind a verdict to and has not handed out yet, in row order.
-	 * Each quotes the answer exactly as submitted and names its receipt and anchor; an answer whose whole packet would
-	 * not fit one batch is quoted as its head with its producer's output handle, under the receipt of the whole text.
+	 * Exact review packets not yet handed out, in result order. Answers quote the original; registered artifacts
+	 * name their pinned file. A long answer is quoted as its head with its producer's output handle.
 	 */
 	#pendingAnswerPackets(own: OwnRun): AnswerPacket[] {
 		const rows = own.record.results ?? [];
 		const packets: AnswerPacket[] = [];
 		for (const row of rows) {
 			if (row.scope === "excluded-by-user" || hasStaleInputs(row, rows)) continue;
+			const adopted = this.#adoptedReviewSubject(own, row);
+			if (adopted !== undefined) {
+				if (own.answerHandout?.has(adopted.receipt) === true) continue;
+				const { item, receipt } = adopted;
+				const scope = JSON.stringify({ id: row.id, receipt, citation: item.path });
+				packets.push({ receipt, packet: [
+					`Preserved artifact review for result ${JSON.stringify(row.id)} (receipt ${receipt}).`,
+					`Criterion: ${item.criterion}`,
+					`Read the declared artifact at ${JSON.stringify(item.path)} (SHA-256 ${item.digest}). It is existing evidence, not a new experiment or edit. Judge whether its contents satisfy the criterion; do not treat the hash or existence as proof of it.`,
+					...(row.consumed?.length ? ["Verify the artifact's recorded provenance against this lane's declared prerequisites; registration alone proves nothing about how it was produced."] : []),
+					`In your final yield add a results entry with these exact fields: ${scope}; set its verdict to either "correct" or "incorrect".`,
+				].join("\n") });
+				continue;
+			}
 			const subject = this.#answerReviewSubject(own, row);
 			if (subject === undefined || own.answerHandout?.has(subject.receipt) === true) continue;
 			const criterion = (this.#plannedResult(own, row.id) ?? row.contract)?.criterion ?? row.id;
@@ -3158,7 +3298,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		return packets;
 	}
 
-	/** How many reviewable answers still wait for a reviewer and how many reviewer tasks or follow-ups they need. */
+	/** How many scoped submissions still wait for review and how many reviewer turns they need. */
 	#answerReviewLoad(own: OwnRun): { answers: number; batches: number } {
 		const packets = this.#pendingAnswerPackets(own);
 		return { answers: packets.length, batches: answerBatches(packets).length };
@@ -3409,7 +3549,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	/** Approved check evidence for the exact tree Storm reads now; absent is missing proof, never a pass. */
 	async #approvedCheckEvidence(own: OwnRun): Promise<ApprovedCheckEvidence | undefined> {
 		const now = await this.#treeAt(own.root, own.base);
-		if (now === undefined) return undefined;
+		if (now === undefined || now.state.incomplete) return undefined;
 		const fingerprint = treeFingerprint(now.state);
 		const report = own.checks.get(fingerprint);
 		if (report === undefined || report === "skipped") return undefined;
@@ -3813,6 +3953,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		);
 	}
 
+	/** Registered artifacts can need a required check without a producer attempt to defer it. */
+	#hasAdoptionCheck(own: OwnRun): boolean {
+		return own.record.results?.some(row => row.state === "reviewable" && adoptedArtifactOf(row) !== undefined && row.contract?.check !== undefined && row.scope !== "excluded-by-user") === true;
+	}
+
 	/** Re-runs a check-bearing lane once the approved check report for the current tree exists. */
 	async #refreshCheckedResults(own: OwnRun): Promise<void> {
 		for (const [lane, settled] of [...own.settled]) {
@@ -3863,6 +4008,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			// An answer is never bound to, settled by or reopened from a tree: its verdict scopes its exact submission
 			// (`#refreshAnswerReviews`) and its cited bytes are re-read by `#revokeUnlocatedAccepted`.
 			if ((planned ?? row.contract)?.kind === "answer") continue;
+			if (adoptedArtifactOf(row) !== undefined) continue; // Its verdict scopes bytes, not the Git tree.
 			// Row 2: an isolated change never becomes review-accepted on parent-tree bytes. Once its exact write has a
 			// current receipt it is in the parent for the reviewer, and `#acceptedLocation` rechecks that receipt.
 			if ((planned ?? row.contract)?.kind === "change" && this.#rowIsolated(own, row) &&
@@ -3910,32 +4056,44 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/**
-	 * Settles a reviewable answer only with the approved reviewer's final verdict that explicitly scopes it: an entry
-	 * naming this result id with the receipt Storm issued for this exact run, attempt and content version (answer digest
-	 * plus anchor path, line and bytes) and this anchor, given after this run first held the submission
-	 * (`answerReviewVerdict`). A generic change/tree verdict, another answer's entry, an outdated receipt or an older
-	 * verdict settles nothing. The anchor bytes are re-read immediately before a verdict applies; a moved source is the
-	 * revocation pass's to reopen. No `reviewTree` is recorded: a later tree move does not reopen an answer, a changed
-	 * cited source does.
+	 * Settles a scoped answer or registered artifact only with the approved reviewer's final verdict for its exact
+	 * run, attempt, content version and anchor. An unscoped, stale or older verdict settles nothing. Before applying
+	 * it Storm re-reads the receipt's bytes; a later move of those bytes reopens the result, not a generic tree diff.
 	 */
 	async #refreshAnswerReviews(own: OwnRun, agents: readonly AgentEntry[]): Promise<boolean> {
 		const rows = own.record.results ?? [];
-		const subjects = own.answerSubjects;
-		if (rows.length === 0 || subjects === undefined || subjects.size === 0) return false;
+		if (rows.length === 0) return false;
 		let changed = false;
 		for (const row of rows) {
 			if (row.state !== "reviewable" || row.scope === "excluded-by-user") continue;
 			if (hasStaleInputs(row, rows)) continue;
-			const subject = this.#answerReviewSubject(own, row);
+			const adopted = this.#adoptedReviewSubject(own, row);
+			const subject = adopted ?? this.#answerReviewSubject(own, row);
 			if (subject === undefined) continue;
 			const verdict = answerReviewVerdict(agents, own.config, subject);
 			if (verdict.state === "none") continue;
-			const item = subjects.get(row.id)?.item;
-			if (item === undefined) continue;
-			const check = await verifyAnswerReceipt({ root: own.root, receipt: item, expectedVersion: subject.contentVersion });
+			const witness = rowWitness(row);
+			let approvedProof: RunResult["proof"];
+			if (adopted !== undefined) {
+				const result = this.#plannedResult(own, row.id);
+				if (result === undefined) continue;
+				const checks = result.check === undefined || verdict.state === "incorrect" ? undefined : await this.#approvedCheckEvidence(own);
+				if (result.check !== undefined && verdict.state === "correct" && checks === undefined) continue;
+				const current = await this.#observeAdoptedArtifact(own, result, adopted.item, checks);
+				if (!current.ok) continue;
+				if (verdict.state === "correct") {
+					// This proof describes the file submitted for review; the ledger row holds the verdict.
+					approvedProof = captureCheckpointProof(current.item);
+					if (approvedProof === undefined) continue;
+				}
+			} else {
+				const item = own.answerSubjects?.get(row.id)?.item;
+				if (item === undefined || !(await verifyAnswerReceipt({ root: own.root, receipt: item, expectedVersion: subject.contentVersion })).ok) continue;
+			}
 			if (this.#own !== own) return changed;
-			// The row may have moved during the read; a moved anchor is the revocation pass's to reopen, never judged here.
-			if (!check.ok || row.state !== "reviewable" || row.attemptId !== subject.attemptId || row.contentVersion !== subject.contentVersion) continue;
+			// Neither a replaced result, a changed plan nor changed prerequisites may borrow this verdict.
+			if (rowWitness(row) !== witness || !own.record.results?.includes(row) || hasStaleInputs(row, own.record.results) ||
+				(adopted !== undefined && this.#adoptedReviewSubject(own, row)?.receipt !== subject.receipt)) continue;
 			row.origin = "review";
 			delete row.reviewTree;
 			delete row.remedy;
@@ -3943,10 +4101,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			delete row.unblock;
 			if (verdict.state === "correct") {
 				row.state = "accepted";
+				if (approvedProof !== undefined) row.proof = approvedProof;
 				delete row.reason;
 			} else {
 				row.state = "unmet";
-				row.reason = compactResultReason("독립 리뷰가 이 답변을 incorrect로 판정했습니다.");
+				row.reason = compactResultReason(adopted === undefined ? "독립 리뷰가 이 답변을 incorrect로 판정했습니다." : "독립 리뷰가 이 보존 산출물을 incorrect로 판정했습니다.");
 			}
 			changed = true;
 		}
@@ -4821,7 +4980,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#coverage(own, undefined, planLanes),
 			{ directorEdit: own.directorEdit === true },
 		);
-		return gate.state === "unverified" && gate.cause === "coverage";
+		return gate.state === "unverified" && (gate.cause === "coverage" || (gate.cause !== "lanes" && this.#hasAdoptionCheck(own)));
 	}
 
 	/** Whether `own` is still what the decision was taken from: this session's run, the same round, and not already ending. */
@@ -4848,7 +5007,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// starts only when the gate is otherwise check-ready; a deferred row is exactly that case, and leaving it as
 		// `results` would stop the runner from ever supplying the evidence the row waits for.
 		const checkable =
-			this.#hasDeferredCheck(own) && baseGate.state === "unverified" && baseGate.cause !== "lanes"
+			(this.#hasAdoptionCheck(own) || this.#hasDeferredCheck(own)) && baseGate.state === "unverified" && baseGate.cause !== "lanes"
 				? ({ ...baseGate, cause: "coverage" } as Gate)
 				: baseGate;
 		if (allowChecks && !aborted) now = await this.#maybeRunChecks(own, checkable, now, planLanes);
@@ -4882,6 +5041,21 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		return { decision, tree: now };
 	}
 
+	/** A producer need not run again when every result is already held by a validated checkpoint or registration. */
+	#hasKeptLaneResults(own: OwnRun, lane: PlanLane): boolean {
+		const rows = own.record.results;
+		if (!lane.results?.length || rows === undefined) return false;
+		const restored = own.restoredLanes.has(lane.name);
+		let hasRegistration = false;
+		for (const result of lane.results) {
+			const row = rows.find(candidate => candidate.id === result.id);
+			const registered = hasAdoptedSubmission(row);
+			hasRegistration ||= registered;
+			if (row?.state !== "accepted" && !(row?.state === "reviewable" && (registered || row.restoredFrom !== undefined))) return false;
+		}
+		return restored || hasRegistration;
+	}
+
 	/** Plan lanes as coverage evidence: a settled worker is not done while a declared row is pending or unmet. */
 	#planLanes(own: OwnRun, agents: readonly AgentEntry[]): CoverageLane[] | undefined {
 		const plan = own.record.plan;
@@ -4890,9 +5064,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		for (const lane of plan.lanes) {
 			if (lane.job !== undefined && own.record.jobs?.some(job => job.name === lane.job && job.lane === lane.name && job.status === "passed" &&
 				(own.restoredLanes.has(lane.name) || job.attemptId?.startsWith(`job:${own.record.runId}:`)))) remaining.delete(lane.name);
-			if (own.restoredLanes.has(lane.name) && lane.results?.length &&
-				lane.results.every(result => own.record.results?.some(row => row.id === result.id &&
-					(row.state === "accepted" || (row.state === "reviewable" && row.restoredFrom !== undefined))))) remaining.delete(lane.name);
+			if (this.#hasKeptLaneResults(own, lane)) remaining.delete(lane.name);
 		}
 		for (const row of own.record.results ?? []) {
 			if (row.scope === "excluded-by-user") continue;
@@ -5063,9 +5235,10 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			// A requirement whose lane left the plan is still owed, but nothing in the team can run or review it. Name
 			// the one action that can clear it instead of the old lane's work or a review the planned tree cannot bind.
 			const orphan = row.state !== "accepted" && row.lane === undefined && result === undefined;
-			// A reviewable answer names the receipt and anchor of its exact submission. Without them no verdict can be
-			// bound, and the round sends it back to its producer instead of to a review that could never settle it.
-			const answerReview = row.state === "reviewable" && !orphan && result?.kind === "answer" ? this.#answerReviewSubject(own, row) : undefined;
+			// A scoped submission needs the exact receipt and anchor, not a generic whole-tree verdict.
+			const answerReview = !orphan && row.state === "reviewable"
+				? this.#adoptedReviewSubject(own, row) ?? this.#answerReviewSubject(own, row)
+				: undefined;
 			out.push({
 				id: row.id,
 				state: row.state,
@@ -5080,7 +5253,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 						? blockedBy === undefined ? {} : { remedy: "producer" as const }
 						: { remedy: row.remedy }),
 				...(row.unblock === undefined ? {} : { unblock: row.unblock }),
-				...(row.state === "reviewable" && (orphan || (result !== undefined && result.kind !== "change" && result.kind !== "answer"))
+				...(row.state === "reviewable" && (orphan || (answerReview === undefined && result !== undefined && result.kind !== "change" && result.kind !== "answer"))
 					? { judgeable: false }
 					: {}),
 				...(answerReview === undefined ? {} : { review: { receipt: answerReview.receipt, citation: answerReviewAnchor(answerReview.citation) } }),
@@ -5678,14 +5851,15 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			// An answer's receipt is always re-read (live, restored or review-accepted): its only location is the cited
 			// bytes, and a source edited or deleted after acceptance must reopen it and what consumed its version.
 			const answer = planned?.kind === "answer";
-			if (restoredOnly && row.restoredFrom === undefined && !answer) continue;
-			if (row.state !== "accepted" && !(row.state === "reviewable" && (row.restoredFrom !== undefined || answer))) continue;
+			const adopted = adoptedArtifactOf(row) !== undefined;
+			if (restoredOnly && row.restoredFrom === undefined && !answer && !adopted) continue;
+			if (row.state !== "accepted" && !(row.state === "reviewable" && (row.restoredFrom !== undefined || answer || adopted))) continue;
 			// A legacy row that never recorded its contract is not reconstructed from plan text; there is no safe
 			// historical source to re-locate it against and no new evidence is invented here.
 			if (planned === undefined) continue;
 			// A review-accepted answer is bound to its submission and cited bytes, never to a tree: it goes straight to
 			// the receipt re-read below.
-			if (row.origin === "review" && !answer) {
+			if (row.origin === "review" && !answer && !adopted) {
 				const reviewed = rowWitness(row);
 				const tree = await currentTree();
 				// A settlement or review during the read may have replaced what this row stood on; that newer judgment
