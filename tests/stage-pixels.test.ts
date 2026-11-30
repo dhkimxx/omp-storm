@@ -195,7 +195,7 @@ describe("the image channel", () => {
 });
 
 describe("the painter's rows", () => {
-	test("placement rows step over the picture and toggle on odd frames; text rows are padded; the phrase row closes the stage", () => {
+	test("placement rows step over the picture, toggle on odd frames and keep counts or graph text below it", () => {
 		const placement = "\x1b_Ga=p,i=1\x1b\\";
 		const rows = joinStageRows({ rows: [placement, "abc"], columns: 10 }, 10, 3, "phrase....", ["g0", "g1", "g2", "g3"], 2, row => (row.includes("\x1b_G") ? 0 : visibleWidth(row)), true);
 		expect(rows).toHaveLength(4);
@@ -207,6 +207,8 @@ describe("the painter's rows", () => {
 		expect(rows[3]).toBe("phrase.... g3");
 		const even = joinStageRows({ rows: [placement], columns: 10 }, 10, 1, "p", [], 2, () => 0, false);
 		expect(even[0]).toBe(`\x1b[10X${placement}\x1b[10C   `);
+		const sparse = joinStageRows({ rows: [placement], columns: 10 }, 10, 1, " ".repeat(10), ["g0"], 2, () => 0, false);
+		expect(sparse).toEqual([`\x1b[10X${placement}\x1b[10C g0`]);
 	});
 
 	test("a picture narrower than the stage leaves no cell beside it unwritten, and one that covers nothing is all spaces", () => {

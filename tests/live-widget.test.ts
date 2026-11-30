@@ -1070,7 +1070,7 @@ describe("the live run widget in lane mode", () => {
 		fits.live.clear();
 	});
 
-	test("the view is as tall as its plan (at least the stage's five rows): a lane more or fewer is a row more or fewer, with nothing blank under it", () => {
+	test("the view keeps pending counts and the lane rows that fit, with nothing blank under it", () => {
 		const lane = laneSetup({ rows: 50 });
 		const heights: number[] = [];
 		for (const count of [1, 3, 8, 2, 5]) {
@@ -1082,7 +1082,7 @@ describe("the live run widget in lane mode", () => {
 			// What the context panel subtracts from its budget is what the host really gives this widget.
 			expect(liveWidgetRows()).toBe(drawn.length);
 		}
-		// At 120 columns the stage stands left of the graph: the picture is never shorter than its five rows.
+		// Even the smallest plan in this fixture has pending lanes to count below or beside the picture.
 		expect(heights).toEqual([6, 6, 10, 6, 7]);
 		lane.live.clear();
 		expect(liveWidgetRows()).toBe(0);

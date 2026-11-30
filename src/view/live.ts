@@ -1079,9 +1079,8 @@ class LiveRunWidget {
 	}
 
 	/**
-	 * The lane view with the stage as an image: the picture rows (placements step the cursor over the picture), the
-	 * phrase row, and the graph beside them. Undefined when there is no stage or the host shows no picture: the caller
-	 * draws T2 then.
+	 * The picture rows (placements step the cursor over the picture), an optional counts row, and the graph beside
+	 * them. Without an image the caller draws T2.
 	 *
 	 * Image rows that measure 0 cells (direct placements, iTerm2, SIXEL: everything but kitty's placeholder cells) are
 	 * laid out one column short of the terminal: the host ends such a row with an erase that clears the cell the cursor

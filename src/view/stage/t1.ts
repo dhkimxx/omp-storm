@@ -173,8 +173,8 @@ export interface StageImageRows { rows: readonly string[]; columns: number }
 /**
  * The view's rows: each stage image row, then the graph's row beside it. Direct placements erase the old text in
  * their box before drawing, then step the cursor over the picture (spaces afterward would erase the pixels).
- * The gap column and any stage cell the picture does not cover are written as spaces. The phrase row and any row
- * the picture does not reach are text.
+ * The gap column and uncovered stage cells are written as spaces. The counts row is text, omitted when both sides
+ * of it would be blank.
  *
  * The host's writer measures a placement row without the cells the cursor stepped over and ends it with an erase to
  * the end of the line, which clears the cell the cursor rests on: the caller lays such rows out one column short of
@@ -194,12 +194,8 @@ export function joinStageRows(
 	const covered = Math.min(stageCols, Math.max(0, Math.floor(image.columns)));
 	const erase = covered > 0 ? `\x1b[${covered}X` : "";
 	const out: string[] = [];
-	for (let i = 0; i < pictureRows + 1; i++) {
+	for (let i = 0; i < pictureRows; i++) {
 		const right = graph[i] ?? blank;
-		if (i === pictureRows) {
-			out.push(`${phrase} ${right}`);
-			continue;
-		}
 		const cell = image.rows[i];
 		if (cell === undefined) {
 			out.push(`${" ".repeat(stageCols + 1)}${right}`);
@@ -227,5 +223,7 @@ export function joinStageRows(
 		const skip = covered > 0 ? `\x1b[${covered}C` : "";
 		out.push(`${draw}${mark}${skip}${" ".repeat(stageCols + 1 - covered)}${right}`);
 	}
+	const footer = graph[pictureRows];
+	if (footer !== undefined || phrase.trim() !== "") out.push(`${phrase} ${footer ?? blank}`);
 	return out;
 }

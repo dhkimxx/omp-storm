@@ -148,11 +148,11 @@ function trunkFrames(text: string): Set<string> {
 	return new Set(text.split("\n").map(row => row.trimEnd()).filter(isTrunkRow));
 }
 /**
- * The rows the lane view draws for `laneCount` lanes on a `columns` by `rows` terminal: the status row, the trunk and
- * a row per lane, at least the stage's five rows when the stage stands beside the graph, never past the cap.
+ * The status row, trunk and lane rows, within the cap. A stage contributes at least four picture rows; its counts
+ * add a row only if they cannot share the last row of the graph.
  */
-const laneViewRows = (columns: number, rows: number, laneCount: number): number =>
-	Math.min(laneHeight(rows), Math.max(2 + laneCount, stageColumns(columns) > 0 ? 1 + STAGE_MIN_ROWS : 0));
+const laneViewRows = (columns: number, rows: number, laneCount: number, counts = false): number =>
+	Math.min(laneHeight(rows), Math.max(2 + laneCount, stageColumns(columns) > 0 ? STAGE_MIN_ROWS + Number(counts) : 0));
 /** The states a lane's row showed, in order of appearance, without consecutive repeats. */
 function laneSequence(text: string, lane: string): LaneState[] {
 	const sequence: LaneState[] = [];
@@ -1299,8 +1299,8 @@ async function main(): Promise<void> {
 		async () => {
 			const [origin, api, ui] = ["origin", "api-verify", "ui-preview"] as const;
 			const view = { columns: 120, rows: 36 };
-			// The status row, the trunk and one row per lane (three lanes, well under the cap), at least the stage's rows.
-			const drawn = laneViewRows(view.columns, view.rows, 3);
+			// The unstarted lane gives the stage counts to show even below this short graph.
+			const drawn = laneViewRows(view.columns, view.rows, 3, true);
 			const answerResult = (id: string, criterion: string): Record<string, unknown> => ({ id, kind: "answer", criterion, path: FACT_FILE, contains: FACT_LINE });
 			const retryRelease = "release-lane-view-retry";
 			const steps: Step[] = [
@@ -1512,9 +1512,10 @@ async function main(): Promise<void> {
 				const named = (name: string): string => `${columns}x${rows}, ${laneCount} lanes: ${name}`;
 				// Lane names are unique per call: a worker name from an earlier run of this session may not be reused.
 				const names = Array.from({ length: laneCount }, (_, at) => `fit${columns}-${at + 1}`);
+				const workers = names.slice(0, 2);
 				const steps: Step[] = [
 					{ storm: { action: "plan", plan: { lanes: names.map(name => ({ name, kind: "explore", role: "explorer", results: [answerResult(`${name}-r`)] })) } } },
-					{ tasks: names.slice(0, 2).map(name => ({ name, agent: "storm-explorer", task: `Report ${name} from source`, say: `E2E-CHILD-DELAY 8000 ${readProbe}` })) },
+					{ tasks: workers.map(name => ({ name, agent: "storm-explorer", task: `Report ${name} from source`, say: `E2E-CHILD-DELAY 8000 ${readProbe}` })) },
 					{ wait: true },
 				];
 				const tui = new Tui(env, { model: "fake/general-b", flags: ["--motion", "full"], resume: owned.id, sessionDir: owned.dir, columns, rows });
@@ -1523,11 +1524,12 @@ async function main(): Promise<void> {
 					await tui.shows("Storm lane view fit fixture transcript.");
 					const files = new StormFiles(env, owned.id);
 					const before = files.runIds();
-					const started = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
+					await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
 					await until(() => files.runs().find(candidate => !before.has(candidate.runId) && candidate.status === "running" && candidate.plan?.lanes.length === laneCount), 60_000, named("the run to be bound"));
-					await tui.seen(started, text => (laneSequence(text, names[0]!).length > 0 ? true : undefined), named("the first lane's row"), 30_000);
-					await Bun.sleep(1_000);
-					const screen = await until(() => liveScreen(tui), 20_000, named("the live widget on the screen"));
+					const screen = await until(
+						() => workers.every(name => shownState(tui, name) === "running") ? liveScreen(tui) : undefined,
+						30_000, named("both worker rows showing active work"),
+					);
 					const cap = laneHeight(rows);
 					const expected = laneViewRows(columns, rows, laneCount);
 					check(named(`the view is ${expected} rows: its own size, never past the cap of ${cap}`), screen.lanes && screen.rows.length === expected, `${screen.rows.length} rows\n${screen.rows.join("\n")}`);

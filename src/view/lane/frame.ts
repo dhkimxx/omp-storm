@@ -102,7 +102,7 @@ export function stageColumns(cols: number): number {
 export interface LaneViewParts {
 	stageCols: number;
 	graphCols: number;
-	/** The view's rows: picture rows plus room for stage counts without changing its height. */
+	/** Space for the picture and its counts; the last row is omitted if neither side has content for it. */
 	rows: number;
 	graph: readonly string[];
 }
@@ -135,10 +135,9 @@ export function laneViewParts(snapshot: LaneSnapshot, cols: number, t: number, o
 }
 
 /**
- * The whole lane view: the stage on the left, one blank column, the lane graph on the right, row by row. While the stage
- * is there the view is at least `STAGE_MIN_ROWS` tall (within `maxRows`); its height still follows the graph's rows, so
- * it changes only when a lane comes or goes. Too narrow or too short for a stage: the graph alone, as `laneFrame`.
- * `stage` chooses block cells (T2) or braille (T3); the image tier (T1) composes `laneViewParts` itself.
+ * The whole lane view: the stage on the left, one blank column, the lane graph on the right, row by row. The picture
+ * keeps its rows even when the stage's counts row is empty. That last row is only drawn if there are counts or a
+ * graph row beside it. Too narrow or too short for the stage: the graph alone. The image tier composes these parts itself.
  */
 export function laneViewFrame(snapshot: LaneSnapshot, cols: number, t: number, options: LaneFrameOptions, stage: "t2" | "t3" = "t3"): readonly string[] {
 	const parts = laneViewParts(snapshot, cols, t, options, stage);
@@ -147,8 +146,11 @@ export function laneViewFrame(snapshot: LaneSnapshot, cols: number, t: number, o
 	const lines = stage === "t2"
 		? stageCellsFrame(snapshot, stageCols, rows, t, options)
 		: stageFrame(snapshot, stageCols, rows, t, options);
+	const height = graph.length < rows && lines[rows - 1]!.trim() === "" ? rows - 1 : rows;
 	const blank = " ".repeat(graphCols);
-	return lines.map((line, i) => `${line} ${graph[i] ?? blank}`);
+	const frame = new Array<string>(height);
+	for (let i = 0; i < height; i++) frame[i] = `${lines[i]!} ${graph[i] ?? blank}`;
+	return frame;
 }
 
 /** Full pace for stage acts; otherwise the graph decides the recurring frame clock. */

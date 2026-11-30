@@ -4343,8 +4343,8 @@ describe("the lane view switch", () => {
 		await omp.emit("session_start", {}, host.ctx);
 		await omp.command("fix it", host.ctx);
 		const lane = host.draw();
-		// At 100 columns a run without a plan can draw the whole stage beside the trunk, with a row reserved for counts.
-		expect(lane).toHaveLength(6);
+		// Without a plan or counts the status and four picture rows are the entire view.
+		expect(lane).toHaveLength(5);
 		expect(lane[0]).toStartWith(STORM_MARK);
 		expect(lane[0]).not.toMatch(RADAR);
 		expect(lane[1]!.trim()).not.toBe("");
@@ -4359,7 +4359,7 @@ describe("the lane view switch", () => {
 
 		await omp.command("view", host.ctx);
 		const back = host.draw();
-		expect(back).toHaveLength(6);
+		expect(back).toHaveLength(5);
 		expect(back[0]).not.toMatch(RADAR);
 		expect(back[1]!.trim()).not.toBe("");
 		expect(noticesAbout(omp).includes("error")).toBe(false);

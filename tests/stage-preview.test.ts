@@ -44,7 +44,7 @@ describe("the preview scenarios", () => {
 		for (const name of ["octopus", "bee", "ant", "orca", "owl", "tour", "handoffs", "ennp"] as const) {
 			for (const tier of ["t2", "t3"] as const) {
 				const rows = laneViewFrame(snapshotAt(12_000, name), 140, 12_000, { motion: true, maxRows: 10, colour: "truecolor", dark: true }, tier);
-				expect(rows.length, `${name} ${tier}`).toBeGreaterThanOrEqual(5);
+				expect(rows.length, `${name} ${tier}`).toBeGreaterThanOrEqual(4);
 			}
 		}
 	});

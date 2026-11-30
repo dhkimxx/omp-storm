@@ -328,16 +328,26 @@ describe("the lane view with its stage", () => {
 		expect([88, 89, 100, 120, 160, 200].map(stageColumns)).toEqual([0, 28, 30, 36, 48, 48]);
 	});
 
-	test("the stage fits exactly and leaves its summary empty when there are no states or hidden actors", () => {
+	test("the sparse view keeps the full-width picture without a blank counts row", () => {
 		for (const cols of [89, 100, 120, 200]) {
-			const rows = laneViewFrame(snapshot, cols, 1_000, options);
-			expect(rows).toHaveLength(5);
-			for (const row of rows) expect(visibleWidth(row)).toBe(cols);
-			expect(plain(rows)[4]!.slice(0, stageColumns(cols)).trim()).toBe("");
+			for (const tier of ["t2", "t3"] as const) {
+				const rows = laneViewFrame(snapshot, cols, 1_000, { ...options, cells: "quadrant" }, tier);
+				expect(rows).toHaveLength(4);
+				for (const row of rows) expect(visibleWidth(row)).toBe(cols);
+			}
 		}
 		// Too narrow for a stage, or too short: the graph alone, exactly as before.
 		expect(laneViewFrame(snapshot, 88, 1_000, options)).toEqual(laneFrame(snapshot, 88, 1_000, options));
 		expect(laneViewFrame(snapshot, 120, 1_000, { ...options, maxRows: 4 })).toEqual(laneFrame(snapshot, 120, 1_000, { ...options, maxRows: 4 }));
+	});
+
+	test("the counts row remains when the sparse view has a blocked lane", () => {
+		const blocked = snap([lane("read", "blocked", { name: "탐색" })]);
+		for (const tier of ["t2", "t3"] as const) {
+			const rows = plain(laneViewFrame(blocked, 120, 1_000, options, tier));
+			expect(rows).toHaveLength(5);
+			expect(rows.at(-1)!.trimEnd()).toBe("막힘1");
+		}
 	});
 
 	test("motion off: one still frame, independent of time", () => {
