@@ -10,6 +10,8 @@ import { ADMISSION_CLOSING_ROOM, MAX_ADMISSION_BYTES, MAX_APPROVED_BYTES } from 
 import * as fsutil from "../src/fsutil.ts";
 import { lanePolicy } from "../src/policy/capability.ts";
 import { sessionStoreDir } from "../src/session-scope.ts";
+import { processKey } from "../src/runtime/janitor.ts";
+import { writeRun } from "../src/runtime/run.ts";
 import { sharedMap } from "../src/runtime/thread-state.ts";
 import type { PlanLane } from "../src/types.ts";
 import * as admissionModule from "../src/worker-admission.ts";
@@ -28,6 +30,7 @@ import {
 	revokeWorkerAdmissions,
 	workerAdmissionKey,
 } from "../src/worker-admission.ts";
+import { DEAD_PROCESS, runRecord } from "./fixtures.ts";
 
 let tmp: string;
 let agentDir: string;
@@ -553,7 +556,7 @@ describe("worker admission records", () => {
 		expect(got.kind === "record" && got.record.stop).toBeUndefined();
 	});
 
-	test("RF4-3: neither revocation nor a new acknowledgement replaces a record or marker of another build", async () => {
+	test("RF4-3: revocation leaves foreign records untouched and a live foreign marker blocks new admission", async () => {
 		await admit();
 		const file = join(agentDir, "storm", "admissions", `${workerAdmissionKey(artifacts, parentId, childId)}.json`);
 		const raw = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
@@ -566,11 +569,43 @@ describe("worker admission records", () => {
 		expect(await revokeWorkerAdmissions(agentDir, { runId })).toBe(0);
 		expect((JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>).build).toBe("another-build");
 		expect((JSON.parse(await readFile(markerFile, "utf8")) as Record<string, unknown>).build).toBe("another-build");
-		// A new acknowledgement refuses the foreign marker, and then the foreign record.
-		await expect(admit()).rejects.toThrow(/다른 빌드/);
+		// Even a new run cannot take a live marker of another build.
+		await expect(admit({ runId: "run-next", childId: "Next" })).rejects.toThrow(/다른 빌드/);
+		await writeFile(markerFile, JSON.stringify({ ...markerRaw, build: "another-build", expiresAt: 1 }));
+		await expect(admit({ runId: "run-next", childId: "Next" })).rejects.toThrow(/다른 빌드/);
 		await writeFile(markerFile, JSON.stringify(markerRaw));
 		await expect(admit()).rejects.toThrow(/다른 빌드/);
 		expect((await readWorkerAdmission({ agentDir, artifactRoot: artifacts, parentId, childId })).kind).toBe("invalid");
+	});
+
+	test("a new build can start a fresh run after revocation without taking over the old worker's authority", async () => {
+		const first = await admit();
+		await revokeWorkerAdmissions(agentDir, { runId });
+		const dir = join(agentDir, "storm", "admissions");
+		const runs = join(dir, "runs");
+		const [markerName] = (await readdir(runs)).filter(name => name.endsWith(".json"));
+		const markerFile = join(runs, markerName!);
+		const previous = { ...JSON.parse(await readFile(markerFile, "utf8")), build: "another-build" };
+		const oldAdmissionFile = join(dir, `${first.key}.json`);
+		const oldAdmission = JSON.stringify({ ...JSON.parse(await readFile(oldAdmissionFile, "utf8")), build: previous.build });
+		await writeFile(oldAdmissionFile, oldAdmission);
+
+		await writeFile(markerFile, JSON.stringify(previous));
+		const history = runRecord({ runId, status: "stopped", endedAt: new Date().toISOString(), artifactsDir: artifacts, process: processKey() });
+		await writeRun(sessionDir, history);
+		// Revocation must not let the new build race an older writer still in this process.
+		await expect(admit({ runId: "run-next", childId: "Next" })).rejects.toThrow(/다른 빌드/);
+		await writeRun(sessionDir, { ...history, process: DEAD_PROCESS });
+		await expect(admit({ childId: "Reopen" })).rejects.toThrow(/다른 빌드/);
+		await writeFile(markerFile, JSON.stringify({ ...previous, sessionId: "another-session" }));
+		await expect(admit({ runId: "run-next", childId: "Next" })).rejects.toThrow(/다른 빌드/);
+
+		await writeFile(markerFile, JSON.stringify(previous));
+		await admit({ runId: "run-next", childId: "Next" });
+		expect(await resolve({ childId: "Next" })).toMatchObject({ kind: "authorized", record: { runId: "run-next", build: buildId() } });
+		await expect(admit({ runId: "run-next" })).rejects.toThrow(/다른 빌드의 Storm이 쓴 자식 권한 기록/);
+		expect(await resolve()).toMatchObject({ kind: "denied" });
+		expect(await readFile(oldAdmissionFile, "utf8")).toBe(oldAdmission);
 	});
 
 	test("RF4-9: an approved snapshot the store cannot hold is refused before anything is written", async () => {

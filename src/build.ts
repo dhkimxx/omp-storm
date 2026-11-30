@@ -3,7 +3,7 @@
  *
  * Two copies of Storm can be loaded into one host thread (an isolated subagent loads its own copy of the plugin) and
  * two different builds can be loaded together. In-memory state and persisted worker admissions are facts about one
- * build's protocol: a copy of another build must find nothing it can read and fail closed, while two copies of the same
+ * build's protocol: another build cannot use them as its authority and must fail closed. Two copies of the same
  * build must keep sharing them (a separately loaded reviewer keeps its tree proof across a follow-up). The identity is
  * therefore a digest of the plugin's own source and agent definitions plus the package version, not a constant someone
  * has to bump. A tree that cannot be read gets a unique identity: sharing state with an unreadable build is not a fact

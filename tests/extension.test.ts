@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test, vi } from "bun:test";
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import * as zod from "@oh-my-pi/omptype/zod";
@@ -4811,6 +4811,46 @@ describe("the director continues an interrupted run through the hooks", () => {
 		expect((await omp.toolReply({ action: "continue" }, main)).outcome).toBe("rejected");
 		expect(await startedRuns()).toEqual([nextId as string]);
 		await omp.emit("session_shutdown", {}, main);
+	});
+
+	test("after a Storm update the same session continues and starts a new worker", async () => {
+		await approve(TEAM);
+		await enableAuto();
+		const run = await cutOff({
+			endReason: "interrupted",
+			artifactsDir: project.root,
+			process: `${process.pid}:${Math.round(performance.timeOrigin) - 1_000}`,
+		});
+		const { sessionDir, repo } = await loadProjectState(project.env);
+		await admissionModule.ensureWorkerRunMarker({
+			agentDir: project.agentDir,
+			artifactRoot: project.root,
+			parentId: MAIN.id,
+			runId: run.runId,
+			sessionId: project.sessionId,
+			sessionDir,
+			repoId: repo.repoId,
+			targetRoot: repo.root,
+		});
+		await revokeWorkerAdmissions(project.agentDir, { runId: run.runId });
+		const markers = path.join(project.agentDir, "storm", "admissions", "runs");
+		const [name] = (await readdir(markers)).filter(file => file.endsWith(".json"));
+		const marker = path.join(markers, name!);
+		await writeFile(marker, JSON.stringify({ ...JSON.parse(await readFile(marker, "utf8")), build: "previous-release" }));
+
+		const { omp, main } = await opened();
+		expect((await omp.toolReply({ action: "continue" }, main)).outcome).toBe("ok");
+		const placed = await omp.emit("tool_call", {
+			toolName: "task",
+			toolCallId: "resumed-first-task",
+			input: { agent: "storm-explorer", name: "look", task: "Read notes.md" },
+		}, main);
+		const handle = placedName(placed, "look");
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-explorer", handle), main))).toMatch(/^route:/);
+		const [nextId] = await startedRuns();
+		expect(nextId).toBeDefined();
+		expect(await readWorkerAdmission({ agentDir: project.agentDir, artifactRoot: project.root, parentId: MAIN.id, childId: handle }))
+			.toMatchObject({ kind: "record", record: { runId: nextId, lane: "look" } });
 	});
 
 	test("a run that stopped at or after this turn began is not continued in it; once the user speaks again it is, and the stop is named", async () => {

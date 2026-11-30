@@ -19,6 +19,7 @@ import { serialized, writeJsonAtomic } from "./fsutil.ts";
 import { withJosa } from "./josa.ts";
 import { canonicalScope, normalizeScopePath, type LanePolicy } from "./policy/capability.ts";
 import { isSpendClose, type SpendClose, type SpendCloseRead } from "./policy/spend-close.ts";
+import { readRun } from "./runtime/run.ts";
 import { assertSessionStoreSafe } from "./session-scope.ts";
 import { EFFORTS, type WorkerStopReason } from "./types.ts";
 
@@ -1163,8 +1164,43 @@ interface WorkerRunMarkerFacts {
 	now: number;
 }
 
+/** A new run can take the same marker slot after an update, but cannot reopen its predecessor's authority. */
+function isClosedPredecessor(previous: WorkerRunMarker, next: WorkerRunMarker): boolean {
+	return previous.revokedAt !== undefined &&
+		previous.runId !== next.runId &&
+		previous.key === next.key &&
+		previous.artifactRoot === next.artifactRoot &&
+		previous.parentId === next.parentId &&
+		previous.directorId === next.directorId &&
+		previous.sessionId === next.sessionId &&
+		previous.sessionDir === next.sessionDir &&
+		previous.repoId === next.repoId &&
+		previous.targetRoot === next.targetRoot;
+}
+
+/** Revocation runs before every possibly in-flight child publication is joined. The old host must be gone too. */
+async function predecessorHostExited(marker: WorkerRunMarker): Promise<boolean> {
+	const run = await readRun(marker.sessionDir, marker.runId).catch(() => undefined);
+	if (run === undefined || run.status === "running" || typeof run.endedAt !== "string" ||
+		typeof run.artifactsDir !== "string" || typeof run.process !== "string") return false;
+	const identity = /^([1-9]\d*):([1-9]\d*)$/.exec(run.process);
+	if (identity === null) return false;
+	const pid = Number(identity[1]);
+	const started = Number(identity[2]);
+	if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(started) ||
+		(await canonicalWorkerArtifactRoot(run.artifactsDir)) !== marker.artifactRoot) return false;
+	// OMP can restart by replacing the process in place. The pid stays, but its start time does not.
+	if (pid === process.pid) return started !== Math.round(performance.timeOrigin);
+	try {
+		process.kill(pid, 0);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ESRCH";
+	}
+}
+
 /** The marker proves a managed run exists even when a particular child never received a record. */
-async function writeWorkerRunMarker(input: WorkerRunMarkerFacts): Promise<void> {
+async function writeWorkerRunMarker(input: WorkerRunMarkerFacts, previous: WorkerRunMarker | undefined): Promise<void> {
 	const dir = runsDir(input.dir);
 	await mkdir(dir, { recursive: true, mode: 0o700 });
 	const real = await realpath(dir);
@@ -1185,6 +1221,9 @@ async function writeWorkerRunMarker(input: WorkerRunMarkerFacts): Promise<void> 
 		expiresAt: input.now + ACTIVE_TTL_MS,
 	};
 	const file = path.join(dir, `${marker.key}.json`);
+	// The run record is read outside the short marker lock. Only this exact predecessor can use the proof.
+	const replace = previous !== undefined && previous.build !== marker.build && isClosedPredecessor(previous, marker) &&
+		(await predecessorHostExited(previous)) ? previous : undefined;
 	// The content is complete before the lock: the section only re-reads the marker and renames.
 	const temp = path.join(dir, `.${marker.key}.${randomUUID()}.tmp`);
 	await writeJsonAtomic(temp, marker);
@@ -1192,12 +1231,22 @@ async function writeWorkerRunMarker(input: WorkerRunMarkerFacts): Promise<void> 
 	try {
 		await withRecordLock(dir, marker.key, async () => {
 			const existing = await readRecordFile(file);
-			// Another build's marker means this profile is shared with a copy whose state this build cannot read: never replace it.
+			// A revoked marker is replaceable only after its old host exited. Neither age nor revocation alone is
+			// proof that no old writer can still publish. No child admission is carried across builds.
 			if (existing.kind === "invalid") throw new Error(`기존 관리 실행 표시를 읽을 수 없어 덮어쓰지 않았습니다: ${existing.reason}`);
 			if (existing.kind === "value") {
 				const value = existing.value;
 				if (isRunMarker(value)) {
-					if (value.build !== marker.build) throw new Error("다른 빌드의 Storm이 쓴 관리 실행 표시가 있어 덮어쓰지 않았습니다");
+					if (value.build !== marker.build && (
+						replace === undefined ||
+						value.build !== replace.build ||
+						value.runId !== replace.runId ||
+						value.createdAt !== replace.createdAt ||
+						value.revokedAt !== replace.revokedAt ||
+						!isClosedPredecessor(value, marker)
+					)) {
+						throw new Error("다른 빌드의 Storm이 쓴 관리 실행 표시가 있어 덮어쓰지 않았습니다");
+					}
 					// The close is not carried here: it lives in its own run-keyed receipt, which no admission rewrites. A
 					// marker that still names this run is simply rewritten with its current facts.
 				} else if (!obsoleteSchema(value, OBSOLETE_RUN_SCHEMAS)) {
@@ -1217,32 +1266,29 @@ async function writeWorkerRunMarker(input: WorkerRunMarkerFacts): Promise<void> 
 }
 
 /**
- * Writes this run's marker only when the tree has none this build can attest for this run. A run with a readable,
- * live marker of its own pays one read and takes no lock; a marker another writer removed, or one naming another run
- * of the same tree, is written again (under the marker's lock, by `writeWorkerRunMarker`, which also refuses a
- * foreign build's marker). This is what makes the proof exist before any child of the run can look for it without
- * making the hundredth worker wait behind the first worker's marker.
+ * Writes this run's marker only when the tree has none this build can attest for this run. A live marker of its own
+ * pays one read and takes no lock. Repair takes the same lock as a handoff from a closed previous build so a child
+ * always sees a marker before its own record can be published.
  */
 async function ensureRunMarker(input: WorkerRunMarkerFacts): Promise<void> {
 	const key = runMarkerKey(input.artifactRoot, input.parentId);
 	const file = path.join(runsDir(input.dir), `${key}.json`);
 	const read = await readRecordFile(file);
-	if (read.kind === "value" && isRunMarker(read.value)) {
-		const marker = read.value;
-		if (
-			marker.build === buildId() &&
-			marker.key === key &&
-			marker.runId === input.runId &&
-			marker.directorId === input.directorId &&
-			marker.sessionId === input.sessionId &&
-			marker.targetRoot === input.targetRoot &&
-			marker.revokedAt === undefined &&
-			marker.expiresAt > input.now
-		) {
-			return;
-		}
+	const marker = read.kind === "value" && isRunMarker(read.value) ? read.value : undefined;
+	if (
+		marker !== undefined &&
+		marker.build === buildId() &&
+		marker.key === key &&
+		marker.runId === input.runId &&
+		marker.directorId === input.directorId &&
+		marker.sessionId === input.sessionId &&
+		marker.targetRoot === input.targetRoot &&
+		marker.revokedAt === undefined &&
+		marker.expiresAt > input.now
+	) {
+		return;
 	}
-	await writeWorkerRunMarker(input);
+	await writeWorkerRunMarker(input, marker);
 }
 
 /** A run's marker facts as a caller outside the store knows them: the profile, the run and its captured session. */
