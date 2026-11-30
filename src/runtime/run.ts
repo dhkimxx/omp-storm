@@ -123,8 +123,7 @@ export async function publishRun(sessionDir: string, run: RunRecord, beforePubli
 export async function discardStartRecord(sessionDir: string, run: Pick<RunRecord, "runId" | "startedAt">): Promise<void> {
 	const file = runFile(sessionDir, run.runId);
 	if (file === undefined) return;
-	await assertSessionPathSafe(sessionDir, file);
-	const current = await readRunJson(file);
+	const current = await readRunJson(sessionDir, file);
 	if (!isRunRecord(current) || current.runId !== run.runId || current.startedAt !== run.startedAt || current.status !== "running") return;
 	await fs.rm(file, { force: true });
 }
@@ -133,49 +132,54 @@ export async function discardStartRecord(sessionDir: string, run: Pick<RunRecord
 export const RUN_RECORD_MAX_BYTES = 8 * 1024 * 1024;
 
 /**
- * Reads one run record within a byte bound. The file must be a regular file, is opened without following a symlink,
- * and the inode must not change between `lstat` and `open`; a record whose size changes while it is read is rejected
- * rather than parsed as a torn prefix. Unreadable input is "no record", as `readJson` treated it.
+ * Reads a bounded regular file without following a symlink or parsing a torn prefix. An atomic rename between
+ * `lstat` and `open` can expose the next complete snapshot: recheck the managed path and try that read once more,
+ * without trusting a descriptor whose identity disagrees with the lookup.
  */
-async function readRunJson(file: string): Promise<unknown> {
-	let before;
-	try {
-		before = await fs.lstat(file);
-	} catch {
-		return undefined;
-	}
-	if (!before.isFile() || before.size > RUN_RECORD_MAX_BYTES) return undefined;
-	let handle: FileHandle;
-	try {
-		handle = await fs.open(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-	} catch {
-		return undefined;
-	}
-	try {
-		const after = await handle.stat();
-		if (!after.isFile() || after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size) return undefined;
-		const buffer = Buffer.alloc(after.size + 1);
-		let read = 0;
-		for (;;) {
-			const next = await handle.read(buffer, read, buffer.length - read, read);
-			if (next.bytesRead === 0) break;
-			read += next.bytesRead;
-			if (read === buffer.length) break;
+async function readRunJson(sessionDir: string, file: string): Promise<unknown> {
+	for (let attempt = 0; attempt < 2; attempt++) {
+		await assertSessionPathSafe(sessionDir, file);
+		let before;
+		try {
+			before = await fs.lstat(file);
+		} catch {
+			return undefined;
 		}
-		if (read !== after.size) return undefined;
-		return JSON.parse(buffer.subarray(0, read).toString("utf8"));
-	} catch {
-		return undefined;
-	} finally {
-		await handle.close().catch(() => undefined);
+		if (!before.isFile() || before.size > RUN_RECORD_MAX_BYTES) return undefined;
+		let handle: FileHandle;
+		try {
+			handle = await fs.open(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+		} catch {
+			return undefined;
+		}
+		try {
+			const after = await handle.stat();
+			if (!after.isFile() || after.size > RUN_RECORD_MAX_BYTES) return undefined;
+			if (after.dev !== before.dev || after.ino !== before.ino) continue;
+			if (after.size !== before.size) return undefined;
+			const buffer = Buffer.alloc(after.size + 1);
+			let read = 0;
+			for (;;) {
+				const next = await handle.read(buffer, read, buffer.length - read, read);
+				if (next.bytesRead === 0) break;
+				read += next.bytesRead;
+				if (read === buffer.length) break;
+			}
+			if (read !== after.size) return undefined;
+			return JSON.parse(buffer.subarray(0, read).toString("utf8"));
+		} catch {
+			return undefined;
+		} finally {
+			await handle.close().catch(() => undefined);
+		}
 	}
+	return undefined;
 }
 
 export async function readRun(sessionDir: string, runId: string): Promise<RunRecord | undefined> {
 	const file = runFile(sessionDir, runId);
 	if (!file) return undefined;
-	await assertSessionPathSafe(sessionDir, file);
-	const value = await readRunJson(file);
+	const value = await readRunJson(sessionDir, file);
 	return isRunRecord(value) && value.runId === runId ? value : undefined;
 }
 

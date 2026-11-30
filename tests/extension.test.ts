@@ -174,8 +174,8 @@ function fakeOmp(project: TestProject, load: typeof storm = storm, paidAttempts?
 	const broken = { agentDir: false };
 	/** Times a handler waited for the session to go idle. */
 	const waits = { idle: 0 };
-	/** The async jobs omp's snapshot shows this session as running (`bash`/`eval` commands, and a subagent's `task` job). */
-	const jobs: { running: Array<{ id: string; type: string; status: string; agentId?: string }> } = { running: [] };
+	/** The director session's active and recently completed async jobs, in the buckets exposed by omp. */
+	const jobs: Record<"running" | "recent", Array<{ id: string; type: string; status: string; agentId?: string }>> = { running: [], recent: [] };
 	/** Models whose credential no longer resolves ("provider/id"). */
 	const credentials: { lost: Set<string> } = { lost: new Set() };
 	/** What `getThinkingLevel()` answers for any child of this fake host. */
@@ -276,8 +276,7 @@ function fakeOmp(project: TestProject, load: typeof storm = storm, paidAttempts?
 				// Every model has a working credential unless a test lists it as lost (`credentials.lost`, "provider/id").
 				getApiKey: async (model: { provider: string; id: string }) => (credentials.lost.has(`${model.provider}/${model.id}`) ? undefined : "key"),
 			},
-			// The director session's own async job rows, as omp's snapshot shows them; a test sets `jobs.running`.
-			getAsyncJobSnapshot: () => ({ running: jobs.running, recent: [], delivery: {} }),
+			getAsyncJobSnapshot: () => ({ ...jobs, delivery: {} }),
 			sessionManager: {
 				getArtifactsDir: () => project.root,
 				getSessionDir: () => path.join(project.tmp, "sessions"),
@@ -9154,7 +9153,7 @@ describe("direct user intervention through the hooks (I2, I4)", () => {
 		const registerJob = (omp: Fake, agentId: string) => {
 			const now = Date.now();
 			const row = { id: `${agentId}-2`, type: "task", status: "completed", agentId, startTime: now, endTime: now };
-			omp.jobs.running.push(row);
+			omp.jobs.recent.push(row);
 			return { jobId: row.id, agentId, status: row.status, startTime: now, endTime: now };
 		};
 		const deliver = async (omp: Fake, main: ExtensionContext, job: { jobId: string; agentId: string; status: string; startTime: number; endTime: number }, text: string): Promise<void> => {
@@ -9183,6 +9182,11 @@ describe("direct user intervention through the hooks (I2, I4)", () => {
 			// A delivery that comes for the worker now finds no attempt waiting: it is an unplanned fact, never a result.
 			await deliver(omp, main, registerJob(omp, fix), "nothing to report");
 			await omp.emit("session_shutdown", {}, main);
+			expect(await readRun(project.sessionDir, runId)).toMatchObject({
+				status: "stopped",
+				endReason: "shutdown",
+				unplanned: [{ kind: "woken", agent: fix, lane: "fix", status: "completed" }],
+			});
 			expect(await resultRows(runId)).toEqual([{ id: "report", state: "accepted", reason: undefined, finalized: undefined }]);
 		});
 

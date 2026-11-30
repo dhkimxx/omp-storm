@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { sha256Hex } from "../src/config/canonical.ts";
@@ -362,6 +363,27 @@ describe("resume retention protection", () => {
 });
 
 describe("run record reads", () => {
+	test("publishing a final snapshot during a read does not make an existing run disappear", async () => {
+		const live = runRecord({ runId: "run-20261130-rename", status: "running" });
+		const final: RunRecord = { ...live, status: "stopped", endReason: "shutdown" };
+		await writeRun(sessionDir, live);
+		const file = path.join(runsDir(sessionDir), `${live.runId}.json`);
+		const open = fsp.open;
+		let replaced = false;
+		const gate = spyOn(fsp, "open").mockImplementation(async (candidate, flags, mode) => {
+			if (candidate === file && !replaced) {
+				replaced = true;
+				await writeRun(sessionDir, final);
+			}
+			return open(candidate, flags, mode);
+		});
+		try {
+			expect(await readRun(sessionDir, live.runId)).toEqual(final);
+		} finally {
+			gate.mockRestore();
+		}
+	});
+
 	test("a read is bounded to a regular file and refuses a symlink, a directory or an oversized record", async () => {
 		const record = run();
 		await writeRun(sessionDir, record);
@@ -372,11 +394,10 @@ describe("run record reads", () => {
 		await writeFile(path.join(dir, `${hugeId}.json`), JSON.stringify({ ...record, runId: hugeId, task: "x".repeat(RUN_RECORD_MAX_BYTES) }));
 		expect(await readRun(sessionDir, hugeId)).toBeUndefined();
 
-		const realId = "run-20261120-100002-real";
-		await writeRun(sessionDir, { ...record, runId: realId });
 		const linkId = "run-20261120-100003-link";
-		await symlink(path.join(dir, `${realId}.json`), path.join(dir, `${linkId}.json`));
-		expect(await readRun(sessionDir, realId)).toBeDefined();
+		const target = path.join(dir, "symlink-target.json");
+		await writeFile(target, JSON.stringify({ ...record, runId: linkId }));
+		await symlink(target, path.join(dir, `${linkId}.json`));
 		expect(await readRun(sessionDir, linkId)).toBeUndefined();
 
 		const dirId = "run-20261120-100004-dir";
