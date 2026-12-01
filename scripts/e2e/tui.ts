@@ -196,12 +196,12 @@ function shownState(tui: Tui, lane: string): LaneState | undefined {
  * A session of its own with a team approved over RPC (as result-direction.ts does): its workers are addressable by
  * lane name, which a follow-up to a lane's worker needs. The transcript carries `seedText`.
  */
-async function seedOwnSession(seedText: string): Promise<{ id: string; dir: string }> {
+async function seedOwnSession(seedText: string, auto: "on" | "off" = "off"): Promise<{ id: string; dir: string }> {
 	const seed = new Rpc(env, cancelAll, { model: "fake/general-b" });
 	try {
 		await seed.ready();
 		await seed.turn(seedText);
-		await approveTeam(seed, "off");
+		await approveTeam(seed, auto);
 		await seed.identify();
 		return { id: seed.sessionId, dir: seed.sessionDir };
 	} finally {
@@ -278,10 +278,10 @@ async function session<T>(
 	body: (tui: Tui, files: StormFiles) => Promise<T>,
 	model = "fake/general-b",
 	flags: string[] = [],
-	view: { columns: number; rows: number } | undefined = undefined,
+	{ owner = ownedSession, ...size }: { columns?: number; rows?: number; owner?: typeof ownedSession } = {},
 ): Promise<T> {
-	if (ownedSession === undefined) throw new Error("the TUI fixture session was not created");
-	const tui = new Tui(env, { model, flags: ["--motion", "full", ...flags], resume: ownedSession.id, sessionDir: ownedSession.dir, ...view });
+	if (owner === undefined) throw new Error("the TUI fixture session was not created");
+	const tui = new Tui(env, { model, flags: ["--motion", "full", ...flags], resume: owner.id, sessionDir: owner.dir, ...size });
 	try {
 		await readyForSubmission(tui);
 		return await body(tui, new StormFiles(env, tui.sessionId));
@@ -388,15 +388,6 @@ function requireApprovedTeam(files: StormFiles, name: string): void {
 		throw new Error(`${name} needs the approved team built by the setup cases; run the suite without E2E_ONLY (a single E2E_ONLY selector skips that setup)`);
 	}
 }
-
-/**
- * Whether this session's team carries a required check. The sent-back scenario sets one, and a run with a code lane
- * that never ran it ends `no-changes` instead of `verified`: the narrow and ASCII runs prove their end state against
- * the team they actually have, so each also stands on its own (`E2E_ONLY`) and in the full order.
- */
-const certifies = (files: StormFiles): boolean => (files.config().requiredChecks?.length ?? 0) === 0;
-const endsAsExpected = (run: RunRecord, files: StormFiles): boolean =>
-	certifies(files) ? run.status === "done" && run.endReason === "verified" : run.endReason === "no-changes";
 
 /** How a narrow run's terminal presents itself: a local one, a session over SSH, or one that asks for no colour. */
 type NarrowTerminal = "local" | "ssh" | "no-color";
@@ -508,8 +499,8 @@ async function narrowMotionOff(background: "dark" | "light", columns = LANE_MIN_
 			check(named("motion off leaves the radar still"), first !== undefined && second === first && radarFrames(tui.text(started), "workers").size === 1, `${first} → ${second}`);
 		}
 		const run = await files.finishedRun(before, 120_000);
-		check(named(`the narrow run accepts its answer and ${certifies(files) ? "verifies it" : "does not certify the unrun code check"}`),
-			run.results?.some(row => row.id === "impl-answer" && row.state === "accepted") === true && endsAsExpected(run, files), `${run.status} ${run.endReason}`);
+		check(named("the narrow run verifies its accepted answer"),
+			run.results?.some(row => row.id === "impl-answer" && row.state === "accepted") === true && run.status === "done" && run.endReason === "verified", `${run.status} ${run.endReason}`);
 		await suite.eventually(named("the narrow footer returns to idle"), () => idleFooter(statusLine(tui)), () => statusLine(tui) ?? "no status line", 30_000);
 		if (background === "dark" && columns === LANE_MIN_COLUMNS && rows === 30 && terminal === "local") {
 			const hub = await tui.submit("/storm");
@@ -601,8 +592,8 @@ async function asciiDashboard(): Promise<void> {
 			`${displayed.state} / ${displayed.chips}`,
 		);
 		const run = await files.finishedRun(before, 30_000);
-		check("the ASCII view run retains its answer and does not claim an unrun code check",
-			run.results?.some(row => row.id === "impl-answer" && row.state === "accepted") === true && endsAsExpected(run, files), `${run.status} ${run.endReason}`);
+		check("the ASCII view run verifies its accepted answer",
+			run.results?.some(row => row.id === "impl-answer" && row.state === "accepted") === true && run.status === "done" && run.endReason === "verified", `${run.status} ${run.endReason}`);
 		const status = await tui.submit("/storm status");
 		await tui.shows(OVERLAY_HINT, status);
 		const storage = await tui.press("4", text => text.includes("Storm 세션 데이터") || text.includes("저장 공간"), "the ASCII status storage tab");
@@ -1212,10 +1203,11 @@ async function main(): Promise<void> {
 	await scenario(
 		"a run is sent back until its changes are reviewed",
 		async () => {
-			if (ownedSession === undefined) throw new Error("the TUI fixture session was not created");
+			// Keep the low warning threshold and required check out of the shared team's later viewport tests.
+			const owner = await seedOwnSession(SESSION_SEED, "on");
 			const changed = join(env.project, "e2e-rounded.txt");
 			const llm = new LlmCursor(env);
-			const files = new StormFiles(env, ownedSession.id);
+			const files = new StormFiles(env, owner.id);
 			const approvals = files.approvals().length;
 			files.editConfig(config => {
 				// The warning line sits under the first billed request: the live row must show the crossed warning with its
@@ -1326,7 +1318,7 @@ async function main(): Promise<void> {
 					check("overview takes no focus away from the report", tui.text(overview).includes(run.runId));
 					tui.send(KEY.enter);
 					await suite.eventually("the footer returns to idle after the status report", () => idleFooter(statusLine(tui)), () => statusLine(tui) ?? "no status line", 30_000);
-				});
+				}, undefined, [], { owner });
 			} finally {
 				rmSync(changed, { force: true });
 			}

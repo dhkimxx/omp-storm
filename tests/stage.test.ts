@@ -336,17 +336,21 @@ describe("the lane view with its stage", () => {
 				for (const row of rows) expect(visibleWidth(row)).toBe(cols);
 			}
 		}
-		// Too narrow for a stage, or too short: the graph alone, exactly as before.
+		// Three rows cannot fit the four-row picture; four rows already fit it without a footer.
 		expect(laneViewFrame(snapshot, 88, 1_000, options)).toEqual(laneFrame(snapshot, 88, 1_000, options));
-		expect(laneViewFrame(snapshot, 120, 1_000, { ...options, maxRows: 4 })).toEqual(laneFrame(snapshot, 120, 1_000, { ...options, maxRows: 4 }));
+		expect(laneViewFrame(snapshot, 120, 1_000, { ...options, maxRows: 3 })).toEqual(laneFrame(snapshot, 120, 1_000, { ...options, maxRows: 3 }));
+		expect(laneViewFrame(snapshot, 120, 1_000, { ...options, maxRows: 4 })).toEqual(laneViewFrame(snapshot, 120, 1_000, options));
 	});
 
-	test("the counts row remains when the sparse view has a blocked lane", () => {
+	test("a sparse blocked lane stays readable in the graph without adding a stage footer", () => {
 		const blocked = snap([lane("read", "blocked", { name: "탐색" })]);
 		for (const tier of ["t2", "t3"] as const) {
 			const rows = plain(laneViewFrame(blocked, 120, 1_000, options, tier));
-			expect(rows).toHaveLength(5);
-			expect(rows.at(-1)!.trimEnd()).toBe("막힘1");
+			expect(rows).toHaveLength(4);
+			const laneRow = rows[1]!.slice(stageColumns(120) + 1).trimEnd();
+			expect(laneRow).toStartWith("탐색");
+			expect(laneRow).toEndWith("막힘");
+			expect(rows.join("\n")).not.toContain("막힘1");
 		}
 	});
 
