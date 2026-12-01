@@ -449,3 +449,71 @@ describe("plan normalization", () => {
 		).toBeUndefined();
 	});
 });
+
+describe("tree observation rows and v1 records", () => {
+	const TREE = "tree:run-20261201-101500-0aaaaaaaaaaaa";
+
+	test("an attempt-less tree observation keeps its label and re-proves the current bytes", async () => {
+		const result = changeResult("tree-change", "src/app.ts");
+		await write("src/app.ts", "base\n");
+		const observed = await acceptedItem(result, { change: "base\naccepted line\n" });
+		const item: ResultEvidenceItem = { ...observed, attemptId: TREE };
+		const row: RunResult = { ...storedRow(result, item), origin: "tree", observedAfter: { kind: "director-edit" } };
+		expect(row.proof?.item.attemptId).toBe(TREE);
+		expect(await revalidateCheckpointProof({ row, result, root })).toEqual({ ok: true });
+		// The observation source is row metadata: importing the proof neither reads nor rewrites it.
+		expect(row).toMatchObject({ origin: "tree", attemptId: TREE, observedAfter: { kind: "director-edit" } });
+
+		await write("src/app.ts", "base changed again\n");
+		const changed = await revalidateCheckpointProof({ row, result, root });
+		expect(changed.ok).toBe(false);
+		if (!changed.ok) expect(changed.reason).toContain("현재 트리에서 수용된 결과를 확인하지 못했습니다");
+
+		await write("src/app.ts", "base\naccepted line\n");
+		expect(await revalidateCheckpointProof({ row, result, root })).toEqual({ ok: true });
+	});
+
+	test("a reviewable tree observation still waits for a fresh review", async () => {
+		const result: PlanLaneResult = { id: "tree-review", kind: "change", criterion: "show the new behaviour", path: "src/app.ts" };
+		await write(result.path!, "base\n");
+		const observed = await acceptedItem(result, { change: "base\nnew behaviour\n" }, "reviewable");
+		const item: ResultEvidenceItem = { ...observed, attemptId: TREE };
+		const row: RunResult = {
+			...storedRow(result, item),
+			state: "reviewable",
+			origin: "tree",
+			observedAfter: { kind: "round-check" },
+		};
+		expect((await revalidateCheckpointProof({ row, result, root })).ok).toBe(false);
+		expect(await revalidateCheckpointProof({ row, result, root, forReview: true })).toEqual({ ok: true });
+		await write(result.path!, "base\nsomething different\n");
+		expect((await revalidateCheckpointProof({ row, result, root, forReview: true })).ok).toBe(false);
+	});
+
+	test("a v1 row without the new fields imports unchanged", async () => {
+		const result = changeResult("v1-change", "src/app.ts");
+		await write("src/app.ts", "base\n");
+		const item = await acceptedItem(result, { change: "base\naccepted line\n" });
+		const row = storedRow(result, item);
+		// The stored v1 record in full, as an older version wrote it: no workModel, dispatches or observedAfter.
+		const stored = JSON.stringify({
+			schema: "storm.run/v1",
+			runId: "run-20261120-090000-aaaa",
+			configHash: "h",
+			startedAt: "2026-11-20T09:00:00.000Z",
+			status: "done",
+			task: "task",
+			costUsd: 0,
+			costByModel: {},
+			spawns: [],
+			results: [row],
+		});
+		const record = JSON.parse(stored) as { workModel?: 2; results: RunResult[] };
+		const before = JSON.stringify(record);
+		expect(record.workModel).toBeUndefined();
+		expect(record.results[0]?.observedAfter).toBeUndefined();
+		expect(await revalidateCheckpointProof({ row: record.results[0]!, result, root })).toEqual({ ok: true });
+		// Reading a v1 row imports its proof as it stands; nothing is rewritten or back-filled.
+		expect(JSON.stringify(record)).toBe(before);
+	});
+});

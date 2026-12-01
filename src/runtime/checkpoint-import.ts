@@ -130,6 +130,8 @@ function normalizeItem(value: unknown, bounds: Readonly<ResultEvidenceLimits>): 
 	if (identity === undefined) return undefined;
 	if (typeof value.kind !== "string" || !(KINDS as readonly string[]).includes(value.kind)) return undefined;
 	if (typeof value.criterion !== "string" || value.criterion === "" || value.criterion.length > MAX_RESULT_CRITERION) return undefined;
+	// The label is opaque here: a host attempt reference (`task:`/`job:`) or the tree observation label
+	// `tree:<runId>` a row records when the tree changed with no attempt. It is compared, never parsed.
 	const attemptId = labelValue(value.attemptId);
 	if (attemptId === undefined) return undefined;
 	const contentVersion = digestValue(value.contentVersion);
@@ -361,7 +363,10 @@ export async function revalidateCheckpointProof(input: CheckpointProofInput): Pr
 	if (item === undefined) return fail("저장된 결과 근거의 형식이 올바르지 않습니다.");
 	const reviewing = input.forReview === true && (result.kind === "change" || item.adoptedAt !== undefined);
 	if (row.state !== "accepted" && !(reviewing && row.state === "reviewable")) return fail("저장된 결과 근거가 수용 상태가 아닙니다.");
+	// Only a review verdict needs a fresh judgment: a tree observation row (`origin: "tree"`) is content evidence like
+	// an attempt row, and `observedAfter` stays row metadata this module neither reads nor rewrites.
 	if (row.origin === "review" && !reviewing) return fail("리뷰로 수용된 결과는 현재 트리에서 새 판정이 필요합니다.");
+	// `tree:<runId>` (the label of an observation made without an attempt) is accepted exactly like a host reference.
 	const attemptId = labelValue(row.attemptId);
 	if (attemptId === undefined) return fail("저장된 결과 근거에 호스트 시도 id가 없습니다.");
 	const identity = digestValue(row.identity);

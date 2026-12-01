@@ -17,6 +17,8 @@ export interface AttemptPreparation {
 	runId: string;
 	/** Planned lane the host admitted; the controller resolves its current result contract. */
 	lane: string;
+	/** When set, only these result ids are bound to this attempt; omitted means every non-excluded lane result. */
+	targetResults?: readonly string[];
 	/** `before_subagent_spawn.spawnKey` or the follow-up agent id the parent actually admitted. */
 	spawnKey: string;
 	/** `ctx.agent.id` of the parent session at admission. */
