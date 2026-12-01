@@ -47,6 +47,8 @@ interface Assignment {
 	lane?: string;
 	/** Evidence identity of a planned lane; absent for an unplanned placement. */
 	key?: string;
+	/** Result ids the item explicitly named; an empty list is a lane-bound activity, absent is unplanned (R5). */
+	targetResults?: readonly string[];
 	agent: string;
 	/** The host tool call that placed it, so that call's failure releases exactly its own placement. */
 	callId?: string;
@@ -207,7 +209,7 @@ export interface TaskPlacementOptions {
 	 * the item has `steps` (the host sends `steps` instead of `task`), to the first of them. It is called only for a batch that is
 	 * accepted: a refused call leaves every item untouched. Nothing returned, or an empty text, appends nothing.
 	 */
-	decorate?: (entry: { lane: PlanLane | undefined; isolated: boolean }) => string | undefined;
+	decorate?: (entry: { lane: PlanLane | undefined; targetResults?: readonly string[]; isolated: boolean }) => string | undefined;
 	now?: number;
 }
 
@@ -404,16 +406,11 @@ export function plannedTaskLanes(input: unknown, plan: RunPlan, config: StormCon
 			lanes.push(named);
 			continue;
 		}
-		// Manual direction keeps the caller's handle even when it is not a lane name; it still has to map by the one
-		// authorized lane of that agent's role. An isolated claim without such a lane keeps its own refusal.
+		// No role guess: a handle that is not a lane name names nothing to bind, and the caller must say which lane it
+		// means. An isolated claim without such a lane keeps its own refusal.
 		const eligible = role === undefined
 			? []
 			: plan.lanes.filter(candidate => candidate.job === undefined && candidate.role === role && !used.has(candidate.name));
-		if (eligible.length === 1) {
-			used.add(eligible[0]!.name);
-			lanes.push(eligible[0]!);
-			continue;
-		}
 		if (item.isolated === true) {
 			return {
 				ok: false,
@@ -431,7 +428,7 @@ export function plannedTaskLanes(input: unknown, plan: RunPlan, config: StormCon
 		return {
 			ok: false,
 			code: "lane",
-			reason: `${agent}: 역할 '${role}'의 레인이 여러 개입니다. task name을 다음 중 하나로 지정하세요: ${eligible.map(lane => lane.name).join(", ")}`,
+			reason: `${agent}: task name이 계획의 어떤 레인 이름과도 일치하지 않습니다. 역할 '${role}'의 레인 중 하나를 name으로 지정하세요: ${eligible.map(lane => lane.name).join(", ")}`,
 		};
 	}
 	return { ok: true, lanes };
@@ -455,6 +452,14 @@ function jobLaneNote(agent: string, name: string, job: string): PlacementNote {
 
 function roleMismatchNote(agent: string, name: string, laneRole: string): PlacementNote {
 	return { cause: "role-mismatch", text: `${UNPLANNED_NOTE_TAG} ${agent}: '${name}' 레인은 '${laneRole}' 역할의 레인이라 이 항목의 역할과 맞지 않아 계획 밖 워커로 배치했습니다.` };
+}
+
+function resultJobLaneNote(agent: string, name: string, lane: string, job: string): PlacementNote {
+	return { cause: "job-lane", text: `${UNPLANNED_NOTE_TAG} ${agent}: '${name}' 결과가 속한 '${lane}' 레인은 정형 작업 레인(job: ${job})이라 AI 워커에 배정할 수 없어 계획 밖 워커로 배치했습니다.` };
+}
+
+function resultRoleMismatchNote(agent: string, name: string, lane: string, laneRole: string): PlacementNote {
+	return { cause: "role-mismatch", text: `${UNPLANNED_NOTE_TAG} ${agent}: '${name}' 결과가 속한 '${lane}' 레인은 '${laneRole}' 역할의 레인이라 이 항목의 역할과 맞지 않아 계획 밖 워커로 배치했습니다.` };
 }
 
 /** How many examples of one mismatch cause the call's result shows before it counts the rest (B9/D11). */
@@ -490,6 +495,11 @@ export function boundedPlacementNotes(notes: readonly PlacementNote[]): string[]
 /** One task item's placement: a planned lane, or unplanned (no lane) with the note the call's result carries. */
 export interface TaskItemPlacement {
 	lane?: PlanLane;
+	/**
+	 * Result ids this item explicitly names: every in-scope result of a lane named by `lane.name`, exactly one for a
+	 * `name === result.id` naming, and none for an unplanned item. A lane-bound item that named no result binds `[]`.
+	 */
+	targetResults?: readonly string[];
 	note?: PlacementNote;
 }
 
@@ -498,13 +508,14 @@ export type TaskPlacements =
 	| { ok: false; code: "lane"; reason: string };
 
 /**
- * R5: every item of one call resolved to a lane or to the unplanned record state. A name that matches a lane of
- * another role or a job lane is unplanned with one note for the call's result. The same lane twice in one batch is
- * still refused. An item whose name matches no lane at all takes its role's only usable lane, as manual direction
- * always did: the director's own handle names no lane, so there is nothing to match or mismatch. That lane is
- * unambiguous only when the role has exactly one left in this batch; with none or several the item is unplanned, with
- * no refusal. With no plan every item is unplanned. This is the lane resolution every new placement uses;
- * `plannedTaskLanes` stays for callers the wiring pass still has to replace.
+ * R5: every item of one call resolved to a lane or to the unplanned record state, by one deterministic precedence:
+ * a name equal to a `lane.name` binds every in-scope result of that lane, else a name equal to a `result.id` binds
+ * exactly that result of the lane that owns it. A matched lane of another role or a job lane never refuses: the item
+ * is unplanned with one note for the call's result. The same lane twice in one batch is still refused (a lane's write
+ * reservation stays lane-wide). An item whose name matches nothing is unplanned with no refusal; there is no role
+ * guess, so a nameless `CommitHelper` or reviewer activity never consumes a lane's attempt. With no plan every item is
+ * unplanned. This is the lane resolution every new placement uses; `plannedTaskLanes` stays for callers the wiring
+ * pass still has to replace.
  */
 export function resolveTaskLanes(input: unknown, plan: RunPlan | undefined, config: StormConfig): TaskPlacements {
 	if (!object(input)) return { ok: false, code: "lane", reason: TASK_ITEM_INVALID_REASON };
@@ -512,13 +523,12 @@ export function resolveTaskLanes(input: unknown, plan: RunPlan | undefined, conf
 	if (items.length === 0) return { ok: false, code: "lane", reason: TASK_EMPTY_REASON };
 	// One index of the plan, not a scan per item (D11): a large plan with many workers stays O(items).
 	const byName = new Map<string, PlanLane>();
-	const byRole = new Map<string, PlanLane[]>();
+	const byResult = new Map<string, { lane: PlanLane; id: string }>();
 	for (const candidate of plan?.lanes ?? []) {
 		if (!byName.has(candidate.name)) byName.set(candidate.name, candidate);
-		if (candidate.job !== undefined) continue;
-		const list = byRole.get(candidate.role);
-		if (list === undefined) byRole.set(candidate.role, [candidate]);
-		else list.push(candidate);
+		for (const result of candidate.results ?? []) {
+			if (!byResult.has(result.id)) byResult.set(result.id, { lane: candidate, id: result.id });
+		}
 	}
 	const used = new Set<string>();
 	const placed: TaskItemPlacement[] = [];
@@ -526,35 +536,43 @@ export function resolveTaskLanes(input: unknown, plan: RunPlan | undefined, conf
 		if (!object(item)) return { ok: false, code: "lane", reason: TASK_ITEM_INVALID_REASON };
 		const agent = taskAgentName(item.agent);
 		const role = workerRole(config, agent);
-		const name = typeof item.name === "string" ? item.name : undefined;
-		const named = name === undefined ? undefined : byName.get(name);
-		if (named !== undefined && name !== undefined) {
-			if (named.job !== undefined) {
-				placed.push({ note: jobLaneNote(agent, name, named.job) });
+		const name = typeof item.name === "string" && item.name.trim() !== "" ? item.name.trim() : undefined;
+		if (name !== undefined) {
+			// Priority 1: a lane name binds every in-scope result of that lane.
+			const named = byName.get(name);
+			if (named !== undefined) {
+				if (named.job !== undefined) {
+					placed.push({ note: jobLaneNote(agent, name, named.job) });
+					continue;
+				}
+				if (role === undefined || named.role !== role) {
+					placed.push({ note: roleMismatchNote(agent, name, named.role) });
+					continue;
+				}
+				if (used.has(named.name)) return { ok: false, code: "lane", reason: `${name}: 같은 배치에서 이미 사용한 레인입니다.` };
+				used.add(named.name);
+				// No declared results (a review lane, a legacy resultless lane) is a lane-bound activity, not an attempt.
+				placed.push({ lane: named, targetResults: (named.results ?? []).map(result => result.id) });
 				continue;
 			}
-			if (role === undefined || named.role !== role) {
-				placed.push({ note: roleMismatchNote(agent, name, named.role) });
+			// Priority 2: a result id binds exactly that result of the lane that owns it.
+			const owned = byResult.get(name);
+			if (owned !== undefined) {
+				if (owned.lane.job !== undefined) {
+					placed.push({ note: resultJobLaneNote(agent, name, owned.lane.name, owned.lane.job) });
+					continue;
+				}
+				if (role === undefined || owned.lane.role !== role) {
+					placed.push({ note: resultRoleMismatchNote(agent, name, owned.lane.name, owned.lane.role) });
+					continue;
+				}
+				if (used.has(owned.lane.name)) return { ok: false, code: "lane", reason: `${name}: 같은 배치에서 이미 사용한 레인입니다.` };
+				used.add(owned.lane.name);
+				placed.push({ lane: owned.lane, targetResults: [owned.id] });
 				continue;
 			}
-			if (used.has(named.name)) return { ok: false, code: "lane", reason: `${name}: 같은 배치에서 이미 사용한 레인입니다.` };
-			used.add(named.name);
-			placed.push({ lane: named });
-			continue;
 		}
-		if (plan !== undefined) {
-			// The director's own name that matches no lane: the one lane of this agent's role is unambiguous, and manual
-			// direction has always kept the caller's handle and bound it there. A wrong-role or job-lane name was decided
-			// above (unplanned, R5); with no lane or several, the item is unplanned below.
-			const eligible = role === undefined ? [] : (byRole.get(role) ?? []).filter(candidate => !used.has(candidate.name));
-			if (eligible.length === 1) {
-				used.add(eligible[0]!.name);
-				placed.push({ lane: eligible[0]! });
-				continue;
-			}
-		}
-		// A name that matches nothing with no unambiguous role lane, or any item with no plan, is the unplanned record
-		// state (R5).
+		// A name that matches no lane or result, or any item with no plan, is the unplanned record state (R5).
 		placed.push({});
 	}
 	return { ok: true, items: placed };
@@ -1223,6 +1241,8 @@ export function onLaneReservationEnd(listener: (end: ReservationEnd) => void): (
 interface PlacedEntry {
 	item: Record<string, unknown>;
 	lane: PlanLane | undefined;
+	/** Result ids this item named (`[]` for a lane-bound activity); absent for an unplanned item. */
+	targetResults?: readonly string[];
 	agent: string;
 	desired: boolean | undefined;
 	requiresIsolation: boolean;
@@ -1349,7 +1369,16 @@ export interface AdmitOptions {
  * hook derives the policy it will persist from it (R3), and `policy` is that proven value.
  */
 export type LaneAdmission =
-	| { ok: true; lane?: string; placed?: boolean; hold?: string; authority?: WriteAuthority; policy?: LanePolicy }
+	| {
+			ok: true;
+			lane?: string;
+			/** Result ids the placement bound: absent for an unplanned item, `[]` for a lane-bound activity. */
+			targetResults?: readonly string[];
+			placed?: boolean;
+			hold?: string;
+			authority?: WriteAuthority;
+			policy?: LanePolicy;
+	  }
 	| { ok: false; code: LaneBlockCode | "internal"; reason: string };
 
 /** Said when a director task spawn's key is not exactly a pending placement of this run (R4). */
@@ -1449,6 +1478,7 @@ function describePlacement(
 		const agent = taskAgentName(item.agent);
 		const role = workerRole(config, agent);
 		const lane = resolved.items[index]?.lane;
+		const targetResults = resolved.items[index]?.targetResults;
 		const note = resolved.items[index]?.note;
 		const policy = lane === undefined ? undefined : options.policies?.get(lane.name);
 		if (policy?.kind === "blocked") return { ok: false, code: "lane-capability", reason: policy.reason };
@@ -1487,7 +1517,18 @@ function describePlacement(
 			if (!classified.ok) return { ok: false, code: classified.code, reason: classified.reason };
 			scope = scopeOfAuthority(classified.item.authority, classified.item.policy);
 		}
-		placed.push({ item, lane, agent, desired, requiresIsolation, selective, scope, toolsCarried, ...(note === undefined ? {} : { note }) });
+		placed.push({
+			item,
+			lane,
+			...(targetResults === undefined ? {} : { targetResults }),
+			agent,
+			desired,
+			requiresIsolation,
+			selective,
+			scope,
+			toolsCarried,
+			...(note === undefined ? {} : { note }),
+		});
 	}
 	const needing = placed.find(entry => entry.requiresIsolation);
 	if (needing !== undefined && isolationOff(options.host)) {
@@ -1709,7 +1750,11 @@ export class RunLanes {
 		// hook that fails costs the item its note, never a half-placed call.
 		const extras = placed.map(entry => {
 			try {
-				return options.decorate?.({ lane: entry.lane, isolated: entry.desired === true })?.trim();
+				return options.decorate?.({
+					lane: entry.lane,
+					...(entry.targetResults === undefined ? {} : { targetResults: entry.targetResults }),
+					isolated: entry.desired === true,
+				})?.trim();
 			} catch {
 				return undefined;
 			}
@@ -1746,6 +1791,7 @@ export class RunLanes {
 				this.#assigned.set(handle, {
 					key: key(entry.lane),
 					lane: entry.lane.name,
+					...(entry.targetResults === undefined ? {} : { targetResults: entry.targetResults }),
 					agent: entry.agent,
 					placement,
 					itemIndex: index,
@@ -1869,11 +1915,13 @@ export class RunLanes {
 			this.#agents.set(assignment.lane, spawn.spawnKey);
 			this.#agentAt.set(assignment.lane, Date.now());
 		}
-		if (!directorTask) return { ok: true, ...(assignment.lane === undefined ? {} : { lane: assignment.lane }) };
+		const targets = assignment.targetResults === undefined ? {} : { targetResults: assignment.targetResults };
+		if (!directorTask) return { ok: true, ...(assignment.lane === undefined ? {} : { lane: assignment.lane }), ...targets };
 		return {
 			ok: true,
 			placed: true,
 			...(assignment.lane === undefined ? {} : { lane: assignment.lane }),
+			...targets,
 			...(reserved.hold === undefined ? {} : { hold: reserved.hold }),
 			...(reserved.authority === undefined ? {} : { authority: reserved.authority }),
 			...(proven === undefined ? {} : { policy: proven }),
