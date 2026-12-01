@@ -1470,6 +1470,71 @@ describe("same-agent follow-ups", () => {
 	});
 });
 
+describe("target results", () => {
+	const results: PlanLaneResult[] = [
+		{ id: "r1", kind: "answer", criterion: "the first answer" },
+		{ id: "r2", kind: "answer", criterion: "the second answer" },
+	];
+
+	test("a spawn passes its named results to preparation and an omitted target stays omitted", async () => {
+		const recorded = recordingPort();
+		const h = harness(recorded.port);
+		h.setNow(1_000);
+		expect(await h.collector.admitSpawn({
+			runId: "run-1",
+			parentId: "Main",
+			spawnKey: "Impl",
+			lane: lane(results),
+			targetResults: ["r2"],
+			artifactMode: "shared",
+			startedAt: 1_000,
+		})).toEqual({ ok: true });
+		expect(recorded.preparations).toHaveLength(1);
+		expect(recorded.preparations[0]?.targetResults).toEqual(["r2"]);
+
+		await h.collector.admitFollowUp({
+			runId: "run-1",
+			parentId: "Main",
+			spawnKey: "Impl",
+			lane: lane(results),
+			artifactMode: "shared",
+			startedAt: 2_000,
+		});
+		expect(recorded.preparations).toHaveLength(2);
+		expect(recorded.preparations[1]?.targetResults).toBeUndefined();
+		h.collector.stop();
+	});
+
+	test("a follow-up passes its own named results to preparation", async () => {
+		const recorded = recordingPort();
+		const h = harness(recorded.port);
+		h.setNow(1_000);
+		await h.collector.admitSpawn({
+			runId: "run-1",
+			parentId: "Main",
+			spawnKey: "Impl",
+			lane: lane(results),
+			targetResults: ["r1"],
+			artifactMode: "shared",
+			startedAt: 1_000,
+		});
+		h.setNow(2_000);
+		await h.collector.admitFollowUp({
+			runId: "run-1",
+			parentId: "Main",
+			spawnKey: "Impl",
+			lane: lane(results),
+			targetResults: ["r2"],
+			artifactMode: "shared",
+			startedAt: 2_000,
+		});
+		expect(recorded.preparations).toHaveLength(2);
+		expect(recorded.preparations[0]?.targetResults).toEqual(["r1"]);
+		expect(recorded.preparations[1]?.targetResults).toEqual(["r2"]);
+		h.collector.stop();
+	});
+});
+
 describe("scope and subscription", () => {
 	test("a lane without results keeps the old path: no baseline, no settlement", async () => {
 		const recorded = recordingPort();
