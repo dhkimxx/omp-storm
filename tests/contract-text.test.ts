@@ -19,6 +19,7 @@ import {
 	CONTAINS_SHOWN_CHARS,
 	CONTRACT_HEADER,
 	CONTRACT_MAX_BYTES,
+	CONTRACT_REPORT_NOTE,
 	CONTRACT_TAG,
 	contractDigest,
 	ISOLATED_ARTIFACT_RULE,
@@ -70,6 +71,29 @@ describe("the block: contents, scope and disclosure", () => {
 		const text = laneContractText(lane({ results: [{ id: "r", kind: "change", criterion: "done", path: "a.ts", contains: "x" }] }), { isolated: false });
 		expect(lines(text)[0]).toBe(`${CONTRACT_TAG} ${CONTRACT_HEADER}`);
 		expect(text?.split(CONTRACT_TAG).length).toBe(2);
+	});
+
+	test("a named result renders only that result; no result left to render is no block", () => {
+		const two = lane({
+			results: [
+				{ id: "first", kind: "change", criterion: "a is fixed", path: "a.ts", contains: "x" },
+				{ id: "second", kind: "answer", criterion: "why it broke", path: "b.ts" },
+			],
+		});
+		const one = laneContractText(two, { isolated: false, targetResults: ["second"] }) as string;
+		expect(one).toContain('id: "second"');
+		expect(one).not.toContain('id: "first"');
+		expect(one).not.toContain("…(결과");
+		// Omitted means every declared result; an empty or unknown selection binds nothing, so there is no block.
+		expect(laneContractText(two, { isolated: false })).toContain('id: "first"');
+		expect(laneContractText(two, { isolated: false, targetResults: [] })).toBeUndefined();
+		expect(laneContractText(two, { isolated: false, targetResults: ["missing"] })).toBeUndefined();
+		expect(laneContract(two, { isolated: false, targetResults: ["first"] })?.text).not.toContain('id: "second"');
+	});
+
+	test("a short block ends with the completion report rule", () => {
+		const small = laneContractText(lane({ results: [{ id: "r", kind: "change", criterion: "c", path: "a.ts" }] }), { isolated: false }) as string;
+		expect(lines(small).at(-1)).toBe(CONTRACT_REPORT_NOTE);
 	});
 
 	test("each result shows its id, kind, criterion, path and check, and the scope is workspace-relative", () => {
@@ -135,7 +159,6 @@ describe("the block: contents, scope and disclosure", () => {
 					{ id: "c", kind: "change", criterion: "c", path: "a.ts", contains: "short-literal" },
 					{ id: "d", kind: "change", criterion: "d", path: "b.ts", contains: long },
 					{ id: "e", kind: "artifact", criterion: "e", path: "out.txt", contains: "artifact-literal" },
-					{ id: "f", kind: "answer", criterion: "f", path: "a.ts", contains: "SECRET-EXPECTED-VALUE-9931" },
 				],
 			}),
 			{ isolated: false },
@@ -145,8 +168,12 @@ describe("the block: contents, scope and disclosure", () => {
 		expect(text).not.toContain("L".repeat(CONTAINS_SHOWN_CHARS + 1));
 		expect(text).toContain('요구 문자열: "artifact-literal"');
 		// The expected literal of an answer lets a worker copy it and cite any line that holds it: it is never shown.
-		expect(text).not.toContain("SECRET-EXPECTED-VALUE-9931");
-		expect(text).toContain(ANSWER_CONTAINS_NOTE);
+		const answer = laneContractText(
+			lane({ results: [{ id: "f", kind: "answer", criterion: "f", path: "a.ts", contains: "SECRET-EXPECTED-VALUE-9931" }] }),
+			{ isolated: false },
+		) as string;
+		expect(answer).not.toContain("SECRET-EXPECTED-VALUE-9931");
+		expect(answer).toContain(ANSWER_CONTAINS_NOTE);
 		// An answer without a declared literal has nothing to hide and no such note.
 		expect(laneContractText(lane({ results: [{ id: "f", kind: "answer", criterion: "f" }] }), { isolated: false })).not.toContain(ANSWER_CONTAINS_NOTE);
 	});
@@ -189,7 +216,7 @@ describe("escaping: a field cannot imitate a header or an instruction", () => {
 			expect(text.split("[storm").length - 1, JSON.stringify(value)).toBe(1);
 			expect(text).not.toMatch(/[\r\t\u0085\u2028\u2029\u202e\u0000]/u);
 			// Every line starts with a fixed frame word, never with inserted text.
-			for (const line of lines(text)) expect(line, line).toMatch(/^(\[storm:계약\] |레인: |쓰기 범위: |change: |검사: |- id: |  기준: |  요구 문자열)/u);
+			for (const line of lines(text)) expect(line, line).toMatch(/^(\[storm:계약\] |레인: |쓰기 범위: |change: |검사: |- id: |  기준: |  요구 문자열|보고: )/u);
 		}
 	});
 
@@ -232,9 +259,8 @@ describe("the byte bound", () => {
 		const text = laneContractText(lane({ files: results.map(result => result.path as string), results }), { isolated: false }) as string;
 		expect(bytes(text)).toBeLessThanOrEqual(CONTRACT_MAX_BYTES);
 		const all = lines(text);
-		const tail = all[all.length - 1] as string;
-		const match = /^…\(결과 30개 중 (\d+)개 표시\)$/u.exec(tail);
-		expect(match).not.toBeNull();
+		const match = all.map(row => /^…\(결과 30개 중 (\d+)개 표시\)$/u.exec(row)).find(found => found !== null);
+		expect(match).not.toBeUndefined();
 		const shownCount = Number(match?.[1]);
 		expect(shownCount).toBeGreaterThan(0);
 		expect(shownCount).toBeLessThan(30);
@@ -276,7 +302,22 @@ describe("the byte bound", () => {
 		) as string;
 		expect(bytes(realistic)).toBeLessThanOrEqual(CONTRACT_MAX_BYTES);
 		expect(realistic).not.toContain("…(결과");
+		// Results and scope keep their budget: the realistic worst case still shows the first result and the file paths.
+		expect(realistic).toContain(`"${"R".repeat(64)}"`);
 		expect(realistic).toContain(`쓰기 범위: ${ISOLATED_SCOPE} "src/server/a.ts"`);
+	});
+
+	test("when the report rule has no room left, only the report rule is dropped", () => {
+		// Small result units leave less margin than the note needs, so the block stays full of results instead.
+		const results: PlanLaneResult[] = Array.from({ length: 80 }, (_, i) => ({ id: `r${i}`, kind: "answer" as const, criterion: "c", path: "a.ts" }));
+		const text = laneContractText(lane({ files: ["a.ts"], results }), { isolated: false }) as string;
+		expect(bytes(text)).toBeLessThanOrEqual(CONTRACT_MAX_BYTES);
+		expect(text).not.toContain(CONTRACT_REPORT_NOTE);
+		// The block was already as full as it could be with results: adding the note back would pass the bound.
+		expect(bytes(`${text}\n${CONTRACT_REPORT_NOTE}`)).toBeGreaterThan(CONTRACT_MAX_BYTES);
+		// Nothing else changed: the cut line, not the note, ends the block.
+		expect(lines(text).at(-1)).toMatch(/^…\(결과 80개 중 \d+개 표시\)$/u);
+		expect(text.split("\n").filter(line => line.startsWith("- id: ")).length).toBeGreaterThan(0);
 	});
 
 	test("the file scope is cut to a bound and says how many it left out", () => {
