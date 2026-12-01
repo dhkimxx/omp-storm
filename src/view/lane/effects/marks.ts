@@ -3,11 +3,9 @@
  *
  * Labels. Left: the lane's name in its hue (bold while running, pale when finished) and its role word in grey. Right:
  * the state word coloured by state, and the lane's progress beside it when it has several results. The trunk row
- * carries the director's name and the phase word, coloured character by character from the aurora while the picture
- * moves.
+ * carries the director's name, coloured character by character from the aurora while the picture moves.
  */
-import type { RunPhase } from "../../appearance.ts";
-import { HUE_AMBER, HUE_GREEN, HUE_RED, mix, type Rgb } from "../colour.ts";
+import { HUE_GREEN, HUE_RED, mix, type Rgb } from "../colour.ts";
 import type { LaneState } from "../model.ts";
 import type { Label, Mark } from "../scene.ts";
 import { aurora } from "./trunk.ts";
@@ -89,10 +87,6 @@ export function drawRoundTicks(fx: Fx): void {
 // Labels
 // ---------------------------------------------------------------------------------------------------------------
 
-const PHASE_HUE: Record<RunPhase, number | null> = {
-	working: null, workers: null, verifying: HUE_GREEN, "waiting-user": HUE_AMBER, "between-rounds": null, stopping: null,
-};
-
 /** Text coloured char by char from the aurora, for the trunk's own labels. */
 function auroraText(fx: Fx, label: Label, bold: boolean): void {
 	let cx = label.cx;
@@ -127,14 +121,7 @@ export function drawLabels(fx: Fx): void {
 			continue;
 		}
 		if (lane < 0 && label.cy === 0) {
-			// The trunk row: the director and the phase word, in aurora colours while the picture moves.
-			if (label.side === "left") auroraText(fx, label, true);
-			else {
-				const hue = PHASE_HUE[fx.phase];
-				if (hue !== null) text(fx, label.cx, label.cy, label.text, textColour(fx, hue, 0.16), 1, true);
-				else if (fx.phase === "working" || fx.phase === "workers") auroraText(fx, label, true);
-				else text(fx, label.cx, label.cy, label.text, textGrey(fx), 0.9, true);
-			}
+			auroraText(fx, label, true);
 			continue;
 		}
 		const track = scene.snapshot.lanes[lane];

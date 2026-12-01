@@ -46,6 +46,20 @@ function laneRun(count: number, over: Partial<RunRecord> = {}): RunRecord {
 	});
 }
 
+/**
+ * `laneRun(4)` with ten declared results on Lane0, none met yet: its status `작업 중 0/10` fills the graph's 12-cell
+ * right column to its last cell, the one cell a host's erase must never reach.
+ */
+function fullColumnRun(): RunRecord {
+	const results = Array.from({ length: 10 }, (_, at) => ({ id: `r${at}`, kind: "answer" as const, criterion: `answer ${at}` }));
+	const run = laneRun(4);
+	return {
+		...run,
+		plan: { ...run.plan!, lanes: run.plan!.lanes.map(lane => (lane.name === "Lane0" ? { ...lane, results } : lane)) },
+		results: results.map(result => ({ id: result.id, lane: "Lane0", state: "pending" as const })),
+	};
+}
+
 class Stdout extends Emitter {
 	readonly isTTY = true;
 	constructor(public columns: number, public rows: number) {
@@ -236,30 +250,36 @@ const pictures = (bytes: string): number => transmits(bytes) + (bytes.match(/\x1
 const STILL = (): Settings => Settings.isolated({ "tui.motion": "none" });
 /** The text of screen row `row` from cell `from` on (a wide glyph's second cell holds nothing). */
 const cells = (vt: Vt, row: number, from = 0): string => vt.grid[row]!.slice(from).join("");
-/** The picture rows of a four-lane view: the status row is row 0, the phrase row is row 5. */
+/** The picture rows of a four-lane view: the status row is row 0; row 5 is the last lane, below the picture. */
 const PICTURE_ROWS = [1, 2, 3, 4];
 
 describe("image rows that measure no cells (WezTerm's direct placements, iTerm2)", () => {
 	for (const program of ["WezTerm", "iTerm.app"] as const) {
 		test(`${program}: the host's erase at the end of a picture row lands on a spare cell, never on the graph's last one`, async () => {
 			const r = await rig(program, 100);
-			// The full worker phase fills the graph's 12-cell right column to its last cell.
-			const out = r.show(laneRun(4), "workers");
+			// Lane0's status fills the graph's 12-cell right column to its last cell.
+			const out = r.show(fullColumnRun(), "workers");
 			expect(r.mounted()).toBe("node");
 			expect(pictures(out)).toBe(1);
 			const stage = stageColumns(99);
-			expect(cells(r.vt, 1).trimEnd()).toEndWith("5m 워커 작업 중");
-			for (const row of PICTURE_ROWS.slice(1)) expect(cells(r.vt, row).trimEnd()).toEndWith("작업 중");
+			// The phase is said once, in the status row; the trunk names the director.
+			expect(cells(r.vt, 0)).toContain("워커 작업 중");
+			for (const row of [...PICTURE_ROWS, 5]) expect(cells(r.vt, row)).not.toContain("워커 작업 중");
+			expect(cells(r.vt, 1)).toContain("감독");
+			expect(cells(r.vt, 2).trimEnd()).toEndWith("작업 중 0/10");
+			for (const row of PICTURE_ROWS.slice(2)) expect(cells(r.vt, row).trimEnd()).toEndWith("작업 중");
 			// The view is one column short of the terminal on every row but the status row; the erase clears that column.
 			for (const row of [...PICTURE_ROWS, 5]) expect(r.vt.grid[row]![99]).toBe(" ");
-			expect(r.vt.grid[1]!.slice(-3)).toEqual(["중", "", " "]);
-			// The phrase row is text: the same graph columns as the picture rows above it.
+			expect(r.vt.grid[2]!.slice(-3)).toEqual(["1", "0", " "]);
+			// The last lane sits below the picture behind a blank stage column, in the same graph columns as the rows above.
+			expect(r.vt.grid[5]!.slice(0, stage + 1).join("").trim()).toBe("");
 			expect(cells(r.vt, 5, stage + 1).trimEnd()).toEndWith("작업 중");
 			expect(cells(r.vt, 5, stage + 1).length).toBe(cells(r.vt, 4, stage + 1).length);
 			// The same holds on every later frame.
-			r.show(laneRun(4), "workers");
-			r.show(laneRun(4), "workers", { ms: 5_000 });
-			expect(cells(r.vt, 1).trimEnd()).toEndWith("워커 작업 중");
+			r.show(fullColumnRun(), "workers");
+			r.show(fullColumnRun(), "workers", { ms: 5_000 });
+			expect(cells(r.vt, 2).trimEnd()).toEndWith("작업 중 0/10");
+			expect(r.vt.grid[2]!.slice(-3)).toEqual(["1", "0", " "]);
 		});
 
 		test(`${program}: nothing older stays beside the picture when the view lands on rows that held other text`, async () => {
@@ -321,24 +341,25 @@ describe("image rows that measure no cells (WezTerm's direct placements, iTerm2)
 			expect(out).toContain("▀");
 			expect(r.vt.placements.size).toBe(0);
 			for (const row of PICTURE_ROWS) expect(cells(r.vt, row)).not.toContain("linked-path");
-			expect(cells(r.vt, 1, stage + 1).trimEnd()).toEndWith("5m 라운드 대기");
+			expect(cells(r.vt, 1, stage + 1)).toContain("감독");
+			expect(cells(r.vt, 2, stage + 1).trimEnd()).toEndWith("작업 중");
 		});
 	}
 
 
 	test("at 89 columns the spare column leaves no room for the stage beside direct placements: half blocks there, the picture from 90", async () => {
 		const narrow = await rig("WezTerm", 89);
-		const out = narrow.show(laneRun(4), "workers");
+		const out = narrow.show(fullColumnRun(), "workers");
 		expect(pictures(out)).toBe(0);
 		expect(out).toContain("▀");
 		expect(narrow.vt.placements.size).toBe(0);
-		expect(cells(narrow.vt, 1)).toEndWith("5m 워커 작업 중");
+		expect(cells(narrow.vt, 2)).toEndWith("작업 중 0/10");
 		expect(cells(narrow.vt, 5)).not.toContain("문어");
 		await narrow.stop();
 		const wide = await rig("WezTerm", 90);
-		expect(pictures(wide.show(laneRun(4), "workers"))).toBe(1);
+		expect(pictures(wide.show(fullColumnRun(), "workers"))).toBe(1);
 		expect(wide.vt.placements.size).toBe(4);
-		expect(cells(wide.vt, 1)).toEndWith("5m 워커 작업 중 ");
+		expect(cells(wide.vt, 2)).toEndWith("작업 중 0/10 ");
 	});
 });
 
@@ -346,12 +367,12 @@ describe("placeholder cells (kitty, Ghostty)", () => {
 	test("kitty: the view fills the terminal's width, at 89 columns too, and the picture is sent once per frame", async () => {
 		for (const columns of [89, 100]) {
 			const r = await rig("kitty", columns);
-			const out = r.show(laneRun(4), "workers");
+			const out = r.show(fullColumnRun(), "workers");
 			expect(r.mounted()).toBe("node");
 			expect(transmits(out)).toBe(1);
 			expect(out).not.toMatch(/\x1b\[\d+X/);
-			expect(r.vt.grid[1]!.slice(-2)).toEqual(["중", ""]);
-			expect(cells(r.vt, 1)).toEndWith("5m 워커 작업 중");
+			expect(r.vt.grid[2]!.slice(-2)).toEqual(["1", "0"]);
+			expect(cells(r.vt, 2)).toEndWith("작업 중 0/10");
 			await r.stop();
 		}
 	});
@@ -366,7 +387,11 @@ describe("placeholder cells (kitty, Ghostty)", () => {
 		expect(transmits(out)).toBe(0);
 		const stage = stageColumns(100);
 		for (const row of PICTURE_ROWS) expect(cells(r.vt, row).slice(0, stage + 1)).toBe(`${"▀".repeat(stage)} `);
-		expect(cells(r.vt, 1).trimEnd()).toEndWith("5m 라운드 대기");
+		// The phase is said once, in the status row above the picture.
+		expect(cells(r.vt, 0)).toContain("다음 라운드 대기");
+		for (const row of [...PICTURE_ROWS, 5]) expect(cells(r.vt, row)).not.toContain("라운드 대기");
+		expect(cells(r.vt, 1)).toContain("감독");
+		expect(cells(r.vt, 2).trimEnd()).toEndWith("작업 중");
 	});
 });
 

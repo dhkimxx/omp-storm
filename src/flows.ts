@@ -1,7 +1,8 @@
 /**
  * /storm flows: setup (the recommended team, a one-slot model edit from the native picker, or the role-by-role
  * interview), status, approval of a config changed by hand, rollback, trial decisions, automatic-delegation consent,
- * and reset. None of them calls a model or sends a message. Everything they persist belongs to the
+ * and reset. None of them calls a model or sends a message; a result adjustment picked from the full status is handed
+ * to the live run's own guarded adapter, the one `/storm adjust` uses. Everything they persist belongs to the
  * current native OMP session under its profile (`ProjectState.sessionDir`); the current work tree is only the target
  * an approval is bound to, never a storage key. A config is approved only by the exact "승인" in Storm's dialog; the
  * first such approval initializes automatic delegation, later changes need its own exact choice, and reset deletes
@@ -33,6 +34,7 @@ import { clearLastTeam, lastTeamPath, loadLastTeam, saveLastTeam } from "./appro
 import { unapprovedShadows } from "./approval/shadow.ts";
 import { teamSelectors } from "./policy/model-check.ts";
 import { roleTitle } from "./roles.ts";
+import { type AdjustMenu, type AdjustMenuChoice, type AdjustOutcome, safeLabel, sameAdjustChoice } from "./runtime/adjust.ts";
 import { closeoutHandoff } from "./runtime/closeout.ts";
 import { acquireSessionLease } from "./runtime/lease.ts";
 import { lastRun, runsDir } from "./runtime/run.ts";
@@ -88,6 +90,19 @@ export interface FlowEnv extends ProjectEnv {
 	autoEnabled?: () => boolean;
 	/** What the host can tell for the preflight report (modes, isolation, credentials); absent where it cannot say. */
 	preflightHost?: () => PreflightHost;
+	/** This session's lane view switch, the same one `/storm view` flips; only the user's own live terminal hands it over. */
+	laneView?: { enabled: () => boolean; toggle: () => void };
+	/**
+	 * The live run's offered result adjustments and the one guarded adapter that applies a pick; only the user's own
+	 * terminal has it. `menu` is undefined (or has no choices) when nothing can be adjusted now; `apply` checks the run,
+	 * plan revision and settled attempt the menu was read at again and refuses a stale pick with its reason.
+	 */
+	resultAdjustment?: {
+		menu: () => AdjustMenu | undefined;
+		apply: (menu: AdjustMenu, choice: AdjustMenuChoice) => Promise<AdjustOutcome>;
+	};
+	/** Whether `/storm reconcile` could release a fence now: the host's guarded, bounded probe; absent where it cannot say. */
+	integrationRecoveryAvailable?: () => Promise<boolean>;
 }
 
 type OkState = ProjectState & { config: Extract<ConfigLoad, { status: "ok" }> };
@@ -761,11 +776,17 @@ async function statusView(env: FlowEnv, state: ProjectState, opts: { quota: bool
 /**
  * The status as text from one project read. `info` collects TUI semantic spans. The model can read the bounded final
  * handoff on explicit status only for this session and target; an unrelated active run does not get that handoff.
- * The full user report names the target this session's approval covers.
+ * The full user report names the target this session's approval covers, and `/storm reconcile` in its overview only
+ * when the host's guarded probe affirms a fence that command could release.
  */
 async function statusMarkdown(env: FlowEnv, opts: { quota: boolean }, info?: InfoLine[]): Promise<string> {
 	const state = await loadProjectState(env);
-	const view = await statusView(env, state, { quota: opts.quota, user: opts.quota, storage: opts.quota });
+	// The reconcile pointer is the user's alone, and only on the host's affirmation: absent, failed or negative is none.
+	const probe = opts.quota ? env.integrationRecoveryAvailable : undefined;
+	const [view, recovery] = await Promise.all([
+		statusView(env, state, { quota: opts.quota, user: opts.quota, storage: opts.quota }),
+		probe === undefined ? false : probe().then(ok => ok === true, () => false),
+	]);
 	if (!opts.quota) {
 		const last = view.lastRun;
 		if (
@@ -787,7 +808,7 @@ async function statusMarkdown(env: FlowEnv, opts: { quota: boolean }, info?: Inf
 			}
 		}
 	}
-	const body = renderStatus(view, env.now(), opts.quota ? "user" : "model", info);
+	const body = renderStatus(view, env.now(), opts.quota ? "user" : "model", info, undefined, recovery);
 	return opts.quota ? `${body}\n\n### 적용 범위\n- ${targetScopeLine(state.repo.root)}` : body;
 }
 
@@ -800,11 +821,127 @@ export async function statusText(env: FlowEnv, opts: { quota: boolean }): Promis
 	return statusMarkdown(env, opts);
 }
 
-/** `/storm status`: the whole status to read and close. It never asks anything. */
+/** The full status's one action; the report port leads it with its own key (`a 결과 조정`). */
+const ADJUST_ACTION = "결과 조정";
+
+/**
+ * `/storm status`: the whole status to read and close; opening, scrolling and closing it never change anything.
+ * While the live run offers result adjustments and the host can draw a report action, the same report offers
+ * `a 결과 조정`: only that explicit key opens the chooser (Esc, Enter or closing adjusts nothing), and an offer that
+ * changed while the report was open is refused instead of being read off what replaced it. No offer, or no host that
+ * can take the key (RPC, print), is the plain report with no adjustment guide.
+ */
 export async function statusFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 	const info: InfoLine[] = [];
 	const markdown = await statusMarkdown(env, { quota: true }, info);
-	await ui.report("Storm 현황", markdown, info);
+	const reportAction = ui.reportAction?.bind(ui);
+	const adjustment = env.resultAdjustment;
+	const menu = reportAction && adjustment ? offeredAdjustments(adjustment) : undefined;
+	if (reportAction === undefined || adjustment === undefined || menu === undefined) {
+		await ui.report("Storm 현황", markdown, info);
+		return;
+	}
+	if (!(await reportAction("Storm 현황", markdown, info, ADJUST_ACTION))) return;
+	if (stopIfStale(env, ui)) return;
+	if (!sameAdjustMenu(menu, offeredAdjustments(adjustment))) {
+		ui.notify(ADJUST_STALE, "warning");
+		return;
+	}
+	await adjustResultsFlow(env, ui, adjustment, menu);
+}
+
+/** The live run's offer when it has at least one choice; nothing to pick is no offer. */
+function offeredAdjustments(adjustment: NonNullable<FlowEnv["resultAdjustment"]>): AdjustMenu | undefined {
+	const menu = adjustment.menu();
+	return menu !== undefined && menu.choices.length > 0 ? menu : undefined;
+}
+
+/** The same run at the same plan revision offering the same choices: what the user read is still what can be picked. */
+function sameAdjustMenu(shown: AdjustMenu, now: AdjustMenu | undefined): boolean {
+	return (
+		now !== undefined &&
+		now.runId === shown.runId &&
+		now.planRevision === shown.planRevision &&
+		now.choices.length === shown.choices.length &&
+		shown.choices.every(choice => now.choices.some(offered => sameAdjustChoice(offered, choice)))
+	);
+}
+
+const ADJUST_STALE = "현황을 보는 사이 실행이나 조정할 수 있는 결과가 바뀌어 아무것도 조정하지 않았습니다. /storm status 에서 다시 확인하세요.";
+const NOT_ADJUSTED = "결과를 조정하지 않았습니다.";
+/** The action word each row leads with; the result's own name follows it. */
+const ADJUST_VERB: Record<AdjustMenuChoice["kind"], string> = { exclude: "제외", retry: "다시 시도" };
+/** What each action does and does not do, for the chooser and the exclusion's confirmation. */
+const ADJUST_EFFECT: Record<AdjustMenuChoice["kind"], string> = {
+	exclude: "제외: 아직 손대지 않은 그 결과를 이 실행이 채울 목표에서 뺍니다. 워커를 멈추거나 쓴 내용을 되돌리지 않고, 다른 레인의 증거도 지우지 않습니다.",
+	retry: "다시 시도: 호스트가 끝냈지만 채우지 못한 그 결과를 같은 경로로 한 번 더 시도하게 합니다. 받아들인 결과·승인·예산은 건드리지 않습니다.",
+};
+/** The exclusion's own consent option. */
+const EXCLUDE_CONFIRM = "결과 제외";
+const ADJUST_CLOSE = "close";
+
+/** A result as the user knows it: its stored name, else its lane's; never an id to type. */
+function resultName(choice: AdjustMenuChoice): string {
+	const label = safeLabel(choice.label);
+	if (label !== "") return visible(label);
+	const lane = safeLabel(choice.laneName);
+	return lane === "" ? "이름 없는 결과" : `${visible(lane)} 레인 결과`;
+}
+
+/**
+ * One row per offered choice: the action and the result's name, its lane beside it. Rows that would read the same carry
+ * the lane on the label itself, since a host without row descriptions shows only labels; values are positions in `choices`.
+ */
+function adjustRows(choices: readonly AdjustMenuChoice[]): UiChoiceRow[] {
+	const plain = choices.map(choice => `${ADJUST_VERB[choice.kind]} · ${resultName(choice)}`);
+	const used = new Set<string>();
+	return choices.map((choice, index) => {
+		const base = plain[index]!;
+		const lane = visible(safeLabel(choice.laneName));
+		const shared = lane !== "" && plain.filter(text => text === base).length > 1;
+		const named = shared ? `${base} (레인 ${lane})` : base;
+		let label = named;
+		for (let n = 2; used.has(label); n++) label = `${named} (${n})`;
+		used.add(label);
+		return { value: String(index), label, ...(!shared && lane !== "" ? { description: `레인 ${lane}` } : {}) };
+	});
+}
+
+/**
+ * The result adjustment chooser, reached only by the full status's explicit `a`: the offered choices by action, name
+ * and lane, never an id to type. An exclusion asks once more. The pick goes through the one guarded adapter, which
+ * refuses a run, plan revision or attempt that changed since the menu was read, and its outcome is said as the exact
+ * `/storm adjust` says it.
+ */
+async function adjustResultsFlow(env: FlowEnv, ui: UiPort, adjustment: NonNullable<FlowEnv["resultAdjustment"]>, menu: AdjustMenu): Promise<void> {
+	const rows = adjustRows(menu.choices);
+	const kinds = (["exclude", "retry"] as const).filter(kind => menu.choices.some(choice => choice.kind === kind));
+	const picked = await selectChoiceRow(ui, "조정할 결과를 고르세요", [...rows, { value: ADJUST_CLOSE, label: MENU.close }], {
+		title: `${STORM_MARK} · 결과 조정`,
+		markdown: [...kinds.map(kind => `- ${ADJUST_EFFECT[kind]}`), ...(kinds.includes("exclude") ? ["- 제외는 고른 뒤 한 번 더 확인합니다."] : [])].join("\n"),
+	});
+	if (stopIfStale(env, ui)) return;
+	const index = rows.findIndex(row => row.value === picked);
+	const choice = index < 0 ? undefined : menu.choices[index];
+	if (choice === undefined) {
+		ui.notify(NOT_ADJUSTED);
+		return;
+	}
+	if (choice.kind === "exclude") {
+		const lane = visible(safeLabel(choice.laneName));
+		const answer = await ui.select("이 결과를 이 실행에서 제외할까요?", [EXCLUDE_CONFIRM, CANCEL], {
+			title: "결과 제외",
+			markdown: [`- 결과: ${resultName(choice)}`, ...(lane !== "" ? [`- 레인: ${lane}`] : []), "", ADJUST_EFFECT.exclude].join("\n"),
+			consent: [EXCLUDE_CONFIRM],
+		});
+		if (stopIfStale(env, ui)) return;
+		if (answer !== EXCLUDE_CONFIRM) {
+			ui.notify(NOT_ADJUSTED);
+			return;
+		}
+	}
+	const outcome = await adjustment.apply(menu, choice);
+	ui.notify(outcome.ok ? outcome.text : `Storm 실행 조정을 적용하지 않았습니다: ${outcome.reason}`, outcome.ok ? "info" : "warning");
 }
 
 /** The subagents of this session with their context and follow-up state. */
@@ -933,31 +1070,35 @@ async function rollbackFlow(env: FlowEnv, ui: UiPort, state: ProjectState, optio
 
 const MENU = {
 	resume: "끝나지 않은 실행 이어 가기",
+	status: "전체 현황",
+	agents: "워커 찾기",
+	laneView: "레인 뷰",
+	auto: "자동 위임",
+	settings: "설정",
 	setup: "팀 다시 설정",
 	models: "모델 점검",
-	agents: "서브에이전트",
-	auto: "자동 위임",
-	status: "전체 현황",
 	rollback: "이전 승인으로 되돌리기",
 	reset: "초기화",
 	close: "닫기",
 } as const;
 
 /**
- * The hub's actions, stable across label and description changes. A row's value is dispatched here; its label and
- * description only say what the row does and show the state it acts on.
+ * The hub's and its 설정 panel's actions, stable across label and description changes. A row's value is dispatched
+ * here; its label and description only say what the row does and show the state it acts on.
  */
 const HUB = {
 	resume: "resume",
-	setup: "setup",
-	editModels: "edit-models",
-	approveStop: "approve-stop",
-	models: "models",
+	status: "status",
 	agents: "agents",
+	approveStop: "approve-stop",
+	laneView: "lane-view",
 	auto: "auto",
+	settings: "settings",
+	editModels: "edit-models",
+	models: "models",
+	setup: "setup",
 	rollback: "rollback",
 	reset: "reset",
-	status: "status",
 	close: "close",
 } as const;
 
@@ -967,6 +1108,8 @@ function autoRowText(view: StatusView): string {
 	if (view.autoDelegation !== "blocked") return "꺼짐";
 	return view.autoModeProblem === undefined ? "켜짐 · 팀 승인 대기" : "켜짐 · 실행 차단";
 }
+
+const RESUME_BUSY = "메뉴를 연 사이 Storm 실행이 시작되어 이어 가지 않았습니다. 실행이 끝난 뒤 /storm 에서 다시 확인하세요.";
 
 /**
  * Use keyed rows on the native UI and map the simple selector's labels on ports without that surface.
@@ -1128,8 +1271,10 @@ async function lastTeamFlow(env: FlowEnv, ui: UiPort, state: ProjectState): Prom
 
 /**
  * Bare `/storm`: sets up this session without a config, shows the errors of an invalid one, asks for approval while
- * something is unapproved for the current target, and otherwise opens the menu with the status in view. Returns true
- * when the user reset this session's Storm data.
+ * something is unapproved for the current target, and otherwise opens the menu with the status in view. The menu leads
+ * with what the present state needs: idle, a trusted resume first; during a run, the full status and the worker
+ * finder, with a model stop's approval beside them. The lane view and automatic delegation switches follow, and 설정
+ * holds what changes the team or this session's data. Returns true when the user reset this session's Storm data.
  */
 export async function hubFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 	let state = await loadProjectState(env);
@@ -1154,44 +1299,51 @@ export async function hubFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 	}
 	// The trial dialog may already have reported a switch; never build or act on its menu afterwards.
 	if (!env.stillOwner()) return false;
-	const [view, rollbacks, resume] = await Promise.all([
+	const [view, rollbacks, candidate, modelStop] = await Promise.all([
 		statusView(env, state, { quota: false, user: true, ...(trials ? { trials } : {}) }),
 		rollbackOptions(state),
 		// A run in progress cannot be resumed: the row would only lead to a refusal.
 		env.startRun && env.activeRun?.() === undefined ? findResumeCandidate(state.sessionDir, { repoId: state.repo.repoId, root: state.repo.root }) : undefined,
+		// A worker the model check stopped ran on what its role does not approve; offer exactly that, through the approval.
+		ui.pickModel && state.config.status === "ok" ? newestModelStop(state.sessionDir, state.config.config).catch(() => undefined) : undefined,
 	]);
+	if (stopIfStale(env, ui)) return false;
+	// Read again after the awaits: a run that started meanwhile makes the menu a busy one and its resume candidate stale.
+	const busy = env.activeRun?.() !== undefined;
+	const resume = busy ? undefined : candidate;
+	const adjustable = ui.reportAction !== undefined && env.resultAdjustment !== undefined && offeredAdjustments(env.resultAdjustment) !== undefined;
 	const rows: UiChoiceRow[] = [];
 	// The trusted candidate from the same read as the panel decides whether a resume row exists at all.
 	if (resume) rows.push({ value: HUB.resume, label: MENU.resume, description: resumeRunLine(resume).replace(/^- /, "") });
-	rows.push({ value: HUB.setup, label: MENU.setup });
-	if (ui.pickModel) rows.push({ value: HUB.editModels, label: EDIT_MODELS });
-	// A worker the model check stopped ran on what its role does not approve; offer exactly that, through the approval.
-	const modelStop = ui.pickModel && state.config.status === "ok"
-		? await newestModelStop(state.sessionDir, state.config.config).catch(() => undefined)
-		: undefined;
-	if (modelStop) rows.push({ value: HUB.approveStop, label: modelStopLabel(modelStop), description: "승인 밖 모델로 워커가 멈췄습니다" });
-	rows.push({ value: HUB.models, label: MENU.models });
-	// The status view already read this session's agents; do not query the same trusted list again.
-	if (view.agents?.length) rows.push({ value: HUB.agents, label: MENU.agents });
-	rows.push({ value: HUB.auto, label: MENU.auto, description: autoRowText(view) });
-	if (rollbacks.length) rows.push({ value: HUB.rollback, label: MENU.rollback });
-	rows.push({ value: HUB.reset, label: MENU.reset });
 	rows.push({ value: HUB.status, label: MENU.status, description: "/storm status" });
+	// The status view already read this session's agents; do not query the same trusted list again. `/hub` is named
+	// only where this host has omp's hub.
+	if (busy || view.agents?.length) {
+		rows.push({ value: HUB.agents, label: MENU.agents, description: env.hasHub === true ? "레인·별칭 ↔ /hub 이름" : "레인·별칭 ↔ 워커 이름" });
+	}
+	if (modelStop) rows.push({ value: HUB.approveStop, label: modelStopLabel(modelStop), description: "승인 밖 모델로 워커가 멈췄습니다" });
+	if (env.laneView) rows.push({ value: HUB.laneView, label: MENU.laneView, description: env.laneView.enabled() ? "켜짐" : "꺼짐" });
+	rows.push({ value: HUB.auto, label: MENU.auto, description: autoRowText(view) });
+	rows.push({
+		value: HUB.settings,
+		label: MENU.settings,
+		description: ["모델", "팀", ...(rollbacks.length ? ["되돌리기"] : []), ...(busy ? [] : ["초기화"])].join(" · "),
+	});
 	rows.push({ value: HUB.close, label: MENU.close });
 	const info: InfoLine[] = [];
-	const brief = renderStatusBrief(hubStatusView(view, resume), env.now(), info, resume !== undefined);
+	const brief = renderStatusBrief(hubStatusView(view, resume), env.now(), info, resume !== undefined, undefined, adjustable);
 	const choice = await selectChoiceRow(ui, "Storm 메뉴", rows, {
 		title: "Storm 현황",
 		markdown: [brief, `- ${targetScopeLine(state.repo.root)}`].join("\n\n"),
 		...(info.length ? { info } : {}),
 	});
 	if (stopIfStale(env, ui)) return false;
-	if (choice === HUB.resume && resume) await startResume(env, ui, resume);
-	else if (choice === HUB.setup) await setupFlow(env, ui);
-	else if (choice === HUB.editModels) {
-		// The approved team as it is, never a recommendation: this change only replaces the picked slot.
-		await editModelSlots(env, ui, (state as OkState).config.config, { state, summary: EDIT_MODELS, context: targetScopeLine(state.repo.root) });
-	} else if (choice === HUB.approveStop && modelStop) {
+	if (choice === HUB.resume && resume) {
+		if (env.activeRun?.() !== undefined) ui.notify(RESUME_BUSY, "warning");
+		else await startResume(env, ui, resume);
+	} else if (choice === HUB.status) await statusFlow(env, ui);
+	else if (choice === HUB.agents) await agentsFlow(env, ui);
+	else if (choice === HUB.approveStop && modelStop) {
 		const approved = await editModelSlots(env, ui, (state as OkState).config.config, { state, summary: modelStopLabel(modelStop), context: targetScopeLine(state.repo.root), prefill: modelStop });
 		// Only when what was approved really covers the stop (the user may have picked another model in the picker).
 		const now = approved ? await loadProjectState(env).catch(() => undefined) : undefined;
@@ -1200,12 +1352,38 @@ export async function hubFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 			ui.notify(told.user);
 			if (modelStop.live) noteRunNotice(modelStop.runId, told.director);
 		}
-	} else if (choice === HUB.models) await modelsFlow(env, ui);
-	else if (choice === HUB.agents) await agentsFlow(env, ui);
+	} else if (choice === HUB.laneView) env.laneView?.toggle();
 	else if (choice === HUB.auto) await autoDelegationFlow(env, ui);
+	else if (choice === HUB.settings) return settingsFlow(env, ui, state as OkState, rollbacks);
+	return false;
+}
+
+/**
+ * The hub's 설정 panel: model edit, model check, team setup, rollback and reset. Each row opens its own dialog with its
+ * own consent (the approval, the rollback confirmation, the exact "초기화"); the panel itself approves, restores or
+ * deletes nothing. Reset is not offered while a run is live, and `resetFlow` still refuses a run that starts after.
+ * Returns true when the user reset this session's Storm data.
+ */
+async function settingsFlow(env: FlowEnv, ui: UiPort, state: OkState, rollbacks: readonly RollbackOption[]): Promise<boolean> {
+	const rows: UiChoiceRow[] = [];
+	if (ui.pickModel) rows.push({ value: HUB.editModels, label: EDIT_MODELS });
+	rows.push({ value: HUB.models, label: MENU.models });
+	rows.push({ value: HUB.setup, label: MENU.setup });
+	if (rollbacks.length) rows.push({ value: HUB.rollback, label: MENU.rollback });
+	if (env.activeRun?.() === undefined) rows.push({ value: HUB.reset, label: MENU.reset });
+	rows.push({ value: HUB.close, label: MENU.close });
+	const scope = targetScopeLine(state.repo.root);
+	const choice = await selectChoiceRow(ui, "Storm 설정", rows, {
+		title: `${STORM_MARK} · 설정`,
+		markdown: [`- ${visible(teamSummaryLine(state.config.config))}`, `- ${scope}`].join("\n"),
+	});
+	if (stopIfStale(env, ui)) return false;
+	// The approved team as it is, never a recommendation: this change only replaces the picked slot.
+	if (choice === HUB.editModels) await editModelSlots(env, ui, state.config.config, { state, summary: EDIT_MODELS, context: scope });
+	else if (choice === HUB.models) await modelsFlow(env, ui);
+	else if (choice === HUB.setup) await setupFlow(env, ui);
 	else if (choice === HUB.rollback) await rollbackFlow(env, ui, state, rollbacks);
 	else if (choice === HUB.reset) return resetFlow(env, ui);
-	else if (choice === HUB.status) await statusFlow(env, ui);
 	return false;
 }
 

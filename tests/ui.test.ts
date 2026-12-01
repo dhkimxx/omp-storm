@@ -384,6 +384,83 @@ describe("TUI", () => {
 		}
 	});
 
+	test("an action leads the key hint on a narrow terminal, tabs still switch and scroll, and a pressed `a` takes it", async () => {
+		const info: InfoLine[] = [];
+		const markdown = statusMarkdown(info);
+		const host = fakeHost({
+			mode: "tui",
+			hasUI: true,
+			rows: 24,
+			columns: 36,
+			async driveOverlay(view) {
+				const hint = (): string => view.screen().filter(row => row.length > 0).at(-1)!.trimStart();
+				// Too narrow for the whole hint: the scroll keys are cut, the action is not.
+				expect(hint().startsWith("a 결과 조정 · ")).toBe(true);
+				expect(hint()).not.toContain("닫기");
+				expect(Bun.stringWidth(hint())).toBeLessThanOrEqual(36);
+				view.resize(60, 24);
+				expect(hint().startsWith("a 결과 조정 · ←→·Tab")).toBe(true);
+				// A release, a held key's repeat and an uppercase A take nothing.
+				view.press("a", { kind: "release" });
+				view.press("a", { kind: "repeat" });
+				view.press("shift+a", { text: "A" });
+				expect(view.closed()).toBe(false);
+				view.press("2");
+				const top = view.text();
+				expect(top).toContain("역할별 모델");
+				view.press("end");
+				expect(view.text()).toContain("필수 검사");
+				view.press("home");
+				expect(view.text()).toBe(top);
+				view.press("right");
+				expect(view.text()).toContain("status-provider");
+				view.press("a");
+				expect(view.closed()).toBe(true);
+			},
+		});
+		expect(await createUiPort(host.pi, host.ctx).reportAction?.("Storm 현황", markdown, info, "결과 조정")).toBe(true);
+		expect(host.overlays).toBe(1);
+		expect(host.sent).toEqual([]);
+	});
+
+	test("Esc, Enter, q and a view the host could not open take no action; a blank label and a plain report offer none", async () => {
+		const info: InfoLine[] = [];
+		const markdown = statusMarkdown(info);
+		/** Opens a view, presses `keys`, and tells its hint, whether it was still open before the last key, and its answer. */
+		const run = async (keys: string[], open: (ui: UiPort) => Promise<unknown>) => {
+			let hint = "";
+			let openBeforeLast = false;
+			const host = fakeHost({
+				mode: "tui",
+				hasUI: true,
+				rows: 24,
+				columns: 60,
+				async driveOverlay(view) {
+					hint = view.screen().filter(row => row.length > 0).at(-1)!.trimStart();
+					for (const key of keys.slice(0, -1)) view.press(key);
+					openBeforeLast = !view.closed();
+					view.press(keys.at(-1)!);
+				},
+			});
+			const result = await open(createUiPort(host.pi, host.ctx));
+			return { hint, openBeforeLast, result };
+		};
+		for (const key of ["escape", "enter", "q"]) {
+			const closed = await run([key], ui => ui.reportAction!("Storm 현황", markdown, info, "결과 조정"));
+			expect(closed.hint.startsWith("a 결과 조정")).toBe(true);
+			expect(closed.result).toBe(false);
+		}
+		// Without a label, or in a plain report, `a` is no key: the hint does not offer it and the view stays open.
+		const blank = await run(["a", "escape"], ui => ui.reportAction!("Storm 현황", markdown, info, " "));
+		expect(blank).toEqual({ hint: expect.stringMatching(/^←→·Tab/), openBeforeLast: true, result: false });
+		const plain = await run(["a", "escape"], ui => ui.report("Storm 현황", markdown, info));
+		expect(plain.hint.startsWith("←→·Tab")).toBe(true);
+		expect(plain.openBeforeLast).toBe(true);
+		const host = fakeHost({ mode: "tui", hasUI: true });
+		const unopened = { ...host.ctx, ui: { ...host.ctx.ui, custom: async () => undefined } } as unknown as ExtensionContext;
+		expect(await createUiPort(host.pi, unopened).reportAction!("Storm 현황", markdown, info, "결과 조정")).toBe(false);
+	});
+
 	test("a context that does not fit adds one option that opens it whole, then the selector comes back", async () => {
 		const host = fakeHost({ mode: "tui", hasUI: true, rows: 30, answers: [options => options.at(-1), "a"] });
 		const ui = createUiPort(host.pi, host.ctx);
@@ -435,10 +512,10 @@ describe("TUI", () => {
 				const plan = { submittedAt: new Date(0).toISOString(), workers: { implementer: 3 }, lanes };
 				live.show(liveCtx, runRecord({ runId: "run-dock", status: "running", plan }), "working");
 				mounted?.text();
-				// The status row, then the stage's five rows beside the trunk and three lanes (the stage's own picture and
-				// phrase, not padding): what the widget draws is what it reports.
+				// The status row, then the stage's four picture rows beside the trunk and three lanes (the stage's own
+				// picture, no phrase row and no padding): what the widget draws is what it reports.
 				widgetRows = mounted!.screen().length;
-				expect(widgetRows).toBe(6);
+				expect(widgetRows).toBe(5);
 				expect(liveWidgetRows()).toBe(widgetRows);
 			}
 			try {
@@ -771,6 +848,12 @@ describe("hosts that draw no components", () => {
 		}
 		expect(host.overlays).toBe(0);
 	});
+
+	test("no action report is offered: no key there could take it", () => {
+		for (const host of [fakeHost({ mode: "rpc", hasUI: true }), fakeHost({ mode: "print", hasUI: false })]) {
+			expect(createUiPort(host.pi, host.ctx).reportAction).toBeUndefined();
+		}
+	});
 });
 
 describe("closeout records", () => {
@@ -840,6 +923,11 @@ describe("a host whose terminal looks cannot load", () => {
 		expect(host.overlays).toBe(0);
 		expect(host.sent).toHaveLength(1);
 		expect(String(host.sent[0]!.message.content)).toContain("본문");
+	});
+
+	test("no action report is offered: its transcript copy could not take it", () => {
+		const host = fakeHost({ mode: "tui", hasUI: true });
+		expect(createUiPort(host.pi, host.ctx).reportAction).toBeUndefined();
 	});
 
 	test("an approval's context is held in the transcript before consent is offered", async () => {
@@ -1052,14 +1140,19 @@ describe("accepting on a small terminal", () => {
 		await hubFlow(env, unapproved.ui);
 		expect(unapproved.dialogs[0]?.context.consent).toEqual([APPROVE]);
 
-		// The ordinary rollback item needs consent on the next screen; the menu itself changes nothing.
+		// Rollback lives in 설정, and its own confirmation needs consent; neither the menu nor 설정 changes anything.
 		const state = await loadProjectState(env);
 		await approveAndSave(state, TEAM, { shadowedAgents: state.shadows });
 		await approveAndSave(await loadProjectState(env), { ...TEAM, rounds: 2 }, { shadowedAgents: state.shadows });
-		const rollback = recordingUi(["이전 승인으로 되돌리기", 0]);
+		// 설정, then rollback, then the first earlier approval (its list carries no context), then the confirmation.
+		const rollback = recordingUi(["설정", "이전 승인으로 되돌리기", 0]);
 		await hubFlow(env, rollback.ui);
-		const [menu, confirm] = rollback.dialogs;
+		expect(rollback.dialogs).toHaveLength(3);
+		const [menu, settings, confirm] = rollback.dialogs;
+		expect(menu?.options).not.toContain("이전 승인으로 되돌리기");
+		expect(settings?.options).toContain("이전 승인으로 되돌리기");
 		expect(menu?.context.consent).toBeUndefined();
+		expect(settings?.context.consent).toBeUndefined();
 		expect(confirm?.context.consent).toEqual([confirm!.options[0]!]);
 
 		// Reset: everything but the cancel deletes.

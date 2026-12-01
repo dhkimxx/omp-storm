@@ -20,7 +20,8 @@
  * the widget returns the stage's text tier in those cells. The script asks the product for the T1 picture of the same
  * snapshot at the same moment (`stagePicture`, encoded by `encodeStageFrame` exactly as the image channel sends it) and
  * writes it with the cell box it covers (`stage`: base64 PNG, column, row, columns, rows); a rasteriser draws the PNG
- * scaled into that box instead of the text there. The phrase row below the box is text in the product too.
+ * scaled into that box instead of the text there. Rows below the box (the graph's last row when it is taller than the
+ * picture) are text in the product too.
  *
  * Two clocks. The script and the playback run in "story" time (one frame per widget tick). The run the widget sees
  * lasts `runPerStory` times longer: the fake clock moves that much per tick, so the lanes grow long across the 30 s time
@@ -260,8 +261,6 @@ interface StageCut {
 	row: number;
 	columns: number;
 	rows: number;
-	/** The phrase row's text: which species and why. */
-	phrase: string;
 }
 
 interface Frame {
@@ -309,10 +308,9 @@ export function playRun(story: Story, options: { columns: number; rows: number; 
 		const lines = realView(snapshot, cols, t, frameOptions, tier);
 		const parts = frameModule.laneViewParts(snapshot, cols, t, frameOptions);
 		if (parts === undefined) return lines;
-		const rows = parts.rows - 1;
-		const picture = stagePicture(snapshot, parts.stageCols, rows, t, { motion: frameOptions.motion, dark: frameOptions.dark }, "t1");
+		const picture = stagePicture(snapshot, parts.stageCols, parts.rows, t, { motion: frameOptions.motion, dark: frameOptions.dark }, "t1");
 		const png = encodeStageFrame({ w: picture.w, h: picture.h, rgb: picture.rgb, dark: frameOptions.dark, laneColours: stageLaneColours(snapshot, frameOptions.dark) });
-		cuts.push({ lines: lines.length, stage: { png, column: 0, columns: parts.stageCols, rows, phrase: picture.phrase } });
+		cuts.push({ lines: lines.length, stage: { png, column: 0, columns: parts.stageCols, rows: parts.rows } });
 		return lines;
 	});
 	const frames: Frame[] = [];
@@ -334,19 +332,6 @@ export function playRun(story: Story, options: { columns: number; rows: number; 
 		live.clear();
 	}
 	return frames;
-}
-
-/** The phrase rows the stage showed and from when, so a run of the script says which species played when. */
-function castSummary(frames: readonly Frame[]): string {
-	const spans: string[] = [];
-	let last: string | undefined;
-	for (const frame of frames) {
-		const phrase = frame.stage?.phrase ?? "(no stage)";
-		if (phrase === last) continue;
-		spans.push(`  ${(frame.t / 1000).toFixed(2).padStart(5)} s  ${phrase}`);
-		last = phrase;
-	}
-	return spans.join("\n");
 }
 
 const USAGE = "usage: bun scripts/lane-clip.ts --out FILE [--story stage|lanes] [--columns N] [--rows N] [--tick MS]";
@@ -381,7 +366,7 @@ function main(): void {
 	const staged = frames.filter(frame => frame.stage !== undefined).length;
 	process.stderr.write(
 		`wrote ${out}: ${storyName} story, ${frames.length} frames (${staged} with a stage picture), ${columns} columns, up to ${height} rows, ` +
-			`${(story.clipMs / 1000).toFixed(1)} s of story, a run of ${(runMs / 1000).toFixed(1)} s\n${staged > 0 ? `${castSummary(frames)}\n` : ""}`,
+			`${(story.clipMs / 1000).toFixed(1)} s of story, a run of ${(runMs / 1000).toFixed(1)} s\n`,
 	);
 	process.exit(0);
 }

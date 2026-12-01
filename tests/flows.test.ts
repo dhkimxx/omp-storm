@@ -9,6 +9,7 @@ import { validateConfig } from "../src/config/schema.ts";
 import { configPath, serializeConfig } from "../src/config/store.ts";
 import { prepareAnalysis } from "../src/context.ts";
 import { agentsFlow, approveAndSave, autoDelegationFlow, type FlowEnv, hubFlow, resetFlow, resumeFlow, setupFlow, statusFlow, statusText } from "../src/flows.ts";
+import type { AdjustMenu, AdjustMenuChoice, AdjustOutcome } from "../src/runtime/adjust.ts";
 import { initializeAutoDelegation, readAutoDelegationChoice, writeAutoDelegation } from "../src/approval/auto.ts";
 import { ROLES, roleTitle } from "../src/roles.ts";
 import { writeRun } from "../src/runtime/run.ts";
@@ -19,7 +20,7 @@ import { BROWSE, FIELD, NONE } from "../src/setup/form.ts";
 import { recommendedConfig } from "../src/view/setup.ts";
 import { isApproved, loadProjectState } from "../src/state.ts";
 import type { RunRequestResult } from "../src/tool/host.ts";
-import type { FormData, RunRecord, RunSpec, StormConfig, TrialConfig, UiChoiceRow, UiPort } from "../src/types.ts";
+import type { FormData, InfoLine, RunRecord, RunSpec, StormConfig, TrialConfig, UiChoiceRow, UiPort } from "../src/types.ts";
 import { APPROVE, CANCEL } from "../src/proposals/present.ts";
 import { agentEntry, runRecord } from "./fixtures.ts";
 import { type Answer, git, gitRepo, makeProject, model, pick, type ScriptedUi, scriptedUi, TEAM, type TestProject, withSession } from "./support.ts";
@@ -36,7 +37,6 @@ const NOW = Date.parse("2026-11-20T09:30:00Z");
 const FIRST = pick(0);
 const SECOND = pick(1);
 const THIRD = pick(2);
-const FOURTH = pick(3);
 const LAST = pick(-1);
 const PICK_BY_ROLE = "역할별로 고르기";
 const EDIT_MODELS = "모델·effort 수정";
@@ -48,6 +48,17 @@ const AUTO = { enable: "자동 위임 켜기", disable: "자동 위임 끄기" }
 /** The hub's action label; its state is the row's description, never part of the action. */
 const AUTO_ROW = "자동 위임";
 const AUTO_DISCLOSURE = "승인하면 이 세션의 자동 위임이 켜집니다";
+/** The hub's and its 설정 panel's rows by label; tests choose by these, the rows' stable values are the dispatch contract. */
+const STATUS_ROW = "전체 현황";
+const FIND_WORKER = "워커 찾기";
+const LANE_VIEW = "레인 뷰";
+const SETTINGS = "설정";
+const MODEL_CHECK = "모델 점검";
+const SETUP_ROW = "팀 다시 설정";
+const ROLLBACK = "이전 승인으로 되돌리기";
+const RESET_ROW = "초기화";
+const RESUME_ROW = "끝나지 않은 실행 이어 가기";
+const CLOSE = "닫기";
 
 /** An omp catalog row; the real recommender ranks these. */
 const row = (provider: string, id: string, input: number, int: number, efforts = ["low", "medium", "high"]) => ({
@@ -329,7 +340,7 @@ describe("model slot edit", () => {
 		await approve(TEAM);
 		const forms: string[] = [];
 		const calls: Array<{ title: string; current?: { selector: string; effort?: string } }> = [];
-		const f = scriptedUi([EDIT_MODELS, "구현 · 주 모델", APPROVE]);
+		const f = scriptedUi([SETTINGS, EDIT_MODELS, "구현 · 주 모델", APPROVE]);
 		f.ui.form = async (html) => {
 			forms.push(html);
 			return undefined;
@@ -341,13 +352,15 @@ describe("model slot edit", () => {
 		await hubFlow(env, f.ui);
 		expect(forms).toEqual([]);
 		expect(calls).toEqual([{ title: "구현 · 주 모델", current: { selector: "a/i" } }]);
-		expect(f.selects[0]?.options).toContain(EDIT_MODELS);
-		expect(f.selects[1]?.options).toEqual(["탐색 · 주 모델", "탐색 · 폴백", "구현 · 주 모델", "리뷰 · 주 모델", CANCEL]);
-		expect(f.selects[2]?.options).toEqual([APPROVE, KEEP_EDITING, CANCEL]);
+		// The direct edit lives in 설정, never on the hub's first panel.
+		expect(f.selects[0]?.options).not.toContain(EDIT_MODELS);
+		expect(f.selects[1]?.options).toEqual([EDIT_MODELS, MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
+		expect(f.selects[2]?.options).toEqual(["탐색 · 주 모델", "탐색 · 폴백", "구현 · 주 모델", "리뷰 · 주 모델", CANCEL]);
+		expect(f.selects[3]?.options).toEqual([APPROVE, KEEP_EDITING, CANCEL]);
 		// The diff names only the changed slot; no other role or policy row appears.
-		expect(f.selects[2]?.markdown).toContain("구현 모델");
-		expect(f.selects[2]?.markdown).toContain("a/i → c/j:high");
-		expect(f.selects[2]?.markdown).not.toContain("탐색 모델");
+		expect(f.selects[3]?.markdown).toContain("구현 모델");
+		expect(f.selects[3]?.markdown).toContain("a/i → c/j:high");
+		expect(f.selects[3]?.markdown).not.toContain("탐색 모델");
 		const state = await load();
 		expect(state.config.status === "ok" && state.config.config).toEqual({
 			...TEAM,
@@ -365,14 +378,14 @@ describe("model slot edit", () => {
 			},
 		};
 		await approve(multi);
-		const f = scriptedUi([EDIT_MODELS, "탐색 · 폴백 2", APPROVE]);
+		const f = scriptedUi([SETTINGS, EDIT_MODELS, "탐색 · 폴백 2", APPROVE]);
 		f.ui.pickModel = async (title, current) => {
 			expect(title).toBe("탐색 · 폴백 2");
 			expect(current).toEqual({ selector: "c/k", effort: "low" });
 			return { model: model("d/m"), effort: "high" };
 		};
 		await hubFlow(env, f.ui);
-		expect(f.selects[1]?.options).toEqual([
+		expect(f.selects[2]?.options).toEqual([
 			"탐색 · 주 모델", "탐색 · 폴백 1", "탐색 · 폴백 2", "구현 · 주 모델", "리뷰 · 주 모델", CANCEL,
 		]);
 		const state = await load();
@@ -410,7 +423,7 @@ describe("model slot edit", () => {
 
 	test("reverting a staged slot to the approved value keeps the draft honest", async () => {
 		await approve(TEAM);
-		const f = scriptedUi([EDIT_MODELS, "구현 · 주 모델", KEEP_EDITING, "구현 · 주 모델", "리뷰 · 주 모델", APPROVE]);
+		const f = scriptedUi([SETTINGS, EDIT_MODELS, "구현 · 주 모델", KEEP_EDITING, "구현 · 주 모델", "리뷰 · 주 모델", APPROVE]);
 		const picks = [model("c/j"), model("a/i"), model("d/k")];
 		const titles: string[] = [];
 		f.ui.pickModel = async (title) => {
@@ -420,7 +433,7 @@ describe("model slot edit", () => {
 		await hubFlow(env, f.ui);
 		expect(titles).toEqual(["구현 · 주 모델", "구현 · 주 모델", "리뷰 · 주 모델"]);
 		// The final proposal is the reverted implementer plus the reviewer edit, never the earlier c/j.
-		expect(f.selects[5]?.markdown).not.toContain("c/j");
+		expect(f.selects[6]?.markdown).not.toContain("c/j");
 		const state = await load();
 		const saved = state.config.status === "ok" ? state.config.config : undefined;
 		expect(saved?.roles.implementer?.models).toEqual(["a/i"]);
@@ -429,10 +442,10 @@ describe("model slot edit", () => {
 
 	test("the same model keeps its place and only the effort changes", async () => {
 		await approve(TEAM);
-		const f = scriptedUi([EDIT_MODELS, "구현 · 주 모델", APPROVE]);
+		const f = scriptedUi([SETTINGS, EDIT_MODELS, "구현 · 주 모델", APPROVE]);
 		f.ui.pickModel = async () => ({ model: model("a/i"), effort: "high" });
 		await hubFlow(env, f.ui);
-		expect(f.selects[2]?.markdown).toContain("a/i → a/i:high");
+		expect(f.selects[3]?.markdown).toContain("a/i → a/i:high");
 		const state = await load();
 		const saved = state.config.status === "ok" ? state.config.config : undefined;
 		expect(saved?.roles.implementer?.models).toEqual(["a/i:high"]);
@@ -444,30 +457,31 @@ describe("model slot edit", () => {
 		await approve(TEAM);
 		const before = await fileText();
 		const beforeRecords = await (await load()).store.list();
-		const cancelled = scriptedUi([EDIT_MODELS, "구현 · 주 모델", CANCEL]);
+		const cancelled = scriptedUi([SETTINGS, EDIT_MODELS, "구현 · 주 모델", CANCEL]);
 		cancelled.ui.pickModel = async () => undefined;
 		await hubFlow(env, cancelled.ui);
-		// Hub, slot list, and the slot list after the picker was cancelled; no approval was asked.
-		expect(cancelled.selects).toHaveLength(3);
-		expect(cancelled.selects[2]?.options).toEqual(cancelled.selects[1]?.options);
+		// Hub, 설정, slot list, and the slot list after the picker was cancelled; no approval was asked.
+		expect(cancelled.selects).toHaveLength(4);
+		expect(cancelled.selects[3]?.options).toEqual(cancelled.selects[2]?.options);
 		expect(await fileText()).toBe(before);
 		expect(await (await load()).store.list()).toHaveLength(beforeRecords.length);
 
-		const review = scriptedUi([EDIT_MODELS, "구현 · 주 모델", CANCEL]);
+		const review = scriptedUi([SETTINGS, EDIT_MODELS, "구현 · 주 모델", CANCEL]);
 		review.ui.pickModel = async () => ({ model: model("c/j") });
 		await hubFlow(env, review.ui);
-		expect(review.selects[2]?.options).toEqual([APPROVE, KEEP_EDITING, CANCEL]);
+		expect(review.selects[3]?.options).toEqual([APPROVE, KEEP_EDITING, CANCEL]);
 		expect(await fileText()).toBe(before);
 		expect(await (await load()).store.list()).toHaveLength(beforeRecords.length);
 	});
 
 	test("continuing the review keeps the draft and allows another slot edit", async () => {
 		await approve(TEAM);
-		const f = scriptedUi([EDIT_MODELS, "구현 · 주 모델", KEEP_EDITING, "탐색 · 폴백", APPROVE]);
+		const f = scriptedUi([SETTINGS, EDIT_MODELS, "구현 · 주 모델", KEEP_EDITING, "탐색 · 폴백", APPROVE]);
 		const picks = [model("c/j"), model("d/k")];
 		f.ui.pickModel = async () => ({ model: picks.shift()! });
 		await hubFlow(env, f.ui);
 		expect(f.selects.map((select) => select.options)).toEqual([
+			expect.arrayContaining([SETTINGS]),
 			expect.arrayContaining([EDIT_MODELS]),
 			["탐색 · 주 모델", "탐색 · 폴백", "구현 · 주 모델", "리뷰 · 주 모델", CANCEL],
 			[APPROVE, KEEP_EDITING, CANCEL],
@@ -475,8 +489,8 @@ describe("model slot edit", () => {
 			[APPROVE, KEEP_EDITING, CANCEL],
 		]);
 		// The final diff carries both edits made through the same draft.
-		expect(f.selects[4]?.markdown).toContain("c/j");
-		expect(f.selects[4]?.markdown).toContain("d/k");
+		expect(f.selects[5]?.markdown).toContain("c/j");
+		expect(f.selects[5]?.markdown).toContain("d/k");
 		const state = await load();
 		const saved = state.config.status === "ok" ? state.config.config : undefined;
 		expect(saved?.roles.implementer?.models).toEqual(["c/j"]);
@@ -487,11 +501,11 @@ describe("model slot edit", () => {
 	test("a model already in another slot of the role is rejected with an explanation and no save", async () => {
 		await approve(TEAM);
 		const before = await fileText();
-		const f = scriptedUi([EDIT_MODELS, "탐색 · 주 모델", CANCEL]);
+		const f = scriptedUi([SETTINGS, EDIT_MODELS, "탐색 · 주 모델", CANCEL]);
 		f.ui.pickModel = async () => ({ model: model("b/z") });
 		await hubFlow(env, f.ui);
 		// Back at the slot list after the rejection; no approval dialog.
-		expect(f.selects).toHaveLength(3);
+		expect(f.selects).toHaveLength(4);
 		expect(f.notices.some((notice) => notice.level === "warning" && notice.text.includes("이미"))).toBe(true);
 		expect(await fileText()).toBe(before);
 	});
@@ -504,19 +518,19 @@ describe("model slot edit", () => {
 			{ model: model("d/k", { supportsTools: false }) },
 			{ model: model("d/k", { efforts: ["low"] }), effort: "high" as const },
 		]) {
-			const f = scriptedUi([EDIT_MODELS, "구현 · 주 모델", CANCEL]);
+			const f = scriptedUi([SETTINGS, EDIT_MODELS, "구현 · 주 모델", CANCEL]);
 			f.ui.pickModel = async () => picked;
 			await hubFlow(env, f.ui);
 			expect(f.notices.some((notice) => notice.level === "warning")).toBe(true);
 			// The rejection keeps the slot list open and no approval dialog is offered.
-			expect(f.selects).toHaveLength(3);
+			expect(f.selects).toHaveLength(4);
 			expect(await fileText()).toBe(before);
 		}
 	});
 
 	test("editing one slot preserves a legacy role-level effort for the untouched fallback", async () => {
 		await approve(TEAM);
-		const f = scriptedUi([EDIT_MODELS, "탐색 · 주 모델", APPROVE]);
+		const f = scriptedUi([SETTINGS, EDIT_MODELS, "탐색 · 주 모델", APPROVE]);
 		f.ui.pickModel = async () => ({ model: model("c/j"), effort: "high" });
 		await hubFlow(env, f.ui);
 		const state = await load();
@@ -559,11 +573,12 @@ describe("model slot edit", () => {
 		expect(await autoChoice()).toBe("unset");
 	});
 
-	test("without a native picker neither the hub nor the recommendation offers the edit", async () => {
+	test("without a native picker neither the hub, its 설정 nor the recommendation offers the edit", async () => {
 		await approve(TEAM);
-		const hub = scriptedUi(["닫기"]);
+		const hub = scriptedUi([SETTINGS, CLOSE]);
 		await hubFlow(env, hub.ui);
 		expect(hub.selects[0]?.options).not.toContain(EDIT_MODELS);
+		expect(hub.selects[1]?.options).toEqual([MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
 
 		const setup = scriptedUi([CANCEL]);
 		await setupFlow(env, setup.ui);
@@ -991,7 +1006,7 @@ describe("automatic delegation", () => {
 		await hubFlow(env, f.ui);
 		expect(await autoChoice()).toBe("unset");
 		const options = f.selects[0]!.options;
-		expect(options).toEqual(expect.arrayContaining(["팀 다시 설정", "모델 점검", AUTO_ROW, "닫기"]));
+		expect(options).toEqual([STATUS_ROW, AUTO_ROW, SETTINGS, CLOSE]);
 		expect(options).not.toContain("자동 위임으로 전환");
 		expect(f.rows[0]?.find(row => row.label === AUTO_ROW)?.description).toBe("꺼짐");
 		expect(f.selects[0]?.markdown).not.toContain("결정하면 다시 묻지 않습니다");
@@ -1076,14 +1091,14 @@ describe("automatic delegation", () => {
 	test("the hub entry carries the state on its row and opens the same consent", async () => {
 		await approve(TEAM);
 		await settleAuto(false);
-		const f = rowsUi([THIRD, AUTO.enable]);
+		const f = rowsUi([AUTO_ROW, AUTO.enable]);
 		await hubFlow(env, f.ui);
 		expect(f.selects[0]?.options).toContain(AUTO_ROW);
 		expect(f.rows[0]?.find(row => row.label === AUTO_ROW)?.description).toBe("꺼짐");
 		expect(f.selects[1]?.options).toEqual([AUTO.enable, CANCEL]);
 		expect(await autoChoice()).toBe("on");
 
-		const g = rowsUi([THIRD, AUTO.disable]);
+		const g = rowsUi([AUTO_ROW, AUTO.disable]);
 		await hubFlow(env, g.ui);
 		expect(g.selects[0]?.options).toContain(AUTO_ROW);
 		expect(g.rows[0]?.find(row => row.label === AUTO_ROW)?.description).toBe("켜짐");
@@ -1323,39 +1338,42 @@ describe("status and agents", () => {
 });
 
 describe("/storm menu", () => {
-	test("an approved team: the status panel and the menu, with rollback only when an earlier approval exists", async () => {
+	test("an approved team: the status panel and the menu, with rollback in 설정 only when an earlier approval exists", async () => {
 		await approve(TEAM);
 		await settleAuto(false);
-		const f = rowsUi([LAST]);
+		const f = rowsUi([SETTINGS, CLOSE]);
 		expect(await hubFlow(env, f.ui)).toBe(false);
-		expect(f.selects[0]?.options).toHaveLength(6);
+		expect(f.selects[0]?.options).toEqual([STATUS_ROW, AUTO_ROW, SETTINGS, CLOSE]);
 		expect(f.selects[0]?.markdown).toContain(shortHash(configHash(TEAM)));
 		expect(f.rows[0]?.find(row => row.label === AUTO_ROW)?.description).toBe("꺼짐");
-		expect(f.rows[0]?.find(row => row.label === "전체 현황")?.description).toBe("/storm status");
+		expect(f.rows[0]?.find(row => row.label === STATUS_ROW)?.description).toBe("/storm status");
 		// Storage belongs to /storm status, not this panel: the hub neither shows nor scans it.
 		expect(f.selects[0]?.markdown).not.toContain("저장:");
 		expect(f.selects[0]?.markdown).not.toContain("b/r");
 		// No resume pointer: the hub does not claim a resumable run.
 		expect(f.selects[0]?.markdown?.split("\n")[0]).toStartWith(STORM_MARK);
 		expect(f.selects[0]?.markdown).not.toContain("이어가기 가능");
+		expect(f.selects[1]?.options).toEqual([MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
 
 		await approve({ ...TEAM, rounds: 2 });
-		const g = scriptedUi([LAST]);
+		const g = rowsUi([SETTINGS, CLOSE]);
 		await hubFlow(env, g.ui);
-		expect(g.selects[0]?.options).toHaveLength(7);
-		// The subagents table joins the menu while the session has subagents.
-		const h = scriptedUi([THIRD]);
+		expect(g.selects[0]?.options).toEqual([STATUS_ROW, AUTO_ROW, SETTINGS, CLOSE]);
+		expect(g.rows[0]?.find(row => row.label === SETTINGS)?.description).toBe("모델 · 팀 · 되돌리기 · 초기화");
+		expect(g.selects[1]?.options).toEqual([MODEL_CHECK, SETUP_ROW, ROLLBACK, RESET_ROW, CLOSE]);
+		// The worker finder joins the menu while the session has subagents.
+		const h = rowsUi([FIND_WORKER]);
 		await hubFlow({ ...env, agents: () => [agentEntry()] }, h.ui);
-		expect(h.selects[0]?.options).toHaveLength(8);
+		expect(h.selects[0]?.options).toEqual([STATUS_ROW, FIND_WORKER, AUTO_ROW, SETTINGS, CLOSE]);
 		expect(h.reports).toHaveLength(1);
 	});
 
 	test("전체 현황 opens the full read-only status without deciding automatic delegation", async () => {
 		await approve(TEAM);
-		const f = rowsUi(["전체 현황"]);
+		const f = rowsUi([STATUS_ROW]);
 		await hubFlow(env, f.ui);
 		expect(f.selects).toHaveLength(1);
-		expect(f.rows[0]?.find(row => row.label === "전체 현황")?.description).toBe("/storm status");
+		expect(f.rows[0]?.find(row => row.label === STATUS_ROW)?.description).toBe("/storm status");
 		expect(f.reports).toHaveLength(1);
 		expect(f.reports[0]?.markdown).toContain("### 역할별 모델");
 		expect(f.reports[0]?.markdown).toContain("### 저장 공간");
@@ -1366,7 +1384,7 @@ describe("/storm menu", () => {
 		await approve(TEAM);
 		await settleAuto(false);
 		await approve({ ...TEAM, rounds: 2 });
-		const f = scriptedUi([FOURTH, FIRST, FIRST]);
+		const f = scriptedUi([SETTINGS, ROLLBACK, FIRST, FIRST]);
 		await hubFlow(env, f.ui);
 		const state = await load();
 		expect(state.config.status === "ok" && state.config.config).toEqual(TEAM);
@@ -1379,10 +1397,10 @@ describe("/storm menu", () => {
 		await approve({ ...TEAM, rounds: 2 });
 		const store = (await load()).store;
 		await writeFile(path.join(store.dir, "snapshots", `${hash.slice(hash.indexOf(":") + 1)}.json`), serializeConfig({ ...TEAM, rounds: 7 }));
-		const f = scriptedUi([LAST]);
+		const f = scriptedUi([SETTINGS, CLOSE]);
 		await hubFlow(env, f.ui);
-		// The menu without the way back.
-		expect(f.selects[0]?.options).toHaveLength(6);
+		// 설정 without the way back.
+		expect(f.selects[1]?.options).toEqual([MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
 	});
 
 	test("a file changed while the rollback dialogs are open is not overwritten", async () => {
@@ -1391,7 +1409,8 @@ describe("/storm menu", () => {
 		await approve({ ...TEAM, rounds: 2 });
 		const pulled = serializeConfig({ ...TEAM, rounds: 9 });
 		const f = scriptedUi([
-			FOURTH,
+			SETTINGS,
+			ROLLBACK,
 			FIRST,
 			async options => {
 				await editByHand(pulled);
@@ -1419,11 +1438,11 @@ describe("ended trials", () => {
 	test("keeping the current model removes the trial and saves at once: one dialog, then the menu with the new config", async () => {
 		await approve(withTrial);
 		await settleAuto(false);
-		const f = scriptedUi([SECOND, LAST]);
+		const f = scriptedUi([SECOND, SETTINGS, CLOSE]);
 		await hubFlow(env, f.ui);
-		// Adopt, keep or later; then the menu, where the trial's config is now an earlier approval to go back to.
-		expect(f.selects).toHaveLength(2);
-		expect(f.selects[1]?.options).toContain("이전 승인으로 되돌리기");
+		// Adopt, keep or later; then the menu, whose 설정 now has the trial's config as an earlier approval to go back to.
+		expect(f.selects).toHaveLength(3);
+		expect(f.selects[2]?.options).toContain(ROLLBACK);
 		expect(f.selects[0]?.options).not.toContain(APPROVE);
 		const state = await load();
 		expect(state.config.status === "ok" && state.config.config).toEqual(TEAM);
@@ -1542,7 +1561,8 @@ describe("stale dialog owner", () => {
 		await approve(newer);
 		let live = true;
 		const f = scriptedUi([
-			"이전 승인으로 되돌리기",
+			SETTINGS,
+			ROLLBACK,
 			FIRST,
 			options => {
 				live = false;
@@ -1598,10 +1618,10 @@ describe("resuming the last run", () => {
 		const started: RunSpec[] = [];
 		const f = rowsUi([FIRST]);
 		await hubFlow({ ...env, startRun: starter(started) }, f.ui);
-		// One option more than the menu without a resumable run, and it comes first.
-		expect(f.selects[0]?.options).toHaveLength(7);
+		// The one option more than the menu without a resumable run, and it comes first.
+		expect(f.selects[0]?.options).toEqual([RESUME_ROW, STATUS_ROW, AUTO_ROW, SETTINGS, CLOSE]);
 		expect(started).toEqual([{ task: run.request!, resumeOf: run.runId }]);
-		const resumeRow = f.rows[0]?.find(row => row.label === "끝나지 않은 실행 이어 가기");
+		const resumeRow = f.rows[0]?.find(row => row.label === RESUME_ROW);
 		expect(resumeRow?.description).toContain("resume-unique-request");
 		expect(resumeRow?.description).toContain("사용자가 중단");
 		// The same run is the latest finished one, so it is not repeated above the menu as last-run data.
@@ -1632,10 +1652,10 @@ describe("resuming the last run", () => {
 		await writeRun((await load()).sessionDir, newer);
 		const f = rowsUi([LAST]);
 		await hubFlow({ ...env, startRun: starter([]) }, f.ui);
-		expect(f.selects[0]?.options).toHaveLength(7);
+		expect(f.selects[0]?.options).toEqual([RESUME_ROW, STATUS_ROW, AUTO_ROW, SETTINGS, CLOSE]);
 		// The most recent finished run is shown, even though an older run is the one to continue.
 		expect(f.selects[0]?.markdown).toContain(newer.runId);
-		const resumeRow = f.rows[0]?.find(row => row.label === "끝나지 않은 실행 이어 가기");
+		const resumeRow = f.rows[0]?.find(row => row.label === RESUME_ROW);
 		expect(resumeRow?.description).toContain("resume-unique-request");
 		expect(resumeRow?.description).toContain("사용자가 중단");
 	});
@@ -1684,14 +1704,14 @@ describe("resuming the last run", () => {
 			const started: RunSpec[] = [];
 			const f = scriptedUi([LAST]);
 			await hubFlow({ ...env, startRun: starter(started) }, f.ui);
-			expect(f.selects[0]?.options).toHaveLength(6);
+			expect(f.selects[0]?.options).toEqual([STATUS_ROW, AUTO_ROW, SETTINGS, CLOSE]);
 			expect(started).toEqual([]);
 		}
 		// A resumable run, but this caller cannot start one.
 		await writeRun((await load()).sessionDir, resumable({ runId: "run-20261119-110000-aaaa" }));
 		const f = scriptedUi([LAST]);
 		await hubFlow(env, f.ui);
-		expect(f.selects[0]?.options).toHaveLength(6);
+		expect(f.selects[0]?.options).toEqual([STATUS_ROW, AUTO_ROW, SETTINGS, CLOSE]);
 	});
 
 	test("a planted record without a pointer, a pointer for another run, or an edited request is not offered", async () => {
@@ -1704,7 +1724,7 @@ describe("resuming the last run", () => {
 			const started: RunSpec[] = [];
 			const f = scriptedUi([LAST]);
 			await hubFlow({ ...env, startRun: starter(started) }, f.ui);
-			expect(f.selects[0]?.options).toHaveLength(6);
+			expect(f.selects[0]?.options).toEqual([STATUS_ROW, AUTO_ROW, SETTINGS, CLOSE]);
 			expect(started).toEqual([]);
 			const g = scriptedUi();
 			await resumeFlow({ ...env, startRun: starter(started) }, g.ui);
@@ -1802,7 +1822,7 @@ describe("resuming the last run", () => {
 		const started: RunSpec[] = [];
 		const f = rowsUi([LAST]);
 		await hubFlow({ ...env, startRun: starter(started), activeRun: () => runRecord({ runId: "run-live", status: "running" }) }, f.ui);
-		expect(f.rows[0]?.some(row => row.label === "끝나지 않은 실행 이어 가기")).toBe(false);
+		expect(f.rows[0]?.some(row => row.label === RESUME_ROW)).toBe(false);
 		expect(started).toEqual([]);
 	});
 });
@@ -1868,7 +1888,7 @@ describe("0.32.1: what the start flows promise", () => {
 		await approve({ ...TEAM, rounds: 2 });
 		const key = (await load()).store.targetKey;
 		expect((await loadLastTeam(env.agentDir, key))?.config).toEqual({ ...TEAM, rounds: 2 });
-		await hubFlow(env, scriptedUi([FOURTH, FIRST, FIRST]).ui);
+		await hubFlow(env, scriptedUi([SETTINGS, ROLLBACK, FIRST, FIRST]).ui);
 		const state = await load();
 		expect(state.config.status === "ok" && state.config.config).toEqual(TEAM);
 		expect((await loadLastTeam(env.agentDir, key))?.config).toEqual(TEAM);
@@ -1883,5 +1903,297 @@ describe("0.32.1: what the start flows promise", () => {
 		await setupFlow({ ...env, registry: { getAll: () => tight, getAvailable: () => tight } }, f.ui);
 		expect(f.selects[0]?.title).toBe("Storm 추천 팀을 만들 수 없습니다");
 		expect(f.notes).toEqual(["팀을 설정하지 않았습니다. 바뀐 것이 없습니다."]);
+	});
+});
+
+describe("0.33.0: the hub by present state, and the status's result adjustment", () => {
+	const live = runRecord({ runId: "run-20261120-093000-live", status: "running" });
+	const interrupted = runRecord({
+		runId: "run-20261119-090000-aaaa",
+		startedAt: "2026-11-19T09:00:00.000Z",
+		endedAt: "2026-11-19T09:30:00.000Z",
+		status: "stopped",
+		endReason: "interrupted",
+		turns: 2,
+		maxRounds: 4,
+		task: "resume-unique-request",
+		request: "resume-unique-request",
+	});
+	/** A trusted resume candidate: the record and this session's target entry for it. */
+	const plantResume = async (): Promise<void> => {
+		const state = await load();
+		await writeRun(state.sessionDir, interrupted);
+		await noteResumePointer(state.sessionDir, { repoId: state.repo.repoId, root: state.repo.root }, interrupted);
+	};
+	const starter = (started: RunSpec[]) => async (spec: RunSpec): Promise<RunRequestResult> => {
+		started.push(spec);
+		return { ok: true, runId: "run-new" };
+	};
+	const labels = (rows: readonly UiChoiceRow[] | undefined) => rows?.map(row => row.label);
+	const described = (rows: readonly UiChoiceRow[] | undefined, label: string) => rows?.find(row => row.label === label)?.description;
+
+	const choices: AdjustMenuChoice[] = [
+		{ kind: "retry", resultId: "res-api-7f3a", laneName: "api-check", label: "API 응답 확인", attemptId: "att-api-1" },
+		{ kind: "exclude", resultId: "res-docs-91c0", laneName: "docs-en", label: "문서 정리" },
+		{ kind: "exclude", resultId: "res-docs-b22e", laneName: "docs-ko", label: "문서 정리" },
+	];
+	const offer: AdjustMenu = { runId: live.runId, planRevision: 3, choices };
+	/** The guarded adapter as the host hands it over: picks are recorded and its outcome is scripted. */
+	const adapter = (current: () => AdjustMenu | undefined = () => offer, outcome: AdjustOutcome = { ok: true, text: "조정을 적용했습니다." }) => {
+		const applied: Array<{ menu: AdjustMenu; choice: AdjustMenuChoice }> = [];
+		const port: NonNullable<FlowEnv["resultAdjustment"]> = {
+			menu: current,
+			apply: async (menu, choice) => {
+				applied.push({ menu, choice });
+				return outcome;
+			},
+		};
+		return { applied, port };
+	};
+	/** A host that draws the report's `a` action; `pressed` is whether the user pressed it before closing. */
+	const withAction = (f: RowsUi, pressed: boolean) => {
+		const shown: Array<{ title: string; markdown: string; info: readonly InfoLine[]; label: string }> = [];
+		f.ui.reportAction = async (title, markdown, info, label) => {
+			shown.push({ title, markdown, info, label });
+			return pressed;
+		};
+		return shown;
+	};
+
+	test("idle: a trusted resume leads, then the status and the switches; 설정 holds model, team, rollback and reset", async () => {
+		await approve(TEAM);
+		await settleAuto(false);
+		await approve({ ...TEAM, rounds: 2 });
+		await plantResume();
+		const started: RunSpec[] = [];
+		let on = true;
+		const f = rowsUi([SETTINGS, CLOSE]);
+		f.ui.pickModel = async () => undefined;
+		await hubFlow({ ...env, startRun: starter(started), laneView: { enabled: () => on, toggle: () => { on = !on; } } }, f.ui);
+		expect(labels(f.rows[0])).toEqual([RESUME_ROW, STATUS_ROW, LANE_VIEW, AUTO_ROW, SETTINGS, CLOSE]);
+		expect(described(f.rows[0], LANE_VIEW)).toBe("켜짐");
+		expect(described(f.rows[0], SETTINGS)).toBe("모델 · 팀 · 되돌리기 · 초기화");
+		expect(labels(f.rows[1])).toEqual([EDIT_MODELS, MODEL_CHECK, SETUP_ROW, ROLLBACK, RESET_ROW, CLOSE]);
+		// Opening and leaving both panels changed nothing.
+		expect(started).toEqual([]);
+		expect(on).toBe(true);
+		expect(f.notices).toEqual([]);
+	});
+
+	test("busy: the status and the worker finder lead, a model stop sits beside them, no resume is offered and 설정 has no reset", async () => {
+		await approve(TEAM);
+		await settleAuto(false);
+		await plantResume();
+		const started: RunSpec[] = [];
+		const busy: FlowEnv = { ...env, startRun: starter(started), activeRun: () => live, hasHub: true };
+		const f = rowsUi([SETTINGS, CLOSE]);
+		await hubFlow(busy, f.ui);
+		expect(labels(f.rows[0])).toEqual([STATUS_ROW, FIND_WORKER, AUTO_ROW, SETTINGS, CLOSE]);
+		expect(described(f.rows[0], FIND_WORKER)).toBe("레인·별칭 ↔ /hub 이름");
+		expect(described(f.rows[0], SETTINGS)).toBe("모델 · 팀");
+		expect(labels(f.rows[1])).toEqual([MODEL_CHECK, SETUP_ROW, CLOSE]);
+		expect(started).toEqual([]);
+
+		// A host without omp's hub is not told to look there; the row opens the worker report.
+		const rpc = rowsUi([FIND_WORKER]);
+		await hubFlow({ ...busy, hasHub: false }, rpc.ui);
+		expect(described(rpc.rows[0], FIND_WORKER)).toBe("레인·별칭 ↔ 워커 이름");
+		expect(rpc.reports.map(report => report.title)).toEqual(["서브에이전트"]);
+
+		// A worker the model check stopped: its approval sits right after the finder.
+		const state = await load();
+		const stopped = { ts: "2026-11-28T00:00:00Z", agent: "storm-explorer", invocationKind: "task" as const, requested: [], outcome: "routed" as const, role: "explorer", ran: { model: "b/z", effort: "high", verdict: "mismatch" as const } };
+		await writeRun(state.sessionDir, runRecord({ runId: "run-20261128-100000-aaaa", status: "done", spawns: [stopped] }));
+		const g = rowsUi([CLOSE]);
+		g.ui.pickModel = async () => undefined;
+		await hubFlow(busy, g.ui);
+		expect(labels(g.rows[0])).toEqual([STATUS_ROW, FIND_WORKER, modelStopLabel({ roleId: "explorer", model: "b/z", effort: "high" }), AUTO_ROW, SETTINGS, CLOSE]);
+	});
+
+	test("a run that starts while the hub reads its state makes the menu busy and drops the stale resume row", async () => {
+		await approve(TEAM);
+		await settleAuto(false);
+		await plantResume();
+		const started: RunSpec[] = [];
+		// Idle when the hub decides to look for a candidate; the run is there by the time the rows are built.
+		let reads = 0;
+		const f = rowsUi([CLOSE]);
+		await hubFlow({ ...env, startRun: starter(started), activeRun: () => (reads++ === 0 ? undefined : live) }, f.ui);
+		expect(reads).toBeGreaterThan(1);
+		expect(labels(f.rows[0])).toEqual([STATUS_ROW, FIND_WORKER, AUTO_ROW, SETTINGS, CLOSE]);
+		expect(started).toEqual([]);
+	});
+
+	test("the lane view row is this session's own switch, the one /storm view flips, and nothing else", async () => {
+		await approve(TEAM);
+		await settleAuto(false);
+		let on = false;
+		let toggles = 0;
+		const laneView = { enabled: () => on, toggle: () => { toggles++; on = !on; } };
+		const f = rowsUi([LANE_VIEW]);
+		await hubFlow({ ...env, laneView }, f.ui);
+		expect(described(f.rows[0], LANE_VIEW)).toBe("꺼짐");
+		expect(toggles).toBe(1);
+		const g = rowsUi([CLOSE]);
+		await hubFlow({ ...env, laneView }, g.ui);
+		expect(described(g.rows[0], LANE_VIEW)).toBe("켜짐");
+		expect(toggles).toBe(1);
+		// A host without the switch (RPC, print) has no row; a pick after a conversation switch flips nothing.
+		const none = rowsUi([CLOSE]);
+		await hubFlow(env, none.ui);
+		expect(labels(none.rows[0])).not.toContain(LANE_VIEW);
+		let owner = true;
+		const stale = rowsUi([() => {
+			owner = false;
+			return LANE_VIEW;
+		}]);
+		await hubFlow({ ...env, laneView, stillOwner: () => owner }, stale.ui);
+		expect(toggles).toBe(1);
+		expect(stale.notices.at(-1)?.text).toContain("대화가 바뀌어");
+	});
+
+	test("only an explicit a opens the chooser; rows name the action and the result, told apart by lane, never an id to type", async () => {
+		await approve(TEAM);
+		const { applied, port } = adapter();
+		const f = rowsUi(["제외 · 문서 정리 (레인 docs-ko)", "결과 제외"]);
+		const shown = withAction(f, true);
+		await statusFlow({ ...env, activeRun: () => live, resultAdjustment: port }, f.ui);
+		// The same full report, carrying the action; never a second plain one.
+		expect(shown.map(view => [view.title, view.label])).toEqual([["Storm 현황", "결과 조정"]]);
+		expect(f.reports).toEqual([]);
+		expect(labels(f.rows[0])).toEqual(["다시 시도 · API 응답 확인", "제외 · 문서 정리 (레인 docs-en)", "제외 · 문서 정리 (레인 docs-ko)", CLOSE]);
+		expect(described(f.rows[0], "다시 시도 · API 응답 확인")).toBe("레인 api-check");
+		for (const row of f.rows[0] ?? []) {
+			for (const choice of choices) for (const id of [choice.resultId, choice.attemptId ?? choice.resultId]) expect(`${row.label} ${row.description ?? ""}`).not.toContain(id);
+		}
+		// An exclusion asks once more, with what it does and does not do.
+		expect(f.selects[1]?.options).toEqual(["결과 제외", CANCEL]);
+		expect(f.selects[1]?.markdown).toContain("docs-ko");
+		expect(f.selects[1]?.markdown).toContain("되돌리지 않고");
+		expect(applied).toEqual([{ menu: offer, choice: choices[2]! }]);
+		expect(f.notices).toEqual([{ text: "조정을 적용했습니다.", level: "info" }]);
+	});
+
+	test("a retry applies on its pick through the guarded adapter, and its refusal reads as /storm adjust says it", async () => {
+		await approve(TEAM);
+		const refusal = "조정 메뉴를 연 뒤 이 결과에 새 시도가 생겨 적용하지 않았습니다. 현재 상태에서 다시 고르세요.";
+		const { applied, port } = adapter(() => offer, { ok: false, reason: refusal });
+		const f = rowsUi(["다시 시도 · API 응답 확인"]);
+		withAction(f, true);
+		await statusFlow({ ...env, activeRun: () => live, resultAdjustment: port }, f.ui);
+		expect(f.selects).toHaveLength(1);
+		expect(applied).toEqual([{ menu: offer, choice: choices[0]! }]);
+		expect(f.notices).toEqual([{ text: `Storm 실행 조정을 적용하지 않았습니다: ${refusal}`, level: "warning" }]);
+	});
+
+	test("a report adjusts nothing by itself: closing it, no offer, or a host without the key is the plain status", async () => {
+		await approve(TEAM);
+		const busy: FlowEnv = { ...env, activeRun: () => live };
+		const plain = await statusText(busy, { quota: true });
+		expect(plain).not.toContain("결과 조정");
+		// Closed with Esc, Enter or q: the action is not taken and nothing else opens.
+		const closed = adapter();
+		const f = rowsUi();
+		const shown = withAction(f, false);
+		await statusFlow({ ...busy, resultAdjustment: closed.port }, f.ui);
+		expect(shown.map(view => view.markdown)).toEqual([plain]);
+		expect(shown[0]?.info.some(line => line.section !== undefined)).toBe(true);
+		expect(f.selects).toEqual([]);
+		expect(f.notices).toEqual([]);
+		// Nothing to adjust: no action and no guide.
+		const empty = adapter(() => ({ ...offer, choices: [] }));
+		const g = rowsUi();
+		const none = withAction(g, true);
+		await statusFlow({ ...busy, resultAdjustment: empty.port }, g.ui);
+		expect(none).toEqual([]);
+		expect(g.reports.map(report => report.markdown)).toEqual([plain]);
+		// A host that cannot take the key (RPC, print): the plain report, and the offer is not even read.
+		let reads = 0;
+		const rpc = adapter(() => {
+			reads++;
+			return offer;
+		});
+		const h = rowsUi();
+		await statusFlow({ ...busy, resultAdjustment: rpc.port }, h.ui);
+		expect(h.reports.map(report => report.markdown)).toEqual([plain]);
+		expect(reads).toBe(0);
+		expect([...closed.applied, ...empty.applied, ...rpc.applied]).toEqual([]);
+	});
+
+	test("a cancelled chooser or confirmation, an offer that changed under the report, and a switched conversation adjust nothing", async () => {
+		await approve(TEAM);
+		const busy: FlowEnv = { ...env, activeRun: () => live };
+		for (const answers of [[undefined], [CLOSE], ["제외 · 문서 정리 (레인 docs-en)", CANCEL]] as Answer[][]) {
+			const { applied, port } = adapter();
+			const f = rowsUi(answers);
+			withAction(f, true);
+			await statusFlow({ ...busy, resultAdjustment: port }, f.ui);
+			expect(applied).toEqual([]);
+			expect(f.notices).toEqual([{ text: "결과를 조정하지 않았습니다.", level: "info" }]);
+		}
+		// The plan moved on while the report was open: no chooser over what the user did not read.
+		let revision = 3;
+		const moved = adapter(() => ({ ...offer, planRevision: revision }));
+		const g = rowsUi();
+		g.ui.reportAction = async () => {
+			revision = 4;
+			return true;
+		};
+		await statusFlow({ ...busy, resultAdjustment: moved.port }, g.ui);
+		expect(g.selects).toEqual([]);
+		expect(moved.applied).toEqual([]);
+		expect(g.notices.map(notice => notice.level)).toEqual(["warning"]);
+		// The conversation switched while the chooser was open.
+		let owner = true;
+		const switched = adapter();
+		const h = rowsUi([() => {
+			owner = false;
+			return "다시 시도 · API 응답 확인";
+		}]);
+		withAction(h, true);
+		await statusFlow({ ...busy, resultAdjustment: switched.port, stillOwner: () => owner }, h.ui);
+		expect(switched.applied).toEqual([]);
+		expect(h.notices.at(-1)?.text).toContain("대화가 바뀌어");
+	});
+
+	test("the hub points at the status's adjustment only while one is offered and the host can take it", async () => {
+		await approve(TEAM);
+		await settleAuto(false);
+		const busy: FlowEnv = { ...env, activeRun: () => live };
+		const offered = rowsUi([CLOSE]);
+		withAction(offered, false);
+		await hubFlow({ ...busy, resultAdjustment: adapter().port }, offered.ui);
+		expect(offered.selects[0]?.markdown?.split("\n").slice(0, 2)).toEqual([expect.stringContaining(STORM_MARK), "- 전체 현황에서 결과 조정"]);
+		// No offer, or no report action: no hint at all.
+		const empty = rowsUi([CLOSE]);
+		withAction(empty, false);
+		await hubFlow({ ...busy, resultAdjustment: adapter(() => ({ ...offer, choices: [] })).port }, empty.ui);
+		const rpc = rowsUi([CLOSE]);
+		await hubFlow({ ...busy, resultAdjustment: adapter().port }, rpc.ui);
+		for (const f of [empty, rpc]) expect(f.selects[0]?.markdown).not.toContain("결과 조정");
+	});
+
+	test("/storm reconcile is named in the user's overview only on the host's affirmation, and nowhere else", async () => {
+		await approve(TEAM);
+		await settleAuto(false);
+		const line = "- 통합 흔적 확인·정리: `/storm reconcile`";
+		const without = await statusText(env, { quota: true });
+		const fenced: FlowEnv = { ...env, integrationRecoveryAvailable: async () => true };
+		const full = await statusText(fenced, { quota: true });
+		const lines = full.split("\n");
+		expect(lines[0]).toStartWith(STORM_MARK);
+		expect(lines.indexOf(line)).toBeGreaterThan(0);
+		expect(lines.indexOf(line)).toBeLessThan(lines.indexOf("### 팀 설정"));
+		// One added line: every reported section stays where it was.
+		expect(lines.filter(text => text !== line).join("\n")).toBe(without);
+		// A negative or failed probe is no pointer; the model's status and the hub never carry it.
+		for (const probe of [async () => false, async (): Promise<boolean> => { throw new Error("journal unreadable"); }]) {
+			expect(await statusText({ ...env, integrationRecoveryAvailable: probe }, { quota: true })).toBe(without);
+		}
+		expect(await statusText(fenced, { quota: false })).not.toContain("reconcile");
+		const hub = rowsUi([CLOSE]);
+		await hubFlow(fenced, hub.ui);
+		expect(hub.selects[0]?.markdown).not.toContain("reconcile");
+		expect(hub.rows[0]?.some(row => `${row.label} ${row.description ?? ""}`.includes("reconcile"))).toBe(false);
 	});
 });

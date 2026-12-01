@@ -20,7 +20,7 @@ export interface AdjustRequest {
 	target: string;
 	/** Command fallback: `target` is the exact plan-wide result id. */
 	exact?: boolean;
-	/** Only interactive native input is deduplicated by its bounded text; the explicit command is intentional. */
+	/** Only interactive native input is deduplicated by its bounded text; the explicit command and a menu pick are intentional. */
 	source?: "interactive" | "command";
 }
 
@@ -33,6 +33,24 @@ export interface AdjustTarget {
 	laneName: string;
 	/** Human label from the stored contract or criterion, never the raw user phrase. */
 	label: string;
+}
+
+/**
+ * One adjustment the live run would accept now, offered for selection without a typed id. `resultId`, `laneName` and
+ * `attemptId` are the exact identifiers the apply step checks again; they are data, not display text. `label` is the
+ * stored criterion label, and a lane is shown only through `safeLabel`.
+ */
+export interface AdjustMenuChoice extends AdjustTarget {
+	kind: AdjustKind;
+	/** The host-settled attempt a retry reacts to; a newer attempt makes the choice stale. Absent for an exclusion. */
+	attemptId?: string;
+}
+
+/** The eligible choices of one run at one plan revision; another run or a later revision makes every choice stale. */
+export interface AdjustMenu {
+	runId: string;
+	planRevision: number;
+	choices: readonly AdjustMenuChoice[];
 }
 
 export type TargetResolution = { ok: true; target: AdjustTarget } | { ok: false; reason: string };
@@ -155,7 +173,7 @@ export function parseAdjustCommand(text: string): { kind: AdjustKind; id: string
 }
 
 /** A stored lane/result label is one bounded line; it is shown as a label, never treated as proof or a path. */
-function safeLabel(value: unknown, max = 60): string {
+export function safeLabel(value: unknown, max = 60): string {
 	if (typeof value !== "string") return "";
 	const text = value.normalize("NFC").replace(UNSAFE_INPUT, " ").replace(/\s+/gu, " ").trim();
 	if (text === "") return "";
@@ -408,6 +426,11 @@ export function sameInputs(a: readonly ResultInputVersion[] | undefined, b: read
 	const left = a ?? [];
 	const right = b ?? [];
 	return left.length === right.length && left.every((input, index) => input.id === right[index]?.id && input.version === right[index]?.version);
+}
+
+/** Two menu choices are the same action only with the same kind, result, lane, label and settled attempt. */
+export function sameAdjustChoice(a: AdjustMenuChoice, b: AdjustMenuChoice): boolean {
+	return a.kind === b.kind && a.resultId === b.resultId && a.laneName === b.laneName && a.label === b.label && a.attemptId === b.attemptId;
 }
 
 /** The one-shot key that makes a repeated delivery of the same settled attempt harmless. */

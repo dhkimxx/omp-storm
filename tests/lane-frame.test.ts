@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test";
 import { visibleWidth } from "../src/tui/kit.ts";
 import { LANE_MIN_COLUMNS, type LaneFrameOptions, laneFrame, laneLiveliness, laneViewFrame, laneViewParts } from "../src/view/lane/frame.ts";
 import { liveliness } from "../src/view/lane/effects.ts";
+import { TRUNK_LABEL } from "../src/view/lane/layout.ts";
 import type { LaneSnapshot, LaneSpan, LaneState, LaneTrack } from "../src/view/lane/model.ts";
 
 const SECOND = 1000;
@@ -101,18 +102,24 @@ describe("labels in the picture", () => {
 	const workerRun = snapshot(5, [lane("worker", [[0, "running"]], { progress: { met: 12, total: 40 } })]);
 	const still = options({ motion: false });
 
+	/** The trunk row names the director and ends on its time scale, with no phase word; the lane row keeps its name and status. */
 	function expectWorkerRows(rows: readonly string[], cols: number): void {
 		for (const row of rows) expect(visibleWidth(row)).toBe(cols);
-		expect(plain(rows[0]!).trimEnd()).toEndWith("30s 워커 작업 중");
-		expect(plain(rows[1]!).trimEnd()).toEndWith("12/40");
+		const trunk = plain(rows[0]!);
+		expect(trunk).toContain(TRUNK_LABEL);
+		expect(trunk.trimEnd()).toEndWith("30s");
+		expect(trunk.replace(TRUNK_LABEL, "")).not.toMatch(/[가-힣]/);
+		const worker = plain(rows[1]!);
+		expect(worker).toContain("worker");
+		expect(worker.trimEnd()).toMatch(/작업( 중)? 12\/40$/);
 	}
 
-	test("the graph alone keeps the full worker phase, time scale and lane result count", () => {
+	test("the graph alone keeps the time scale, the lane's name, status and result count, and no phase word", () => {
 		for (const cols of [60, 88, 89, 90, 100]) expectWorkerRows(laneFrame(workerRun, cols, 0, still), cols);
 		expect(laneViewFrame(workerRun, 88, 0, still)).toEqual(laneFrame(workerRun, 88, 0, still));
 	});
 
-	test("the worker phase fits beside the stage, including direct placements with a spare cell", () => {
+	test("the same rows fit beside the stage, including direct placements with a spare cell", () => {
 		expect(laneViewParts(workerRun, 89 - 1, 0, still)).toBeUndefined();
 		for (const [cols, stageCols, directGraphCols] of [[89, 28, 0], [90, 28, 60], [100, 30, 68]] as const) {
 			const parts = laneViewParts(workerRun, cols, 0, still)!;
@@ -157,13 +164,38 @@ describe("labels in the picture", () => {
 		}
 	});
 
-	test("the stage needs the dock's rows: 17 rows stays graph-only, 18 can stage", () => {
+	test("the stage needs four picture rows: three rows stay graph-only, four can stage", () => {
 		const snap = mixed(6);
-		expect(laneViewParts(copy(snap), 120, 0, options({ maxRows: 4 }))).toBeUndefined();
-		const parts = laneViewParts(copy(snap), 120, 0, options({ maxRows: 5 }), "t2")!;
-		expect(parts.rows).toBe(5);
+		expect(laneViewParts(copy(snap), 120, 0, options({ maxRows: 3 }))).toBeUndefined();
+		const parts = laneViewParts(copy(snap), 120, 0, options({ maxRows: 4 }), "t2")!;
+		expect(parts.rows).toBe(4);
+		expect(parts.graph).toHaveLength(4);
 		expect(parts.stageCols).toBeGreaterThanOrEqual(28);
 		for (const row of parts.graph) expect(visibleWidth(row)).toBe(parts.graphCols);
+	});
+
+	test("neither text tier draws a footer: a sparse view is the picture's four rows, a tall one the graph's rows", () => {
+		const tall = snapshot(60, Array.from({ length: 8 }, (_, i) => lane(`lane-${i}`, [[i, "running"]])));
+		for (const tier of ["t2", "t3"] as const) {
+			const sparse = laneViewParts(workerRun, 100, 0, still, tier)!;
+			expect(sparse.graph).toHaveLength(2);
+			expect(sparse.rows).toBe(4);
+			const frame = laneViewFrame(workerRun, 100, 0, still, tier).map(plain);
+			expect(frame).toHaveLength(sparse.rows);
+			// Below the graph the picture goes on beside a blank graph; no row below carries counts or words.
+			for (const row of frame.slice(sparse.graph.length)) {
+				expect(row).toEndWith(" ".repeat(sparse.graphCols + 1));
+				expect(row).not.toMatch(/[가-힣]/);
+			}
+			const parts = laneViewParts(tall, 100, 0, still, tier)!;
+			expect(parts.graph).toHaveLength(9);
+			expect(parts.rows).toBe(8);
+			const rows = laneViewFrame(tall, 100, 0, still, tier).map(plain);
+			expect(rows).toHaveLength(9);
+			// The graph's last row sits below the picture, behind a blank stage column.
+			expect(rows[8]).toStartWith(" ".repeat(parts.stageCols + 1));
+			expect(rows[8]).toContain("lane-7");
+		}
 	});
 
 	test("Korean names and role words keep every column in place", () => {

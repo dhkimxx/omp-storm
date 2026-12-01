@@ -1,6 +1,6 @@
 /**
  * The stage on the braille canvas (T3): hand-authored dot silhouettes at 2 by 4 dots per cell, pieces, flock,
- * world cues, and state counts below the picture.
+ * and world cues.
  *
  * The braille tier does not sample the T1 sheets. At this size a 45-pixel ant becomes a few midpoint samples of its own
  * outlines; the masks in `terminal-art.ts` are drawn for the terminal, so an ant has antennae, three body beads and
@@ -15,7 +15,6 @@ import type { LaneSnapshot } from "../lane/model.ts";
 import type { StageAssets } from "./assets.ts";
 import { STAGE_ASSETS } from "./baked.ts";
 import { lightActorEnergy, stageAmber } from "./palette.ts";
-import { stageSummary } from "./summary.ts";
 import { stageAt } from "./sequencer.ts";
 import { type StageScene, stageScene } from "./scene.ts";
 import {
@@ -36,8 +35,8 @@ import {
 	type DotMask,
 } from "./terminal-art.ts";
 
-/** Below this many rows the stage is not drawn; the lane view grows to it while the stage is there. */
-export const STAGE_MIN_ROWS = 5;
+/** Below this many picture rows the stage is not drawn; the lane view grows to it while the stage is there. */
+export const STAGE_MIN_ROWS = 4;
 
 export interface StageFrameOptions { motion: boolean; colour: "truecolor" | "256"; dark: boolean }
 
@@ -73,7 +72,7 @@ export function paintStage(scene: StageScene, snapshot: LaneSnapshot, canvas: Ca
 	const grey = greyOf(tint);
 	const groundInk = lineColour(tint, WORLD_HUE[scene.species], 0.09);
 	const ink = tint.dark ? (energy: number): number => energy : lightActorEnergy;
-	// At the 28x4 minimum a separate state glyph would land on a marker; the summary carries the state there.
+	// At the 28x4 minimum a separate state glyph would land on a marker; the actor's colour and the graph carry the state there.
 	const showMarks = scene.width >= 64 && scene.height >= 20;
 
 	const haze = textGrey(tint);
@@ -213,13 +212,13 @@ let still: Memo | undefined;
 let canvas: Canvas | undefined;
 
 /**
- * The stage: `rows` strings of exactly `cols` cells. The last row holds state and actor counts.
+ * The stage: `rows` picture rows of exactly `cols` cells.
  * With `motion` false the result does not depend on `t` and is kept for the same snapshot and look.
  */
 export function stageFrame(snapshot: LaneSnapshot, cols: number, rows: number, t: number, options: StageFrameOptions, assets: StageAssets = STAGE_ASSETS): readonly string[] {
 	const width = Math.floor(cols);
 	const height = Math.floor(rows);
-	if (!(width >= 1) || !(height >= 2)) return [];
+	if (!(width >= 1) || !(height >= 1)) return [];
 	if (!options.motion && still !== undefined && still.snapshot === snapshot && still.cols === width && still.rows === height && still.colour === options.colour && still.dark === options.dark) {
 		return still.lines;
 	}
@@ -228,9 +227,7 @@ export function stageFrame(snapshot: LaneSnapshot, cols: number, rows: number, t
 	else canvas.clear();
 	const tint: Tint = { dark: options.dark, bg: look.background };
 	const moment = stageAt(snapshot, snapshot.now, options.motion);
-	const scene = stageScene({ snapshot, moment, cols: width, rows: height - 1, t, motion: options.motion, assets, tier: "t3" } as Parameters<typeof stageScene>[0]);
-	const summary = stageSummary(snapshot, moment.offStage, scene.swarm?.count, width);
-	if (summary !== "") canvas.text(0, height - 1, summary, textGrey(tint), 1);
+	const scene = stageScene({ snapshot, moment, cols: width, rows: height, t, motion: options.motion, assets, tier: "t3" } as Parameters<typeof stageScene>[0]);
 	paintStage(scene, snapshot, canvas, tint, t, options.motion, assets);
 	const lines = canvas.rows(options.colour);
 	if (!options.motion) still = { snapshot, cols: width, rows: height, colour: options.colour, dark: options.dark, lines };

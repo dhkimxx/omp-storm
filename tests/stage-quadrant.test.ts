@@ -10,7 +10,7 @@ import { grey, lookOf, pack } from "../src/view/lane/colour.ts";
 import type { LaneSnapshot, LaneTrack } from "../src/view/lane/model.ts";
 import type { StageAssets } from "../src/view/stage/assets.ts";
 import { quadrantRows, supportsStageQuadrants } from "../src/view/stage/quadrants.ts";
-import { stageCellsFrame, stagePicture } from "../src/view/stage/render-pixels.ts";
+import { halfBlockRows, stageCellsFrame, stagePicture } from "../src/view/stage/render-pixels.ts";
 import { stageFrame } from "../src/view/stage/render-braille.ts";
 import { rasterStage, stagePixels } from "../src/view/stage/raster.ts";
 import { stageScene, type StageScene } from "../src/view/stage/scene.ts";
@@ -293,7 +293,6 @@ describe("the quadrant stage", () => {
 		expect([half.w, half.h]).toEqual([36, 8]);
 		expect([quad.w, quad.h]).toEqual([72, 8]);
 		expect(stagePicture(snap, 36, 4, 0, { ...options, cells: "half" }, "t2", NO_ART).rgb).toEqual(half.rgb);
-		expect(quad.phrase).toBe(half.phrase);
 		// The image tier ignores the request: same pixels as without it.
 		const image = stagePicture(snap, 12, 4, 0, options, "t1", NO_ART);
 		const asked = stagePicture(snap, 12, 4, 0, { ...options, cells: "quadrant" }, "t1", NO_ART);
@@ -385,19 +384,18 @@ describe("the quadrant stage", () => {
 						const draw = (at: LaneSnapshot, motion: boolean) => {
 							const options = { motion, dark, colour: "256" } as const;
 							return mode === "braille"
-								? stageFrame(at, cols, 5, 0, options, NO_ART)
-								: stageCellsFrame(at, cols, 5, 0, { ...options, cells: mode }, NO_ART);
+								? stageFrame(at, cols, 4, 0, options, NO_ART)
+								: stageCellsFrame(at, cols, 4, 0, { ...options, cells: mode }, NO_ART);
 						};
 						const a = draw(early, true);
 						const b = draw(late, true);
-						const changed = a.filter((row, i) => row !== b[i]).length;
 						const label = `${species}, ${mode}, ${cols} cols, ${dark ? "dark" : "light"}`;
+						const changed = a.filter((row, i) => row !== b[i]).length;
 						if (cols === 28 && species !== "orca") expect(changed, label).toBe(0);
 						else {
 							expect(changed, label).toBeGreaterThan(0);
 							expect(changed, label).toBeLessThanOrEqual(maxChangedRows);
 						}
-						expect(b.at(-1), label).toBe(a.at(-1));
 						expect(draw(late, false), label).toEqual(draw(early, false));
 					}
 				}
@@ -436,46 +434,51 @@ describe("the quadrant stage", () => {
 		}
 	});
 
-	test("the finished frame: exact widths on every row, the phrase last, 256 only ever indexed, half unchanged", () => {
+	test("the finished frame: every row is picture at its exact width, 256 only ever indexed, half unchanged", () => {
 		for (const dark of [true, false]) {
 			for (const cols of [28, 36, 48]) {
 				for (const colour of ["truecolor", "256"] as const) {
-					const rows = stageCellsFrame(snap, cols, 5, 1_000, { motion: true, dark, cells: "quadrant", colour }, NO_ART);
-					expect(rows).toHaveLength(5);
+					const rows = stageCellsFrame(snap, cols, 4, 1_000, { motion: true, dark, cells: "quadrant", colour }, NO_ART);
+					expect(rows).toHaveLength(4);
 					for (const row of rows) {
 						expect(visibleWidth(row)).toBe(cols);
 						if (colour === "256") expect(row).not.toMatch(/[34]8;2;/);
+						expect(row.endsWith(RESET)).toBe(true);
+						expect(row.replaceAll(ESCAPE, "")).toMatch(new RegExp(`^[ \\u2580-\\u259f]{${cols}}$`, "u"));
 					}
-					for (const row of rows.slice(0, 4)) expect(row.endsWith(RESET)).toBe(true);
-					for (const row of rows.slice(0, 4)) expect(row.replaceAll(ESCAPE, "")).toMatch(new RegExp(`^[ \\u2580-\\u259f]{${cols}}$`, "u"));
-					expect(rows[4]!.replace(ESCAPE, "").trim()).toBe("");
-					expect(decode(rows.slice(0, 4)).glyphs.every(cells => cells.length === cols)).toBe(true);
+					expect(decode(rows).glyphs.every(cells => cells.length === cols)).toBe(true);
+					// The same picture rows give the same art: the frame is that picture through the codec and nothing else.
+					const picture = stagePicture(snap, cols, rows.length, 1_000, { motion: true, dark, cells: "quadrant" }, "t2", NO_ART);
+					expect(rows).toEqual(quadrantRows(picture.rgb, picture.w, picture.h, colour));
 				}
 			}
 		}
 		// What every existing caller gets is unchanged: half blocks in truecolor, whatever else is passed with them.
-		const legacy = stageCellsFrame(snap, 36, 5, 1_000, { motion: true, dark: true }, NO_ART);
-		expect(legacy.slice(0, 4).every(row => row.replaceAll(ESCAPE, "") === "▀".repeat(36))).toBe(true);
-		expect(stageCellsFrame(snap, 36, 5, 1_000, { motion: true, dark: true, cells: "half" }, NO_ART)).toEqual(legacy);
-		expect(stageCellsFrame(snap, 36, 5, 1_000, { motion: true, dark: true, colour: "256" }, NO_ART)).toEqual(legacy);
+		const legacy = stageCellsFrame(snap, 36, 4, 1_000, { motion: true, dark: true }, NO_ART);
+		expect(legacy).toHaveLength(4);
+		expect(legacy.every(row => row.replaceAll(ESCAPE, "") === "▀".repeat(36))).toBe(true);
+		const half = stagePicture(snap, 36, legacy.length, 1_000, { motion: true, dark: true }, "t2", NO_ART);
+		expect(legacy).toEqual(halfBlockRows(half.rgb, half.w, half.h));
+		expect(stageCellsFrame(snap, 36, 4, 1_000, { motion: true, dark: true, cells: "half" }, NO_ART)).toEqual(legacy);
+		expect(stageCellsFrame(snap, 36, 4, 1_000, { motion: true, dark: true, colour: "256" }, NO_ART)).toEqual(legacy);
 	});
 
 	test("a still stage is remembered per mode and depth, never handed back for another", () => {
 		const still = { motion: false, dark: true } as const;
-		const half = stageCellsFrame(snap, 36, 5, 0, still);
-		const quad = stageCellsFrame(snap, 36, 5, 0, { ...still, cells: "quadrant" });
-		const indexed = stageCellsFrame(snap, 36, 5, 0, { ...still, cells: "quadrant", colour: "256" });
+		const half = stageCellsFrame(snap, 36, 4, 0, still);
+		const quad = stageCellsFrame(snap, 36, 4, 0, { ...still, cells: "quadrant" });
+		const indexed = stageCellsFrame(snap, 36, 4, 0, { ...still, cells: "quadrant", colour: "256" });
 		expect(quad).not.toEqual(half);
 		expect(indexed).not.toEqual(quad);
-		expect(quad.slice(0, 4).join("")).toContain("38;2;");
+		expect(quad.join("")).toContain("38;2;");
 		expect(indexed.join("")).not.toMatch(/[34]8;2;/);
-		expect(half.slice(0, 4).every(row => row.replaceAll(ESCAPE, "") === "▀".repeat(36))).toBe(true);
+		expect(half.every(row => row.replaceAll(ESCAPE, "") === "▀".repeat(36))).toBe(true);
 		// Asking again, in any order, gives each mode its own picture back; time does not matter while motion is off.
-		expect(stageCellsFrame(snap, 36, 5, 0, { ...still, cells: "quadrant", colour: "256" })).toBe(indexed);
-		expect(stageCellsFrame(snap, 36, 5, 9_999, { ...still, cells: "quadrant", colour: "256" })).toBe(indexed);
-		expect(stageCellsFrame(snap, 36, 5, 0, still)).toEqual(half);
-		expect(stageCellsFrame(snap, 36, 5, 0, { ...still, cells: "quadrant" })).toEqual(quad);
-		expect(stageCellsFrame(snap, 36, 5, 5, { ...still, cells: "quadrant", colour: "256" })).toEqual(indexed);
-		expect(stageCellsFrame({ ...snap }, 36, 5, 0, { ...still, cells: "quadrant" })).toEqual(quad);
+		expect(stageCellsFrame(snap, 36, 4, 0, { ...still, cells: "quadrant", colour: "256" })).toBe(indexed);
+		expect(stageCellsFrame(snap, 36, 4, 9_999, { ...still, cells: "quadrant", colour: "256" })).toBe(indexed);
+		expect(stageCellsFrame(snap, 36, 4, 0, still)).toEqual(half);
+		expect(stageCellsFrame(snap, 36, 4, 0, { ...still, cells: "quadrant" })).toEqual(quad);
+		expect(stageCellsFrame(snap, 36, 4, 5, { ...still, cells: "quadrant", colour: "256" })).toEqual(indexed);
+		expect(stageCellsFrame({ ...snap }, 36, 4, 0, { ...still, cells: "quadrant" })).toEqual(quad);
 	});
 });

@@ -451,6 +451,24 @@ function pushStatusHead(out: string[], info: InfoLine[] | undefined, state: Stat
 	}
 }
 
+/** The user overview's pointer to `/storm reconcile`; shown only when the host's guarded probe found a fence it could release. */
+const RECOVERY_HINT = "통합 흔적 확인·정리: `/storm reconcile`";
+/** The hub's pointer to the full status's result adjustment; shown only while the live run offers one and the host can take it. */
+const ADJUST_HINT = "전체 현황에서 결과 조정";
+
+/** One compact hint line under the head: Markdown keeps a command's code formatting, the rich line drops the backticks. */
+function pushHint(out: string[], info: InfoLine[] | undefined, text: string, tone: InfoTone): void {
+	const index = out.length;
+	out.push(`- ${text}`);
+	if (info) {
+		info.push({
+			index,
+			icon: tone === "warning" ? "status.warning" : "status.info",
+			spans: [{ text: "- " }, { text: text.replaceAll("`", ""), tone }],
+		});
+	}
+}
+
 function runRoundText(run: RunRecord): string {
 	const turns = run.turns ?? 0;
 	return run.maxRounds === undefined ? `${turns + 1}라운드` : `${Math.min(turns + 1, run.maxRounds)}/${run.maxRounds}라운드`;
@@ -571,7 +589,8 @@ export function stormStopStatusLine(facts: Pick<ResultFacts, "stormStops">): str
  * The whole status. For the user it leads with present state, version and a real next action, then the active and
  * last run, then everything else with the commands that fix what it points out. For the model (the storm tool) it is
  * the same facts without advice the director could act on (omp commands, /restart, cost flags) and without file
- * paths. `info` adds the dashboard's sections and styles without changing the Markdown.
+ * paths. `info` adds the dashboard's sections and styles without changing the Markdown. `recovery`: the caller's
+ * guarded probe affirmed a fence `/storm reconcile` could release, named once in the user's overview and nowhere else.
  */
 export function renderStatus(
 	view: StatusView,
@@ -579,13 +598,17 @@ export function renderStatus(
 	audience: "user" | "model" = "user",
 	info?: InfoLine[],
 	integration?: CandidateProjection,
+	recovery = false,
 ): string {
 	const model = audience === "model";
 	const out: string[] = [];
 	// The user's panel leads with present state, version and a genuinely actionable next step. The model view keeps
 	// its old version-first payload: no user advice or decorative head enters what the director reads.
 	if (model) out.push(versionLine(undefined));
-	else pushStatusHead(out, info, statusState(view, false), view.newerVersion);
+	else {
+		pushStatusHead(out, info, statusState(view, false), view.newerVersion);
+		if (recovery) pushHint(out, info, RECOVERY_HINT, "warning");
+	}
 	let section: NonNullable<InfoLine["section"]> = "overview";
 	/** Mark only section boundaries: each tab may contain several consecutive headings. */
 	const sectionStart = (next: InfoLine["section"]): InfoLine["section"] => {
@@ -874,11 +897,13 @@ export function renderStatus(
 /**
  * The status in a few lines, for the panel above the /storm menu; `/storm status` shows the whole team setting and
  * every section. `info` indexes this same Markdown, and `resume` is the caller's trusted resume candidate.
+ * `adjustable`: the live run offers a result adjustment the full status can take, so the head points there once.
  */
-export function renderStatusBrief(view: StatusView, now: number, info?: InfoLine[], resume = false, integration?: CandidateProjection): string {
+export function renderStatusBrief(view: StatusView, now: number, info?: InfoLine[], resume = false, integration?: CandidateProjection, adjustable = false): string {
 	const out: string[] = [];
 	// The hub has the same first line as the full user report: present state, then the next action when there is one.
 	pushStatusHead(out, info, statusState(view, resume, false), view.newerVersion);
+	if (adjustable) pushHint(out, info, ADJUST_HINT, "accent");
 	const c = view.config;
 	out.push("");
 	if (view.run) {

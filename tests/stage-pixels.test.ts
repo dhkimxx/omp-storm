@@ -11,13 +11,15 @@ import { crc32, deflateSync } from "node:zlib";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { Canvas } from "../src/view/lane/canvas.ts";
 import { grey, lookOf, pack } from "../src/view/lane/colour.ts";
+import { LANE_MIN_COLUMNS } from "../src/view/lane/frame.ts";
+import { layout, RETAINED_STATE_WORD, STATE_WORD } from "../src/view/lane/layout.ts";
 import type { LanePiece, LaneSnapshot, LaneState, LaneTrack } from "../src/view/lane/model.ts";
 import type { Species } from "../src/view/stage/cast.ts";
 import { sequenceId, type StageAssets } from "../src/view/stage/assets.ts";
 import { BakedAssets, STAGE_ASSETS, STAGE_ASSETS_SCHEMA } from "../src/view/stage/baked.ts";
 import { stagePalette } from "../src/view/stage/palette.ts";
 import { decodePng, indexedPng } from "../src/view/stage/png.ts";
-import { halfBlockRows, stageCellsFrame, stageLaneColours, stagePhrase, stagePicture } from "../src/view/stage/render-pixels.ts";
+import { halfBlockRows, stageCellsFrame, stageLaneColours, stagePicture } from "../src/view/stage/render-pixels.ts";
 import { paintStage, stageFrame } from "../src/view/stage/render-braille.ts";
 import { quadrantRows } from "../src/view/stage/quadrants.ts";
 import { ARM_ROOT_RATIO, ARM_TIP_WIDTH_PX, armRadius, changeMask, pixelsPerDot, rasterStage, type RasterPicture } from "../src/view/stage/raster.ts";
@@ -195,31 +197,43 @@ describe("the image channel", () => {
 });
 
 describe("the painter's rows", () => {
-	test("placement rows step over the picture, toggle on odd frames and keep counts or graph text below it", () => {
-		const placement = "\x1b_Ga=p,i=1\x1b\\";
-		const rows = joinStageRows({ rows: [placement, "abc"], columns: 10 }, 10, 3, "phrase....", ["g0", "g1", "g2", "g3"], 2, row => (row.includes("\x1b_G") ? 0 : visibleWidth(row)), true);
-		expect(rows).toHaveLength(4);
-		// The placement clears and then steps over the picture's ten cells; the gap column is written.
-		expect(rows[0]).toBe(`\x1b[10X${placement}${PLACEMENT_TOGGLE}\x1b[10C g0`);
-		expect(rows[1]).toBe(`abc${" ".repeat(8)}g1`);
-		// The picture did not reach this row: blank cells, then the graph.
-		expect(rows[2]).toBe(`${" ".repeat(11)}g2`);
-		expect(rows[3]).toBe("phrase.... g3");
-		const even = joinStageRows({ rows: [placement], columns: 10 }, 10, 1, "p", [], 2, () => 0, false);
-		expect(even[0]).toBe(`\x1b[10X${placement}\x1b[10C   `);
-		const sparse = joinStageRows({ rows: [placement], columns: 10 }, 10, 1, " ".repeat(10), ["g0"], 2, () => 0, false);
-		expect(sparse).toEqual([`\x1b[10X${placement}\x1b[10C g0`]);
+	const measure = (row: string): number => (row.includes("\x1b_G") ? 0 : visibleWidth(row));
+	const placement = "\x1b_Ga=p,i=1\x1b\\";
+
+	test("kitty direct placements clear and step over their span, toggle on odd frames only, and keep the graph beside them", () => {
+		const bands = ["\x1b_Ga=p,i=1,p=1\x1b\\", "\x1b_Ga=p,i=1,p=2\x1b\\"];
+		const graph = ["g0", "g1"];
+		expect(joinStageRows({ rows: bands, columns: 10 }, 10, 2, graph, 2, measure, true)).toEqual(bands.map((band, i) => `\x1b[10X${band}${PLACEMENT_TOGGLE}\x1b[10C g${i}`));
+		expect(joinStageRows({ rows: bands, columns: 10 }, 10, 2, graph, 2, measure, false)).toEqual(bands.map((band, i) => `\x1b[10X${band}\x1b[10C g${i}`));
+		// A row of text cells is padded to the gap, never stepped over; a picture row the image did not reach is blank cells.
+		const rows = joinStageRows({ rows: [placement, "abc"], columns: 10 }, 10, 3, graph, 2, measure, true);
+		expect(rows).toEqual([`\x1b[10X${placement}${PLACEMENT_TOGGLE}\x1b[10C g0`, `abc${" ".repeat(8)}g1`, " ".repeat(13)]);
+	});
+
+	test("a sparse graph adds no row below the picture; every graph row past a crowded picture is the graph alone", () => {
+		const image = { rows: [placement, placement], columns: 10 };
+		const beside = (graph: string): string => `\x1b[10X${placement}${PLACEMENT_TOGGLE}\x1b[10C ${graph}`;
+		expect(joinStageRows(image, 10, 2, ["g0"], 2, measure, true)).toEqual([beside("g0"), beside("  ")]);
+		const crowded = joinStageRows(image, 10, 2, ["g0", "g1", "g2", "g3"], 2, measure, true);
+		expect(crowded.slice(0, 2)).toEqual([beside("g0"), beside("g1")]);
+		// Below the picture: blank stage cells and the gap, then the graph; no erase, placement or toggle reaches them.
+		expect(crowded.slice(2)).toEqual([`${" ".repeat(11)}g2`, `${" ".repeat(11)}g3`]);
 	});
 
 	test("a picture narrower than the stage leaves no cell beside it unwritten, and one that covers nothing is all spaces", () => {
 		const reserved = "\x1b[0m";
-		const [narrow] = joinStageRows({ rows: [reserved], columns: 7 }, 10, 1, "p", ["g"], 1, () => 0, false);
+		const [narrow] = joinStageRows({ rows: [reserved], columns: 7 }, 10, 1, ["g"], 1, () => 0, false);
 		expect(narrow).toBe(`${reserved}\x1b[7C    g`);
-		const [none] = joinStageRows({ rows: [reserved], columns: 0 }, 10, 1, "p", ["g"], 1, () => 0, false);
+		const [none] = joinStageRows({ rows: [reserved], columns: 0 }, 10, 1, ["g"], 1, () => 0, false);
 		expect(none).toBe(`${reserved}${" ".repeat(11)}g`);
 		// The host never reports more cells than it was given; a wrong report cannot push the graph off its column.
-		const [over] = joinStageRows({ rows: [reserved], columns: 99 }, 10, 1, "p", ["g"], 1, () => 0, false);
+		const [over] = joinStageRows({ rows: [reserved], columns: 99 }, 10, 1, ["g"], 1, () => 0, false);
 		expect(over).toBe(`${reserved}\x1b[10C g`);
+		// A kitty placement erases only the cells it spans; a graph row below the picture starts at the same column.
+		expect(joinStageRows({ rows: [placement], columns: 7 }, 10, 1, ["g", "h"], 1, measure, true)).toEqual([
+			`\x1b[7X${placement}${PLACEMENT_TOGGLE}\x1b[7C    g`,
+			`${" ".repeat(11)}h`,
+		]);
 	});
 });
 
@@ -233,34 +247,34 @@ describe("T2 half blocks", () => {
 		expect(row).toBe("\x1b[38;2;255;0;0m\x1b[48;2;0;0;255m▀\x1b[38;2;0;255;0m\x1b[48;2;255;255;255m▀\x1b[0m");
 	});
 
-	test("the T2 stage fills its allotted width without a narration row", () => {
+	test("the T2 stage is the picture's half blocks on every row, at the rows and width it is given", () => {
 		const snap = snapshot(["running", "running"], ["read", "write"]);
 		for (const cols of [28, 36, 48]) {
-			const rows = stageCellsFrame(snap, cols, 5, 1_000, { motion: true, dark: true });
-			expect(rows).toHaveLength(5);
-			for (const row of rows) expect(visibleWidth(row)).toBe(cols);
-			expect(rows.slice(0, 4).every(row => row.replace(ANSI, "") === "▀".repeat(cols))).toBe(true);
-			expect(rows[4]!.replace(ANSI, "").trim()).toBe("");
+			const rows = stageCellsFrame(snap, cols, 4, 1_000, { motion: true, dark: true });
+			expect(rows).toHaveLength(4);
+			for (const row of rows) expect(row.replace(ANSI, "")).toBe("▀".repeat(cols));
+			const picture = stagePicture(snap, cols, rows.length, 1_000, { motion: true, dark: true }, "t2");
+			expect(rows).toEqual(halfBlockRows(picture.rgb, picture.w, picture.h));
 		}
-		const still = stageCellsFrame(snap, 36, 5, 0, { motion: false, dark: false });
-		expect(stageCellsFrame(snap, 36, 5, 9_999, { motion: false, dark: false })).toEqual(still);
+		const still = stageCellsFrame(snap, 36, 4, 0, { motion: false, dark: false });
+		expect(stageCellsFrame(snap, 36, 4, 9_999, { motion: false, dark: false })).toEqual(still);
 	});
 
-	test("hidden actors are counted without clipping the count or narrating the scene", () => {
+	test("lanes past the stage's slots gather as a drawn swarm, and the stage spends no row on their count", () => {
 		const crowd = (lanes: number): LaneSnapshot => snapshot(Array.from({ length: lanes }, () => "running" as const), ["read", "write"]);
 		let crowded = 0;
 		for (const lanes of [7, 16, 30]) {
 			for (const cols of [28, 29, 30, 36, 48]) {
 				const snap = crowd(lanes);
-				const swarm = stageScene({ snapshot: snap, moment: stageAt(snap, snap.now, true), cols, rows: 4, t: 0, motion: false, tier: "t2" } as Parameters<typeof stageScene>[0]).swarm?.count;
-				if (swarm === undefined) continue;
+				const scene = stageScene({ snapshot: snap, moment: stageAt(snap, snap.now, true), cols, rows: 4, t: 0, motion: false, tier: "t2" } as Parameters<typeof stageScene>[0]);
+				if (scene.swarm === undefined) continue;
 				crowded++;
-				const row = stageCellsFrame(snap, cols, 5, 0, { motion: true, dark: true }).at(-1)!;
-				expect(visibleWidth(row)).toBe(cols);
-				expect(row.replace(ANSI, "").trimEnd()).toBe(`외${swarm}`);
-				const phrase = stagePhrase(snap, cols, 4, true, "t2");
-				expect(visibleWidth(phrase)).toBeLessThanOrEqual(cols);
-				expect(phrase).toBe(`외${swarm}`);
+				const { swarm: _swarm, ...alone } = scene;
+				const [swarmed, bare] = [scene, alone].map(s => rasterStage({ scene: s, snapshot: snap, tier: "t2", cols, rows: 4, dark: true, liveT: 0, motion: false, assets: STAGE_ASSETS }).rgb);
+				expect(swarmed, `${lanes} lanes, ${cols} cols: swarm ink`).not.toEqual(bare);
+				const rows = stageCellsFrame(snap, cols, 4, 0, { motion: true, dark: true });
+				expect(rows).toHaveLength(4);
+				for (const row of rows) expect(row.replace(ANSI, "")).toBe("▀".repeat(cols));
 			}
 		}
 		expect(crowded).toBeGreaterThanOrEqual(10);
@@ -389,7 +403,7 @@ describe("the baked assets (format v1)", () => {
 					shaped.accent(work, 150, tier);
 				}
 				stagePicture(snap, 28, 4, 500, { motion: true, dark: true }, "t1", shaped);
-				stageCellsFrame(snap, 28, 5, 500, { motion: true, dark: true }, shaped);
+				stageCellsFrame(snap, 28, 4, 500, { motion: true, dark: true }, shaped);
 				return shaped.baked(work);
 			};
 			expect(drawn, name).not.toThrow();
@@ -669,7 +683,7 @@ describe("pieces never cover the director", () => {
 	];
 	for (const [species, base] of casts) {
 		for (const rows of [4, 7, 11]) {
-			test(`${species}, ${rows + 1} rows: every piece is clear of the director's sprite box`, () => {
+			test(`${species}, ${rows} picture rows: every piece is clear of the director's sprite box`, () => {
 				const snap: LaneSnapshot = { ...base, lanes: base.lanes.map(lane => ({ ...lane, pieces })) };
 				const scene = stageScene({ snapshot: snap, moment: stageAt(snap, snap.now, false), cols: 36, rows, t: 0, motion: false });
 				expect(scene.species).toBe(species);
@@ -774,7 +788,7 @@ describe("hand-authored terminal art", () => {
 
 	const differingCells = (a: readonly string[], b: readonly string[]): number => {
 		let n = 0;
-		for (let row = 0; row < a.length - 1; row++) {
+		for (let row = 0; row < a.length; row++) {
 			const x = [...a[row]!];
 			const y = [...b[row]!];
 			for (let i = 0; i < Math.max(x.length, y.length); i++) if (x[i] !== y[i]) n++;
@@ -1000,7 +1014,7 @@ describe("hand-authored terminal art", () => {
 				};
 				const braille = (pose: StageScene): string[] => {
 					const look = lookOf(dark);
-					const canvas = new Canvas(28, 5, look);
+					const canvas = new Canvas(28, 4, look);
 					paintStage(pose, snap, canvas, { dark, bg: look.background }, 0, true, NO_ART);
 					return canvas.rows("256");
 				};
@@ -1018,7 +1032,7 @@ describe("hand-authored terminal art", () => {
 		const t2Of = (scene: StageScene, snap: LaneSnapshot, beat: TerminalBeat): RasterPicture =>
 			rasterStage({ scene: withBeat(scene, beat), snapshot: snap, tier: "t2", cols: 28, rows: 4, dark: true, liveT: 1_000, motion: false, assets: NO_ART });
 		const t3Of = (scene: StageScene, snap: LaneSnapshot, beat: TerminalBeat): string[] => {
-			const canvas = new Canvas(28, 5, lookOf(true));
+			const canvas = new Canvas(28, 4, lookOf(true));
 			paintStage(withBeat(scene, beat), snap, canvas, { dark: true, bg: lookOf(true).background }, 1_000, false, NO_ART);
 			return canvas.rows("256").map(row => row.replace(ANSI, ""));
 		};
@@ -1065,7 +1079,7 @@ describe("hand-authored terminal art", () => {
 		const t2Of = (t: number) => rasterStage({ scene: at(t), snapshot: snap, tier: "t2", cols: 28, rows: 4, dark: true, liveT: 0, motion: true, assets: NO_ART });
 		expect(t2Of(2080).rgb).toEqual(t2Of(0).rgb);
 		const t3Of = (t: number): string[] => {
-			const canvas = new Canvas(28, 5, lookOf(true));
+			const canvas = new Canvas(28, 4, lookOf(true));
 			paintStage(at(t), snap, canvas, { dark: true, bg: lookOf(true).background }, 0, true, NO_ART);
 			return canvas.rows("256").map(row => row.replace(ANSI, ""));
 		};
@@ -1083,9 +1097,10 @@ describe("hand-authored terminal art", () => {
 				expect(drawn.w).toBe(cols);
 				expect(drawn.h).toBe(rows * 2);
 				expect(differing(lum(drawn.rgb), lum(bare.rgb), 20), `${species} ${cols}x${rows} actor ink`).toBeGreaterThan(8);
-				const rowsOut = braille(snap, cols, rows + 1, true, true, 1_000);
+				const rowsOut = braille(snap, cols, rows, true, true, 1_000);
+				expect(rowsOut, `${species} ${cols}x${rows} braille rows`).toHaveLength(rows);
 				expect(rowsOut.every(row => visibleWidth(row) === cols), `${species} ${cols}x${rows} braille width`).toBe(true);
-				expect(rowsOut.slice(0, -1).join("").replace(/[ ⠀]/gu, "").length, `${species} ${cols}x${rows} braille ink`).toBeGreaterThan(4);
+				expect(rowsOut.join("").replace(/[ ⠀]/gu, "").length, `${species} ${cols}x${rows} braille ink`).toBeGreaterThan(4);
 				pictures.set(species, { t2: lum(drawn.rgb), braille: rowsOut });
 			}
 			for (let i = 0; i < SPECIES.length; i++) {
@@ -1168,8 +1183,8 @@ describe("hand-authored terminal art", () => {
 			expect(strong, `${name} theme contrast`).toBeGreaterThan(10);
 		}
 		// The T1 path still uses the art; T2's silhouettes are the same with or without the sheets.
-		const t2Art = stageCellsFrame(snap, 28, 5, 1_000, { motion: true, dark: true }, NO_ART);
-		const t2Fake = stageCellsFrame(snap, 28, 5, 1_000, { motion: true, dark: true }, STAGE_ASSETS);
+		const t2Art = stageCellsFrame(snap, 28, 4, 1_000, { motion: true, dark: true }, NO_ART);
+		const t2Fake = stageCellsFrame(snap, 28, 4, 1_000, { motion: true, dark: true }, STAGE_ASSETS);
 		expect(t2Art).toEqual(t2Fake);
 		const t1None = stagePicture(snap, 28, 4, 1_000, { motion: true, dark: true }, "t1", NO_ART);
 		const t1Baked = stagePicture(snap, 28, 4, 1_000, { motion: true, dark: true }, "t1", STAGE_ASSETS);
@@ -1184,7 +1199,7 @@ describe("hand-authored terminal art", () => {
 		const t2 = (s: typeof scene) => rasterStage({ scene: s, snapshot: snap, tier: "t2", cols: 40, rows: 7, dark: true, liveT: 0, motion: true, assets: NO_ART }).rgb;
 		expect(t2(dry)).toEqual(t2(rainy));
 		const paint = (s: typeof scene): string[] => {
-			const canvas = new Canvas(40, 8, lookOf(true));
+			const canvas = new Canvas(40, 7, lookOf(true));
 			paintStage(s, snap, canvas, { dark: true, bg: lookOf(true).background }, 0, true, NO_ART);
 			return canvas.rows("truecolor");
 		};
@@ -1211,28 +1226,21 @@ describe("hand-authored terminal art", () => {
 		expect(rasterStage({ scene: workerOnly, snapshot: snap, tier: "t1", cols: 36, rows: 4, dark: true, liveT: 0, motion: false, assets: FAKE_ART }).artAvailable).toBe(false);
 	});
 
-	test("a mixed retained/accept caption names both counts and never says all were merged", () => {
-		const mixed = snapshot(["running", "accepted", "accepted"], ["read", "write", "write"]);
-		Object.assign(mixed.lanes[2]!, { retained: true });
-		for (const cols of [28, 48]) {
-			for (const phrase of [stagePhrase(mixed, cols, 4, false), stagePhrase(mixed, cols, 4, false, "t3")]) {
-				expect(phrase).toContain("수용1");
-				expect(phrase).toContain("보존1");
-				expect(phrase).not.toContain("수용2");
-				expect(phrase).not.toMatch(/모두|전부/);
-			}
-		}
-		// When the row is too narrow for all four state counts, acceptance is all-or-nothing: a lone 수용N would imply
-		// every accepted result was merged, so the caption drops both counts instead.
-		const crowded = snapshot(["blocked", "reserved", "accepted", "accepted"], ["write", "write", "write", "write"]);
-		Object.assign(crowded.lanes[3]!, { retained: true });
-		const narrow = stagePhrase(crowded, 28, 4, false);
-		expect(narrow).toContain("막힘1");
-		expect(narrow).toContain("대기1");
-		expect(narrow.includes("수용1")).toBe(narrow.includes("보존1"));
+	test("mixed acceptance shows each result's own mark, so the picture never reads as all applied or all kept", () => {
+		const accepted = (kept: readonly number[]): LaneSnapshot => {
+			const s = snapshot(["running", "accepted", "accepted"], ["read", "write", "write"]);
+			for (const lane of kept) Object.assign(s.lanes[lane]!, { retained: true });
+			return s;
+		};
+		const [mixed, applied, retained] = [accepted([2]), accepted([]), accepted([1, 2])];
+		expect(differingCells(braille(mixed, 40, 7), braille(applied, 40, 7)), "mixed vs applied T3").toBeGreaterThan(0);
+		expect(differingCells(braille(mixed, 40, 7), braille(retained, 40, 7)), "mixed vs kept T3").toBeGreaterThan(0);
+		const t2 = (s: LaneSnapshot) => lum(pixels(s, 40, 7, true));
+		expect(differing(t2(mixed), t2(applied), 20), "mixed vs applied T2").toBeGreaterThan(0);
+		expect(differing(t2(mixed), t2(retained), 20), "mixed vs kept T2").toBeGreaterThan(0);
 	});
 
-	test("a state is a shape above the head, and the phrase names its count: wait, blocked, approval, retained", () => {
+	test("a state is a shape above the head, and the graph beside the minimum stage names it: wait, blocked, approval, retained", () => {
 		const stateSnap = (second: LaneState, retained = false): LaneSnapshot => {
 			const s = snapshot(["running", second], ["read", "write"]);
 			if (retained) Object.assign(s.lanes[1]!, { retained: true });
@@ -1243,20 +1251,17 @@ describe("hand-authored terminal art", () => {
 		const blocked = stateSnap("blocked");
 		const accepted = stateSnap("accepted");
 		const kept = stateSnap("accepted", true);
-		const frames = [work, wait, blocked, accepted, kept].map(s => braille(s, 40, 8));
+		const frames = [work, wait, blocked, accepted, kept].map(s => braille(s, 40, 7));
 		for (let i = 0; i < frames.length; i++) {
-			for (let k = i + 1; k < frames.length; k++) expect(differingCells(frames[i]!, frames[k]!), `${i} vs ${k} 40x8`).toBeGreaterThan(0);
+			for (let k = i + 1; k < frames.length; k++) expect(differingCells(frames[i]!, frames[k]!), `${i} vs ${k} 40x7`).toBeGreaterThan(0);
 		}
-		// At the 28x4 minimum the marks give way to the caption, which still names every state exactly.
-		expect(stagePhrase(wait, 28, 4, false, "t3")).toContain("대기1");
-		expect(stagePhrase(blocked, 28, 4, false, "t3")).toContain("막힘1");
-		expect(stagePhrase(accepted, 28, 4, false, "t3")).toContain("수용1");
-		expect(stagePhrase(kept, 28, 4, false, "t3")).toContain("보존1");
-		expect(stagePhrase(wait, 40, 7, false, "t3")).toContain("대기1");
-		expect(stagePhrase(blocked, 40, 7, false, "t3")).toContain("막힘1");
-		expect(stagePhrase(accepted, 40, 7, false, "t3")).toContain("수용1");
-		expect(stagePhrase(kept, 40, 7, false, "t3")).toContain("보존1");
-		expect(stagePhrase(work, 40, 7, false, "t3")).toBe("");
+		// At the 28x4 minimum the marks give way; the graph, even at its narrowest, names the lane's state whole.
+		const status = (s: LaneSnapshot): string | undefined => layout(s, LANE_MIN_COLUMNS, 4).labels.find(label => label.side === "right" && label.lane === 1)?.text;
+		expect(status(work)).toBe(STATE_WORD.running);
+		expect(status(wait)).toBe(STATE_WORD.reserved);
+		expect(status(blocked)).toBe(STATE_WORD.blocked);
+		expect(status(accepted)).toBe(STATE_WORD.accepted);
+		expect(status(kept)).toBe(RETAINED_STATE_WORD);
 		// T2 carries the same marks, so state reads from the still picture too.
 		const t2 = (s: LaneSnapshot) => lum(pixels(s, 40, 7, true));
 		expect(differing(t2(work), t2(blocked), 20)).toBeGreaterThan(2);
@@ -1327,8 +1332,23 @@ describe("hand-authored terminal art", () => {
 
 	test("motion off is one sampled frame at any time, in both text tiers", () => {
 		const snap = speciesSnapshot("octopus");
-		expect(stageCellsFrame(snap, 28, 5, 0, { motion: false, dark: true })).toEqual(stageCellsFrame({ ...snap }, 28, 5, 9_999, { motion: false, dark: true }));
-		expect(stageFrame({ ...snap }, 28, 5, 0, { motion: false, colour: "256", dark: true })).toEqual(stageFrame({ ...snap }, 28, 5, 9_999, { motion: false, colour: "256", dark: true }));
+		expect(stageCellsFrame(snap, 28, 4, 0, { motion: false, dark: true })).toEqual(stageCellsFrame({ ...snap }, 28, 4, 9_999, { motion: false, dark: true }));
+		expect(stageFrame({ ...snap }, 28, 4, 0, { motion: false, colour: "256", dark: true })).toEqual(stageFrame({ ...snap }, 28, 4, 9_999, { motion: false, colour: "256", dark: true }));
+	});
+
+	test("the braille stage is the painted scene at the rows it is given, with no row kept for words", () => {
+		const snap = speciesSnapshot("octopus");
+		for (const [cols, rows] of [[28, 4], [36, 7]] as const) {
+			for (const dark of [true, false]) {
+				const look = lookOf(dark);
+				const scene = stageScene({ snapshot: snap, moment: stageAt(snap, snap.now, false), cols, rows, t: 0, motion: false, assets: NO_ART, tier: "t3" } as Parameters<typeof stageScene>[0]);
+				const canvas = new Canvas(cols, rows, look);
+				paintStage(scene, snap, canvas, { dark, bg: look.background }, 0, false, NO_ART);
+				for (const colour of ["truecolor", "256"] as const) {
+					expect(stageFrame({ ...snap }, cols, rows, 0, { motion: false, colour, dark }, NO_ART), `${cols}x${rows} ${colour}, dark=${dark}`).toEqual(canvas.rows(colour));
+				}
+			}
+		}
 	});
 
 	test("a terminal pattern for a real TUI run", () => {
@@ -1348,7 +1368,7 @@ describe("hand-authored terminal art", () => {
 				console.log(line);
 			}
 			console.log(`-- ${species} 28x4 T3 --`);
-			console.log(braille(snap, 28, 5).join("\n"));
+			console.log(braille(snap, 28, 4).join("\n"));
 		}
 	});
 });

@@ -11,6 +11,11 @@
  * refused, unmet, an explicit dependency wait) and retained work. The summary keeps their counts, numerically, before
  * any decorative count. Every lane keeps its index, so its hue and its marks do not move when others fold.
  *
+ * The trunk row: the director's name, then the time scale at the graph's right end while the head leaves it room. The
+ * run phase is not drawn here: the live header above the view already names it, so the right column holds lane status
+ * alone. That column stays wide enough for every status word whole, the retained word and the `≈` of a lane observed
+ * late included.
+ *
  * Identity: a name that has to be cut keeps a distinctive tail, not a shared prefix; when even that cannot fit, a stable
  * compact id takes its place, so two lanes never render as the same string. The whole lane set decides the tail, so a
  * fold or a resize does not change which tail a lane shows. A cut never splits a grapheme.
@@ -61,19 +66,15 @@ export const STATE_WORD: Record<LaneState, string> = {
 };
 /**
  * The accepted state's word when every accepted result was kept outside the parent (B7, §5). It says where the judged
- * source is; `부모 밖 보존` without the space is the longest form that still fits the narrow right column.
+ * source is, and is the longest status word: the narrow right column is sized to carry it whole.
  */
 export const RETAINED_STATE_WORD = "부모밖 보존";
-const PHASE_WORDS: Record<RunPhase, readonly [string, ...string[]]> = {
-	working: ["진행 중"],
-	workers: ["워커 작업 중", "작업 중"],
-	"waiting-user": ["응답 대기"],
-	verifying: ["검증 중"],
-	"between-rounds": ["다음 라운드 대기", "라운드 대기", "대기"],
-	stopping: ["종료 정리 중", "종료 중"],
-};
-// Keep the full worker phase even at the minimum graph width beside the stage.
-const NARROW_RIGHT_COLUMNS = textWidth(PHASE_WORDS.workers[0]);
+/** The accepted state's word when some accepted results were applied and others kept outside the parent. */
+const MIXED_STATE_WORD = "승인+보존";
+/** The right column below 80 columns: every lane status word whole, with the `≈` of a lane observed late. */
+const NARROW_RIGHT_COLUMNS = Math.max(
+	...[...Object.values(STATE_WORD), RETAINED_STATE_WORD, MIXED_STATE_WORD].map((word) => textWidth(`≈${word}`)),
+);
 /**
  * How early a lane in this state folds into the summary row when the lanes do not fit: higher folds first. Finished
  * lanes go first, then work that is not asking anything of anyone (reserved, idle, quiet), then a result waiting for a
@@ -85,7 +86,10 @@ const FOLD_RANK: Record<LaneState, number> = {
 	blocked: 1, unmet: 1, refused: 1,
 };
 const FINISHED_RANK = 9;
-/** Short, complete words for the folded summary's right column; the narrow columns cannot carry the full state words. */
+/**
+ * Short, complete words: the folded summary counts with them, and a lane's status falls back to one when its full word
+ * and its progress do not fit the column together.
+ */
 const SUMMARY_WORD: Record<LaneState, string> = {
 	reserved: "예약", waiting: "대기", running: "작업", quiet: "조용", submitted: "제출", reviewing: "검토",
 	accepted: "승인", unmet: "미충족", blocked: "막힘", excluded: "제외", idle: "유휴", refused: "거부",
@@ -129,11 +133,6 @@ function lastState(lane: LaneTrack): LaneState {
 
 function isTerminal(state: LaneState): boolean {
 	return state === "accepted" || state === "blocked" || state === "excluded" || state === "refused";
-}
-
-function phaseWord(phase: RunPhase, width: number): string {
-	const words = PHASE_WORDS[phase];
-	return words.find((w) => textWidth(w) <= width) ?? clipText(words[words.length - 1]!, width);
 }
 
 /**
@@ -670,9 +669,8 @@ export function layout(snapshot: LaneSnapshot, cols: number, maxRows: number): S
 
 
 	// --- Labels ---------------------------------------------------------------------------------------------------
+	// The trunk row names the director only; the phase is the live header's.
 	labels.push({ side: "left", lane: -1, cx: 0, cy: 0, width: textWidth(TRUNK_LABEL), text: TRUNK_LABEL });
-	const word = phaseWord(phase, rw);
-	labels.push({ side: "right", lane: -1, cx: cols - rw, cy: 0, width: textWidth(word), text: word });
 
 	// The role word sits in a column of its own, so every lane's word starts at the same cell. The lane's name is the
 	// row's identity and keeps the room it had: the hub's name for a worker (`run-…-lane-N`) is long and only its tail
@@ -711,14 +709,14 @@ export function layout(snapshot: LaneSnapshot, cols: number, maxRows: number): S
 		const retained = retainedOnly(lanes[laneIndex]!);
 		const stateText = retained
 			? RETAINED_STATE_WORD
-			: mixedRetained(lane) ? "승인+보존" : STATE_WORD[state];
+			: mixedRetained(lane) ? MIXED_STATE_WORD : STATE_WORD[state];
 		// A lane that was already alive when observation began is shown for what the record proves, not as a watched
 		// history: the state carries a `≈` and nothing before `observedFrom` draws an event.
 		const approx = observedFrom > 0 && lane.spans[0]!.from < observedFrom;
 		const extra = collapsed.get(laneIndex) ?? 0;
 		const tally = extra > 0 ? `×${extra}` : "";
 		const prefix = approx ? "≈" : "";
-		const short = retained ? "보존" : stateText === "승인+보존" ? "보존+" : state === "unmet" ? "미달" : SUMMARY_WORD[state];
+		const short = retained ? "보존" : stateText === MIXED_STATE_WORD ? "보존+" : state === "unmet" ? "미달" : SUMMARY_WORD[state];
 		const room = rw - progress.length;
 		const word = [
 			`${prefix}${stateText}${tally}`, `${stateText}${tally}`, `${prefix}${stateText}`, stateText,

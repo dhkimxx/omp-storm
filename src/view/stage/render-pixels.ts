@@ -1,10 +1,9 @@
 /**
  * The stage's RGB renderers: T1 hands off real pixels, T2 packs its terminal silhouettes into half blocks or
- * quadrants. The summary row is the same facts-only text in each tier.
+ * quadrants. Every row is picture.
  */
-import { textWidth } from "../lane/canvas.ts";
 import { laneHue, lookOf, type Rgb } from "../lane/colour.ts";
-import { lineColour, textGrey } from "../lane/effects/colours.ts";
+import { lineColour } from "../lane/effects/colours.ts";
 import type { LaneSnapshot } from "../lane/model.ts";
 import type { StageAssets } from "./assets.ts";
 import { STAGE_ASSETS } from "./baked.ts";
@@ -12,7 +11,6 @@ import { quadrantRows, type StageCellMode } from "./quadrants.ts";
 import { type PixelTier, type RasterPicture, rasterStage } from "./raster.ts";
 import { stageAt } from "./sequencer.ts";
 import { stageScene } from "./scene.ts";
-import { stageSummary } from "./summary.ts";
 
 const ESC = "\x1b[";
 const RESET = `${ESC}0m`;
@@ -42,23 +40,9 @@ export function halfBlockRows(rgb: Uint8Array, w: number, h: number): string[] {
 	return rows;
 }
 
-/** Whole state counts in the view's grey, padded to exactly `cols` cells, never a truncated count. */
-export function phraseRow(text: string, cols: number, dark: boolean, colour: "truecolor" | "256"): string {
-	const width = textWidth(text);
-	if (width === 0 || width > cols) return " ".repeat(cols);
-	const rgb = textGrey({ dark, bg: lookOf(dark).background });
-	const open = colour === "truecolor" ? sgr(rgb, 38) : `${ESC}38;5;${dark ? 248 : 242}m`;
-	return `${open}${text}${RESET}${" ".repeat(cols - width)}`;
-}
-
-export interface StagePicture extends RasterPicture {
-	/** State and hidden-actor counts fitted to the stage width. */
-	phrase: string;
-}
-
 /**
- * The stage picture of `cols` by `rows` cells (the phrase row not included) at the tier's pixel size. `options.cells`
- * picks T2's cell mode (default half blocks: `cols` by `rows * 2` pixels; quadrants: `cols * 2` by `rows * 2`).
+ * The stage picture of `cols` by `rows` cells at the tier's pixel size. `options.cells` picks T2's cell mode (default
+ * half blocks: `cols` by `rows * 2` pixels; quadrants: `cols * 2` by `rows * 2`).
  */
 export function stagePicture(
 	snapshot: LaneSnapshot,
@@ -68,18 +52,10 @@ export function stagePicture(
 	options: { motion: boolean; dark: boolean; cells?: StageCellMode },
 	tier: PixelTier,
 	assets: StageAssets = STAGE_ASSETS,
-): StagePicture {
+): RasterPicture {
 	const moment = stageAt(snapshot, snapshot.now, options.motion);
 	const scene = stageScene({ snapshot, moment, cols, rows, t, motion: options.motion, assets, tier } as Parameters<typeof stageScene>[0]);
-	const picture = rasterStage({ scene, snapshot, tier, cols, rows, dark: options.dark, liveT: t, motion: options.motion, assets, ...(options.cells === undefined ? {} : { cells: options.cells }) });
-	return { ...picture, phrase: stageSummary(snapshot, moment.offStage, scene.swarm?.count, cols) };
-}
-
-/** The summary of a stage at these dimensions, without rasterizing it. */
-export function stagePhrase(snapshot: LaneSnapshot, cols: number, rows: number, motion: boolean, tier: PixelTier | "t3" = "t1"): string {
-	const moment = stageAt(snapshot, snapshot.now, motion);
-	const scene = stageScene({ snapshot, moment, cols, rows, t: 0, motion: false, tier } as Parameters<typeof stageScene>[0]);
-	return stageSummary(snapshot, moment.offStage, scene.swarm?.count, cols);
+	return rasterStage({ scene, snapshot, tier, cols, rows, dark: options.dark, liveT: t, motion: options.motion, assets, ...(options.cells === undefined ? {} : { cells: options.cells }) });
 }
 
 /** The lane colours that can be on stage, in slot order: they pick the T1 palette. */
@@ -91,7 +67,7 @@ export function stageLaneColours(snapshot: LaneSnapshot, dark: boolean): Rgb[] {
 let still: { snapshot: LaneSnapshot; cols: number; rows: number; dark: boolean; cells: StageCellMode; colour: "truecolor" | "256"; lines: readonly string[] } | undefined;
 
 /**
- * The T2 stage: `rows` strings of exactly `cols` cells, the last one the phrase. With motion off it does not depend on `t`.
+ * The T2 stage: `rows` picture rows of exactly `cols` cells. With motion off it does not depend on `t`.
  * Half blocks (the default) are always truecolor, as ever. `cells: "quadrant"` draws 2x2 quadrant glyphs instead, in
  * `colour` (default truecolor, or xterm 256 with no truecolor escapes); the caller must know the terminal draws them
  * one cell wide (`supportsStageQuadrants`). Every row resets its colours at its end.
@@ -106,13 +82,12 @@ export function stageCellsFrame(
 ): readonly string[] {
 	const width = Math.floor(cols);
 	const height = Math.floor(rows);
-	if (!(width >= 1) || !(height >= 2)) return [];
+	if (!(width >= 1) || !(height >= 1)) return [];
 	const cells = options.cells ?? "half";
 	const colour = cells === "quadrant" && options.colour === "256" ? "256" : "truecolor";
 	if (!options.motion && still?.snapshot === snapshot && still.cols === width && still.rows === height && still.dark === options.dark && still.cells === cells && still.colour === colour) return still.lines;
-	const picture = stagePicture(snapshot, width, height - 1, t, { motion: options.motion, dark: options.dark, cells }, "t2", assets);
-	const body = cells === "quadrant" ? quadrantRows(picture.rgb, picture.w, picture.h, colour) : halfBlockRows(picture.rgb, picture.w, picture.h);
-	const lines = [...body, phraseRow(picture.phrase, width, options.dark, colour)];
+	const picture = stagePicture(snapshot, width, height, t, { motion: options.motion, dark: options.dark, cells }, "t2", assets);
+	const lines = cells === "quadrant" ? quadrantRows(picture.rgb, picture.w, picture.h, colour) : halfBlockRows(picture.rgb, picture.w, picture.h);
 	if (!options.motion) still = { snapshot, cols: width, rows: height, dark: options.dark, cells, colour, lines };
 	return lines;
 }

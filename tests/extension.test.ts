@@ -18,7 +18,8 @@ import { readAutoDelegation, writeAutoDelegation } from "../src/approval/auto.ts
 import { writeConfig, configPath } from "../src/config/store.ts";
 import { prepareAnalysis } from "../src/context.ts";
 import storm, { bindIntegrationRuntime, type IntegrationRuntimePorts } from "../src/extension.ts";
-import { approveAndSave } from "../src/flows.ts";
+import { approveAndSave, type FlowEnv } from "../src/flows.ts";
+import * as flowsModule from "../src/flows.ts";
 import { WHY_SHELL_READER, WHY_SHELL_REVIEWER } from "../src/policy/capability.ts";
 import { DIRECTOR_EDIT_LEAD } from "../src/policy/director.ts";
 import { docPromptFor } from "../src/policy/docs.ts";
@@ -4256,10 +4257,38 @@ describe("native ask decisions", () => {
 	});
 });
 
-test("/storm offers current shortcuts but not the retired adopt command", () => {
-	const names = (fakeOmp(project).completions("") ?? []).map(entry => entry.value);
-	expect(names).toContain("status");
-	expect(names).not.toContain("adopt");
+test("/storm offers only the everyday shortcuts, status first; the retired adopt command is gone", () => {
+	const omp = fakeOmp(project);
+	expect((omp.completions("") ?? []).map(entry => entry.value)).toEqual(["status", "agents", "auto", "view"]);
+	expect(omp.completions("s")?.map(entry => entry.value)).toEqual(["status"]);
+	// The exact commands the hub leads to are not suggested, not even by their own full word.
+	for (const prefix of ["models", "setup", "reset", "adjust", "reconcile", "adopt"]) expect(omp.completions(prefix)).toBeNull();
+});
+
+test("models, setup, reset, adjust and reconcile typed in full stay exact commands: no classifier turn, no run", async () => {
+	await approve(TEAM);
+	const omp = fakeOmp(project);
+	const main = omp.ctx(MAIN);
+	// No dialog can be answered here, so setup and reset can only say so.
+	const headless = { ...main, hasUI: false } as ExtensionContext;
+	await omp.emit("session_start", {}, main);
+	// The fake classifier answers every side turn with "run": a routed word would start a run with it as the task.
+	const turns = [spyOn(main, "runEphemeralTurn"), spyOn(headless, "runEphemeralTurn")];
+	await omp.command("models", main);
+	await omp.command("setup", headless);
+	await omp.command("reset", headless);
+	await omp.command("adjust", main);
+	await omp.command("reconcile", main);
+	const said = JSON.stringify(omp.transcript);
+	expect(said).toContain("Storm 모델 점검");
+	expect(said.split("승인 창을 띄울 수 없는 모드라").length - 1).toBe(2);
+	expect(said).toContain("사용법: /storm adjust exclude");
+	expect(said).toContain("격리 통합 런타임이 연결되어 있지 않습니다");
+	expect(said).not.toContain("Storm 오류");
+	for (const turn of turns) expect(turn).not.toHaveBeenCalled();
+	expect(activeLedgerRun(project.sessionDir)).toBeUndefined();
+	expect(omp.sent).toHaveLength(0);
+	await omp.emit("session_shutdown", {}, main);
 });
 
 describe("the lane view switch (command)", () => {
@@ -4356,8 +4385,8 @@ describe("the lane view switch", () => {
 
 		await omp.command("view", host.ctx);
 		const line = host.draw();
-		// The single line again: its own two rows, none blank.
-		expect(line).toHaveLength(2);
+		// The single line again: the radar row alone, as a run without a plan or counts has no metrics row to add.
+		expect(line).toHaveLength(1);
 		expect(line[0]).toMatch(RADAR);
 		expect(line.every(row => row.trim() !== "")).toBe(true);
 		expect(omp.notices.at(-1)?.level).toBe("info");
@@ -4418,6 +4447,121 @@ describe("the lane view switch", () => {
 		const host = liveTui(main);
 		await omp.command("fix it", host.ctx);
 		expect(host.draw()[0]).not.toMatch(RADAR);
+		await omp.emit("agent_start", {}, host.ctx);
+		await omp.emit("agent_end", {}, host.ctx);
+	});
+
+	/** Captures the env each bare `/storm` hands the hub instead of opening it. */
+	const hubEnvs = () => {
+		const seen: FlowEnv[] = [];
+		const spy = spyOn(flowsModule, "hubFlow").mockImplementation(async (env: FlowEnv) => {
+			seen.push(env);
+			return false;
+		});
+		return { seen, restore: () => spy.mockRestore() };
+	};
+
+	test("the hub's lane view row is the /storm view switch itself, and only this session's terminal gets the hub's live actions", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		const host = liveTui(main);
+		await omp.emit("session_start", {}, host.ctx);
+		const hub = hubEnvs();
+		try {
+			// RPC: none of the live actions reaches the hub, so it can neither offer nor promise one.
+			await omp.command("", main);
+			expect(hub.seen[0]?.laneView).toBeUndefined();
+			expect(hub.seen[0]?.resultAdjustment).toBeUndefined();
+			expect(hub.seen[0]?.integrationRecoveryAvailable).toBeUndefined();
+
+			await omp.command("", host.ctx);
+			const view = hub.seen[1]?.laneView;
+			const adjust = hub.seen[1]?.resultAdjustment;
+			expect(adjust).toBeDefined();
+			expect(view?.enabled()).toBe(true);
+			await omp.command("fix it", host.ctx);
+			expect(host.draw()[0]).not.toMatch(RADAR);
+			view?.toggle();
+			expect(view?.enabled()).toBe(false);
+			expect(host.draw()[0]).toMatch(RADAR);
+			expect(omp.notices.at(-1)?.level).toBe("info");
+			// The direct command flips the very same switch back.
+			await omp.command("view", host.ctx);
+			expect(view?.enabled()).toBe(true);
+			expect(host.draw()[0]).not.toMatch(RADAR);
+
+			// Once the conversation that opened the hub is gone, its actions change and apply nothing.
+			omp.setSessionId(`${project.sessionId}-next`);
+			view?.toggle();
+			expect(omp.notices.at(-1)?.level).toBe("warning");
+			expect(view?.enabled()).toBe(true);
+			expect(adjust?.menu()).toBeUndefined();
+			expect(await adjust?.apply({} as never, {} as never)).toMatchObject({ ok: false });
+			omp.setSessionId(project.sessionId);
+		} finally {
+			hub.restore();
+		}
+		await omp.emit("agent_start", {}, host.ctx);
+		await omp.emit("agent_end", {}, host.ctx);
+	});
+
+	test("the hub's reconcile guide needs this terminal's own active run, open spend and a positive fence on its target", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		const host = liveTui(main);
+		await omp.emit("session_start", {}, host.ctx);
+		const fenced = { kind: "fenced", fence: { root: project.root, runId: "run-earlier", intentSequence: 1, effectToken: "effect-1" } };
+		let lookup: () => unknown = () => fenced;
+		const asked: unknown[] = [];
+		const ports = {
+			journal: {
+				findFence: async (target: unknown) => {
+					asked.push(target);
+					return lookup();
+				},
+			},
+		} as unknown as IntegrationRuntimePorts;
+		bindIntegrationRuntime(project.sessionDir, ports);
+		const hub = hubEnvs();
+		try {
+			// No run of this session: nothing could be reconciled, and the journal is not read.
+			await omp.command("", host.ctx);
+			expect(await hub.seen.at(-1)?.integrationRecoveryAvailable?.()).toBe(false);
+			expect(asked).toHaveLength(0);
+
+			await omp.command("fix it", host.ctx);
+			const root = activeLedgerRun(project.sessionDir)?.root;
+			expect(root).toBeDefined();
+			await omp.command("", host.ctx);
+			const available = hub.seen.at(-1)?.integrationRecoveryAvailable;
+			expect(await available?.()).toBe(true);
+			expect(asked.at(-1)).toEqual({ canonicalRoot: root });
+			// Clear, unknown and a failed read are no guide, and none of them breaks the caller.
+			lookup = () => ({ kind: "clear" });
+			expect(await available?.()).toBe(false);
+			lookup = () => ({ kind: "unknown", problem: { reason: "unreadable" } });
+			expect(await available?.()).toBe(false);
+			lookup = () => {
+				throw new Error("journal unreadable");
+			};
+			expect(await available?.()).toBe(false);
+			// A fence read that outlives the conversation that asked is no guide for the next one.
+			lookup = () => {
+				omp.setSessionId(`${project.sessionId}-next`);
+				return fenced;
+			};
+			expect(await available?.()).toBe(false);
+			omp.setSessionId(project.sessionId);
+			// RPC never gets the guide, fenced or not.
+			lookup = () => fenced;
+			await omp.command("", main);
+			expect(hub.seen.at(-1)?.integrationRecoveryAvailable).toBeUndefined();
+		} finally {
+			hub.restore();
+			bindIntegrationRuntime(project.sessionDir, undefined);
+		}
 		await omp.emit("agent_start", {}, host.ctx);
 		await omp.emit("agent_end", {}, host.ctx);
 	});

@@ -4,7 +4,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { textWidth } from "../src/view/lane/canvas.ts";
-import { TRUNK_LABEL, layout } from "../src/view/lane/layout.ts";
+import { RETAINED_STATE_WORD, STATE_WORD, TRUNK_LABEL, layout } from "../src/view/lane/layout.ts";
 import type { LaneSnapshot, LaneSpan, LaneState, LaneTrack } from "../src/view/lane/model.ts";
 import { UNPLANNED_LABEL } from "../src/view/lane/model.ts";
 import type { Scene, Strand } from "../src/view/lane/scene.ts";
@@ -336,6 +336,32 @@ describe("folding", () => {
 		expectSound(scene, 120, 12);
 		expect(scene.rows).toBe(12);
 	});
+
+	test("a crowded picture keeps its summary row and the full status column at every width, kept work not counted as approved", () => {
+		const lanes = [
+			lane("stuck", [[0, "running"], [10, "blocked"]]),
+			lane("kept", [[0, "running"], [10, "accepted"]], { retained: true }),
+			...Array.from({ length: 12 }, (_, i) => lane(`done-${i}`, [[0, "running"], [20 + i, "accepted"]])),
+			...Array.from({ length: 4 }, (_, i) => lane(`run-${i}`, [[30 + i, "running"]])),
+		];
+		for (const cols of [60, 80, 100]) {
+			const scene = layout(snapshot(100, lanes), cols, 6); // trunk + 4 lanes + summary
+			expectSound(scene, cols, 6);
+			expect(scene.rows).toBe(6);
+			const row = scene.rows - 1;
+			const left = scene.labels.find((l) => l.side === "left" && l.lane === -1 && l.cy === row)!;
+			const right = scene.labels.find((l) => l.side === "right" && l.lane === -1 && l.cy === row)!;
+			expect(left.text).toContain("+14 레인");
+			expect(left.text).toMatch(/보존\s*1/);
+			// The decorative count keeps the right column, and the kept lane is not one of the approved.
+			expect(right.text).toMatch(/^승인\s*12$/);
+			// Lane rows and the summary share one right column, still wide enough for the longest status word.
+			for (const label of scene.labels.filter((l) => l.side === "right")) expect(label.cx).toBe(right.cx);
+			expect(cols - right.cx).toBeGreaterThanOrEqual(textWidth(`≈${RETAINED_STATE_WORD}`));
+			const stuck = scene.labels.find((l) => l.side === "right" && l.lane === 0)!;
+			expect(stuck.text).toBe(STATE_WORD.blocked);
+		}
+	});
 });
 
 describe("geometry", () => {
@@ -573,25 +599,39 @@ describe("labels", () => {
 		expect(words.size).toBe(states.length);
 	});
 
-	test("the director uses whole phase labels and leaves room for the time scale", () => {
-		const phaseWords = [
-			["working", "진행 중"],
-			["workers", "워커 작업 중"],
-			["waiting-user", "응답 대기"],
-			["verifying", "검증 중"],
-			["between-rounds", "라운드 대기", "다음 라운드 대기"],
-			["stopping", "종료 정리 중"],
-		] as const;
-		for (const [phase, narrow, full = narrow] of phaseWords) {
+	test("the narrowest right column keeps every lane status whole, the retained word and the late-observation mark included", () => {
+		const states = Object.keys(STATE_WORD) as LaneState[];
+		const lanes = [
+			...states.map((s, i) => lane(`l${i}`, [[i, s]])),
+			lane("kept", [[0, "running"], [50, "accepted"]], { retained: true }),
+			lane("mixed", [[0, "running"], [50, "accepted"]], {
+				pieces: [{ id: "a", state: "accepted" }, { id: "b", state: "accepted", retained: true }],
+			}),
+		];
+		const words = [...states.map((s) => STATE_WORD[s]), RETAINED_STATE_WORD, "승인+보존"];
+		for (const cols of [60, 79]) {
+			for (const observedFrom of [undefined, 5 * SECOND]) {
+				const scene = layout(snapshot(100, lanes, observedFrom === undefined ? {} : { observedFrom }), cols, 20);
+				expectSound(scene, cols, 20);
+				lanes.forEach((l, i) => {
+					const approx = observedFrom !== undefined && l.spans[0]!.from < observedFrom;
+					expect(rightOf(scene, i).text).toBe(`${approx ? "≈" : ""}${words[i]}`);
+				});
+			}
+		}
+	});
+
+	test("the trunk row leaves the phase to the live header: the director, then the time scale at the graph's right end", () => {
+		const phases = ["working", "workers", "waiting-user", "verifying", "between-rounds", "stopping"] as const;
+		for (const phase of phases) {
 			for (const cols of [60, 61, 68, 69, 79, 80, 89, 90, 99, 100]) {
-				const scene = layout(snapshot(5, [], { phases: [{ from: 0, phase }] }), cols, 12);
-				const word = rightOf(scene, -1);
-				const scale = scene.labels.find((l) => l.side === "scale")!;
-				expect(word.text).toBe(cols < 100 ? narrow : full);
-				expect(word.width).toBe(textWidth(word.text));
-				expect(word.cx + word.width).toBeLessThanOrEqual(cols);
+				const scene = layout(snapshot(5, [lane("a", [[0, "running"]])], { phases: [{ from: 0, phase }] }), cols, 12);
+				const trunk = scene.labels.filter((l) => l.cy === 0);
+				expect(trunk.map((l) => l.side).sort()).toEqual(["left", "scale"]);
+				expect(trunk.find((l) => l.side === "left")!.text).toBe(TRUNK_LABEL);
+				const scale = trunk.find((l) => l.side === "scale")!;
 				expect(scale.text).toBe("30s");
-				expect(word.cx - (scale.cx + scale.width)).toBe(1);
+				expect(scale.cx + scale.width).toBe(scene.graph.cx1);
 				expect(wdOf(scene)).toBeGreaterThanOrEqual(60);
 			}
 		}

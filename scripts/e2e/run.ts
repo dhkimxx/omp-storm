@@ -66,6 +66,8 @@ import { FACT_CLAIM, FACT_FILE, FACT_LINE, seedFact } from "./typed-fixture.ts";
 /** Option labels Storm does not export. */
 const LABEL = {
 	resume: "끝나지 않은 실행 이어 가기",
+	status: "전체 현황",
+	settings: "설정",
 	reset: "초기화",
 	rollback: "이전 승인으로 되돌리기",
 	keepModel: "지금 모델 유지",
@@ -1900,14 +1902,46 @@ async function main(): Promise<void> {
 			rpc.answer = cancelAll;
 			let frames = await rpc.prompt("/storm status");
 			check("/storm status reports and asks nothing", reports(frames).length === 1 && rpc.dialogs.length === 0);
-			frames = await rpc.prompt("/storm");
-			const menu = rpc.dialogs.at(-1)?.options ?? [];
-			check("/storm opens the menu with the status in view", reports(frames).length === 1 && menu.includes(LABEL.rollback) && menu.includes(LABEL.reset) && menu.length >= 5, JSON.stringify(menu));
 			const bytes = files.configBytes();
 			const approvals = files.approvals().length;
-			// The menu, then the list of earlier approvals: the first one offered.
-			rpc.answer = dialog => (dialog.options.includes(LABEL.rollback) ? LABEL.rollback : dialog.options.find(option => option !== CANCEL));
+			const titles = (start: number): string[] => rpc.dialogs.slice(start).map(dialog => dialog.title);
+			// RPC labels are `label — description`: the menu's 설정 row by its exact head, never by a word inside another row.
+			const settingsRow = (options: readonly string[]): string | undefined => options.find(option => hubLabel(option, LABEL.settings));
+			let from = rpc.dialogs.length;
+			frames = await rpc.prompt("/storm");
+			const menu = rpc.dialogs.at(-1)?.options ?? [];
+			const statusAt = menu.findIndex(option => hubLabel(option, LABEL.status));
+			check(
+				"/storm opens the menu with the status in view and the full status at its top",
+				reports(frames).length === 1 && same(titles(from), ["Storm 메뉴"]) && (statusAt === 0 || (statusAt === 1 && hubLabel(menu[0], LABEL.resume))),
+				JSON.stringify(menu),
+			);
+			check(
+				"rollback and reset are not on the menu itself; 설정 is",
+				!menu.some(option => hubLabel(option, LABEL.rollback) || hubLabel(option, LABEL.reset)) && settingsRow(menu) !== undefined,
+				JSON.stringify(menu),
+			);
+			// 설정 opened and closed: idle with an earlier approval, it offers both, and showing them restores or deletes nothing.
+			from = rpc.dialogs.length;
+			rpc.answer = dialog => (dialog.title === "Storm 메뉴" ? settingsRow(dialog.options) : undefined);
 			await rpc.prompt("/storm");
+			const settings = rpc.dialogs.at(-1)?.options ?? [];
+			check(
+				"설정 offers rollback and reset by their exact labels, and opening it opens neither",
+				same(titles(from), ["Storm 메뉴", "Storm 설정"]) && settings.includes(LABEL.rollback) && settings.includes(LABEL.reset),
+				`titles=${JSON.stringify(titles(from))} settings=${JSON.stringify(settings)}`,
+			);
+			check("opening and closing 설정 changes nothing", files.configBytes() === bytes && files.approvals().length === approvals, `approvals=${files.approvals().length}/${approvals}`);
+			// 설정, then rollback, then the list of earlier approvals: the first one offered, then its own confirmation.
+			from = rpc.dialogs.length;
+			rpc.answer = dialog =>
+				dialog.title === "Storm 메뉴"
+					? settingsRow(dialog.options)
+					: dialog.title === "Storm 설정"
+						? dialog.options.find(option => option === LABEL.rollback)
+						: dialog.options.find(option => option !== CANCEL);
+			await rpc.prompt("/storm");
+			check("rollback is reached through 설정", same(titles(from).slice(0, 2), ["Storm 메뉴", "Storm 설정"]), JSON.stringify(titles(from)));
 			check("rollback puts an earlier approved config back without a new approval", files.configBytes() !== bytes && files.approvals().length === approvals, `approvals=${files.approvals().length}/${approvals}`);
 			check("none of it called a model", llm.all().length === 0, `requests=${llm.all().length}`);
 			await rpc.turn("E2E-TASK storm-implementer");

@@ -1,9 +1,9 @@
 /**
  * Storm's live instrument below the editor. On a roomy terminal it is the lane view: a status row, then the director's
- * trunk and one line per plan lane, as tall as what it draws (capped by `laneHeight`). Everywhere else it is the
- * single status line with its radar (compact terminals get a static row). A native (Tern) host gets a node tree
- * instead, with the radar as a host-clocked `shimmer`; the only Storm-owned repaint timer exists in the terminal
- * drawing, and omp's motion setting or a still picture stops it at once.
+ * trunk and one line per plan lane, as tall as what it draws (capped by `laneHeight`). Everywhere else it is the phase
+ * with its radar and a row of what to act on; compact terminals get one static row, a second only when alerts need it.
+ * A native (Tern) host gets a node tree instead, with the radar as a host-clocked `shimmer`; the only Storm-owned
+ * repaint timer exists in the terminal drawing, and omp's motion setting or a still picture stops it at once.
  *
  * The host builds a widget lazily and once (`ui/dock/widgets.tsx`), so the state of a run does not live in the factory:
  * `LiveRunWidget` is created by `LiveStatus.show` and the factory only binds a view of it to the host that mounts it.
@@ -40,16 +40,10 @@ import { LANE_MIN_COLUMNS, type LaneFrameOptions, laneViewBlinkDelay, laneViewFr
 import type { LaneSnapshot, LaneTrack } from "./lane/model.ts";
 import { LaneTimeline } from "./lane/timeline.ts";
 import { stagePlan } from "./stage/sequencer.ts";
-import { phraseRow, stageLaneColours, stagePicture } from "./stage/render-pixels.ts";
+import { stageLaneColours, stagePicture } from "./stage/render-pixels.ts";
 import { supportsStageQuadrants } from "./stage/quadrants.ts";
 import { joinStageRows, selectStageTier, type StageDrawTier, type StageImage, StageImageChannel, type StageTerminal } from "./stage/t1.ts";
-import {
-	type LiveMetricChip,
-	type LiveMetricFacts,
-	type LiveMetricForm,
-	LIVE_STATE_LABEL,
-	liveMetricFacts,
-} from "./live-metrics.ts";
+import { type LiveLookup, type LiveMetricChip, type LiveMetricFacts, type LiveMetricForm, liveMetricFacts } from "./live-metrics.ts";
 
 /** The widget's key in the host; unique to Storm's run and cleared when the run ends. */
 export const LIVE_WIDGET_KEY = "storm-live";
@@ -57,8 +51,6 @@ const RADAR_TICK_MS = 85;
 const RADAR_COLUMNS = 52;
 /** The lane view needs this many terminal rows; below it the single line stays. */
 export const LANE_MIN_ROWS = 18;
-/** The command that maps a short lane name to the actual worker, then the command to talk to it. */
-export const LANE_HUB_HINT = "/storm agents > /hub";
 /** Lane frames repaint at the radar's pace, a little slower over SSH where the view's ~70 KB/s is felt. */
 const LANE_TICK_MS = 85;
 const LANE_SSH_TICK_MS = 120;
@@ -222,12 +214,17 @@ function radarFrame(phase: RunPhase, frame: number, theme: Theme, track: string)
 		(right < length ? theme.fg(low, field.slice(right)) : "");
 }
 
-interface RadarLayout {
+/** The single line's ANSI rows at one width, theme and colour mode; radar frames are built lazily, once each. */
+interface LineLayout {
 	columns: number;
 	theme: Theme;
+	plain: boolean;
+	/** The first row is the phase with its radar; otherwise every row is still text. */
+	radar: boolean;
 	prefix: string;
-	metrics: string;
 	track: string;
+	/** The chips under the radar; undefined when none fits, so no blank row is drawn. */
+	metrics: string | undefined;
 	still: readonly string[];
 	frames: Array<readonly string[] | undefined>;
 }
@@ -240,6 +237,8 @@ interface FittedChip {
 
 const isAscii = (theme: Theme): boolean => presetOf(theme) === "ascii";
 const sepOf = (theme: Theme): string => symbolOf(theme, "sep.dot");
+/** The lead of a row of chips under the phase. */
+const leadOf = (theme: Theme): string => (isAscii(theme) ? "> " : "› ");
 
 /** The wind marker's ASCII form exists only in this widget; the footer keeps its own branding. */
 function markFor(theme: Theme): string {
@@ -251,75 +250,94 @@ export function isLiveTui(ctx: ExtensionContext): boolean {
 	return ctx.mode === "tui" && ctx.hasUI && ctx.agent.kind === "main";
 }
 
-/** The visible icon prefix; ASCII's cost glyph is itself "$", so the value's own dollar is the whole mark. */
+/** The visible icon; ASCII's cost glyph is itself "$", which the amount or the word 예산 already carries. */
 function chipIcon(chip: LiveMetricChip, theme: Theme): string {
 	const icon = chip.icon === undefined ? "" : symbolOf(theme, chip.icon);
-	return chip.key === "cost" && icon === "$" ? "" : icon;
+	return chip.key === "budget" && icon === "$" ? "" : icon;
 }
 
-/** The plain width of a chip's visible text, so emoji and preset glyphs are measured where the terminal will draw them. */
-function chipWidth(chip: LiveMetricChip, form: LiveMetricForm, theme: Theme): number {
-	const icon = chipIcon(chip, theme);
-	const lead = icon === "" ? "" : `${icon} `;
-	const state = chip.state === undefined ? "" : ` ${LIVE_STATE_LABEL[chip.state]}`;
-	return visibleWidth(`${lead}${form.value}${form.suffix ?? ""}${state}`);
+type SegmentStyle = "dim" | "value" | "state";
+
+interface Segment {
+	readonly text: string;
+	readonly style: SegmentStyle;
+}
+
+/** Chip text in the theme's glyphs: its separators are the theme's, and the ASCII preset spells the lookup's arrow `->`. */
+function themed(text: string, theme: Theme): string {
+	const separated = text.replaceAll(" · ", sepOf(theme));
+	return isAscii(theme) ? separated.replace("→", "->") : separated;
+}
+
+/**
+ * One chip as styled runs, the same for ANSI and native: a dim icon, the value bold in the chip's tone (a lookup stays
+ * dim), the state words in that tone, then the muted suffix.
+ */
+function chipSegments(chip: LiveMetricChip, form: LiveMetricForm, theme: Theme): Segment[] {
+	const out: Segment[] = [];
+	const add = (text: string, style: SegmentStyle): void => {
+		if (text === "") return;
+		if (out.length > 0) out.push({ text: " ", style: "dim" });
+		out.push({ text, style });
+	};
+	add(chipIcon(chip, theme), "dim");
+	add(themed(form.value, theme), chip.key === "lookup" ? "dim" : "value");
+	add(themed(chip.state ?? "", theme), "state");
+	if (form.suffix !== undefined) out.push({ text: themed(form.suffix, theme), style: "dim" });
+	return out;
 }
 
 interface ChipFitQuality {
 	urgent: number;
-	hardLimit: number;
+	/** The budget chip: past its warning line it says what Storm does next, so it wins a tie of urgent counts. */
+	spend: number;
+	lookup: number;
 	result: number;
-	hub: number;
 	resultForm: number;
-	primary: number;
-	value: number;
+	count: number;
 	richness: number;
 }
 
 function chipFitQuality(chips: readonly FittedChip[]): ChipFitQuality {
 	let urgent = 0;
-	let hardLimit = 0;
-	let hub = 0;
+	let spend = 0;
+	let lookup = 0;
 	let resultForm = Number.MAX_SAFE_INTEGER;
-	let primary = 0;
-	let value = 0;
 	let richness = 0;
 	for (const entry of chips) {
-		if (entry.chip.urgent) urgent++;
-		// At the hard limit, keep the action (closing or blocking placement), not merely the amount, if it fits.
-		if (entry.chip.state === "limit" || entry.chip.state === "over") hardLimit = entry.form.suffix ? 2 : 1;
-		if (entry.chip.key === "hub") hub = 1;
+		if (entry.chip.urgent === true) urgent++;
+		if (entry.chip.key === "budget") spend = 1;
+		if (entry.chip.key === "lookup") lookup = 1;
 		if (entry.chip.key === "results") resultForm = entry.formIndex;
-		primary += entry.chip.key === "round" ? 2 : Number(entry.chip.key === "workers");
-		if (entry.chip.key !== "time") {
-			value++;
-			richness += entry.formIndex;
-		}
+		richness += entry.formIndex;
 	}
-	return { urgent, hardLimit, result: Number(resultForm !== Number.MAX_SAFE_INTEGER), hub, resultForm, primary, value, richness };
+	return { urgent, spend, lookup, result: Number(resultForm !== Number.MAX_SAFE_INTEGER), resultForm, count: chips.length, richness };
 }
 
-/** Keep the warnings and available actions, then keep the fullest result that still fits. */
+/** Urgent states first (the budget among them), then the lookup that leads further, then the result and its fullest form. */
 function comparePrimary(a: ChipFitQuality, b: ChipFitQuality): number {
-	return a.urgent - b.urgent || a.hardLimit - b.hardLimit || a.result - b.result || a.hub - b.hub ||
-		b.resultForm - a.resultForm || a.primary - b.primary;
+	return a.urgent - b.urgent || a.spend - b.spend || a.lookup - b.lookup || a.result - b.result || b.resultForm - a.resultForm;
 }
 
 function compareDetail(a: ChipFitQuality, b: ChipFitQuality): number {
-	return a.value - b.value || b.richness - a.richness;
+	return a.count - b.count || b.richness - a.richness;
 }
 
-/** Pick whole chips, skipping optional telemetry rather than hiding a later warning or action. */
+/** What earns a second row: more urgent states, the budget, or with an alert shown, the lookup a single row drops. */
+function compareAlerts(a: ChipFitQuality, b: ChipFitQuality): number {
+	return a.urgent - b.urgent || a.spend - b.spend || (a.urgent > 0 ? a.lookup - b.lookup : 0);
+}
+
+/** Pick whole chips, skipping a calm one rather than hiding a later urgent state or the lookup. */
 function fitChips(chips: readonly LiveMetricChip[], available: number, theme: Theme): FittedChip[] {
 	const sepWidth = visibleWidth(sepOf(theme));
+	// Plain widths of whole forms, so emoji and preset glyphs are measured where the terminal will draw them.
+	const widths = chips.map(chip => chip.forms.map(form => visibleWidth(chipSegments(chip, form, theme).map(segment => segment.text).join(""))));
 	let best: FittedChip[] = [];
-	const widths = chips.map(chip => chip.forms.map(form => chipWidth(chip, form, theme)));
 	let bestQuality = chipFitQuality([]);
 	const visit = (index: number, used: number, chosen: FittedChip[]): void => {
 		const quality = chipFitQuality(chosen);
-		const order = comparePrimary(quality, bestQuality) || compareDetail(quality, bestQuality);
-		const wins = order > 0 || (order === 0 && chosen.length > best.length);
-		if (wins) {
+		if ((comparePrimary(quality, bestQuality) || compareDetail(quality, bestQuality)) > 0) {
 			best = [...chosen];
 			bestQuality = quality;
 		}
@@ -327,10 +345,9 @@ function fitChips(chips: readonly LiveMetricChip[], available: number, theme: Th
 		const chip = chips[index]!;
 		const gap = chosen.length === 0 ? 0 : sepWidth;
 		for (let formIndex = 0; formIndex < chip.forms.length; formIndex++) {
-			const form = chip.forms[formIndex]!;
 			const width = widths[index]![formIndex]!;
 			if (used + gap + width > available) continue;
-			chosen.push({ chip, form, formIndex });
+			chosen.push({ chip, form: chip.forms[formIndex]!, formIndex });
 			visit(index + 1, used + gap + width, chosen);
 			chosen.pop();
 		}
@@ -340,91 +357,115 @@ function fitChips(chips: readonly LiveMetricChip[], available: number, theme: Th
 	return best;
 }
 
+/** Where a row starts: the mark and the phase, the phase alone, or the lead of a row under it. */
+type LineHead = "mark" | "phase" | "lead";
+
 interface LiveLine {
-	fullHeader: boolean;
+	head: LineHead;
 	chips: FittedChip[];
 }
 
+interface LineCandidate {
+	lines: LiveLine[];
+	quality: ChipFitQuality;
+}
+
+/** Urgent states, the lookup and the result first; then the mark; then the fuller chips. */
+function betterLines(candidate: LineCandidate, current: LineCandidate | undefined): boolean {
+	if (current === undefined) return true;
+	const order = comparePrimary(candidate.quality, current.quality);
+	if (order !== 0) return order > 0;
+	const head = candidate.lines[0]!.head;
+	if (head !== current.lines[0]!.head) return head === "mark";
+	return compareDetail(candidate.quality, current.quality) > 0;
+}
+
 /**
- * Normal-width status rows keep the shared mark and phase. At narrower widths, trade the mark for room for a
- * result or counter if needed, and truncate the phase only when even the phase does not fit.
+ * The compact rows. The first holds the phase and the chips that fit beside it: the lane view's widths keep the mark,
+ * narrower rows trade it for a chip if needed. With `maxLines` 2, a row under it holds the chips later in display order,
+ * only when it shows urgent states one row drops, or with one, the lookup. Undefined when not even the phase fits: the
+ * caller truncates the phase alone, never a chip.
  */
-function chooseLine(facts: LiveMetricFacts, columns: number, theme: Theme): LiveLine | undefined {
+function compactLines(facts: LiveMetricFacts, columns: number, theme: Theme, maxLines: 1 | 2): LiveLine[] | undefined {
 	const sepWidth = visibleWidth(sepOf(theme));
 	const phaseWidth = visibleWidth(facts.phase.label);
-	const fullWidth = visibleWidth(markFor(theme)) + sepWidth + phaseWidth;
-	const candidates: LiveLine[] = [];
-	if (columns >= fullWidth) {
-		const branded = { fullHeader: true, chips: fitChips(facts.chips, columns - fullWidth - sepWidth, theme) };
-		if (columns >= LANE_MIN_COLUMNS) return branded;
-		candidates.push(branded);
+	const markWidth = visibleWidth(markFor(theme)) + sepWidth + phaseWidth;
+	const heads: Array<{ head: LineHead; room: number }> = [];
+	if (columns >= markWidth) heads.push({ head: "mark", room: columns - markWidth - sepWidth });
+	if (columns >= phaseWidth && (columns < LANE_MIN_COLUMNS || heads.length === 0)) heads.push({ head: "phase", room: columns - phaseWidth - sepWidth });
+	if (heads.length === 0) return undefined;
+	const chips = facts.chips;
+	let one: LineCandidate | undefined;
+	for (const { head, room } of heads) {
+		const fitted = fitChips(chips, room, theme);
+		const candidate: LineCandidate = { lines: [{ head, chips: fitted }], quality: chipFitQuality(fitted) };
+		if (betterLines(candidate, one)) one = candidate;
 	}
-	if (columns >= phaseWidth) {
-		candidates.push({ fullHeader: false, chips: fitChips(facts.chips, columns - phaseWidth - sepWidth, theme) });
-	}
-	let best: LiveLine | undefined;
-	let bestQuality = chipFitQuality([]);
-	for (const candidate of candidates) {
-		const quality = chipFitQuality(candidate.chips);
-		const order = comparePrimary(quality, bestQuality);
-		const detail = compareDetail(quality, bestQuality);
-		const wins = best === undefined || order > 0 || (order === 0 &&
-			(candidate.fullHeader !== best.fullHeader
-				? candidate.fullHeader
-				: detail > 0 || (detail === 0 && candidate.chips.length > best.chips.length)));
-		if (wins) {
-			best = candidate;
-			bestQuality = quality;
+	if (maxLines === 1) return one!.lines;
+	const rest = columns - visibleWidth(leadOf(theme));
+	let two: LineCandidate | undefined;
+	for (const { head, room } of heads) {
+		// Like wrapping text: of equal splits, the one that fills the first row more.
+		for (let split = chips.length - 1; split >= 0; split--) {
+			const second = fitChips(chips.slice(split), rest, theme);
+			if (second.length === 0) continue;
+			const first = fitChips(chips.slice(0, split), room, theme);
+			const candidate: LineCandidate = {
+				lines: [{ head, chips: first }, { head: "lead", chips: second }],
+				quality: chipFitQuality([...first, ...second]),
+			};
+			if (betterLines(candidate, two)) two = candidate;
 		}
 	}
-	return best;
+	return two !== undefined && compareAlerts(two.quality, one!.quality) > 0 ? two.lines : one!.lines;
 }
 
-/** ANSI chip chrome is muted; numbers carry the tone, and only spend can carry warning/error. */
+type LiveLayout = { readonly kind: "radar"; readonly metrics: FittedChip[] } | { readonly kind: "lines"; readonly lines: LiveLine[] | undefined };
+
+/**
+ * The single line's drawing, the same in ANSI and native. From 52 columns: the phase with its radar, then one row of
+ * chips when any fits. Two compact rows without the radar take over only when they keep urgent states (or with one,
+ * the lookup) that row drops. Below 52 columns, or where no radar is drawn, the compact rows.
+ */
+function liveLayout(facts: LiveMetricFacts, columns: number, theme: Theme, radar: boolean): LiveLayout {
+	const lines = compactLines(facts, columns, theme, 2);
+	if (!radar || columns < RADAR_COLUMNS || lines === undefined) return { kind: "lines", lines };
+	const metrics = fitChips(facts.chips, columns - visibleWidth(leadOf(theme)), theme);
+	const shown = chipFitQuality(lines.flatMap(line => line.chips));
+	return compareAlerts(shown, chipFitQuality(metrics)) > 0 ? { kind: "lines", lines } : { kind: "radar", metrics };
+}
+
+/** ANSI chip chrome: a muted icon, lookup and detail; the value and the state words carry the chip's tone. */
 function ansiChip(entry: FittedChip, theme: Theme): string {
-	const { chip, form } = entry;
-	const icon = chipIcon(chip, theme);
-	const prefix = icon === "" ? "" : theme.fg("dim", `${icon} `);
-	if (chip.key === "time" || chip.key === "hub") return `${prefix}${theme.fg("dim", form.value)}`;
-	const state = chip.state === undefined ? "" : ` ${theme.fg(chip.tone, LIVE_STATE_LABEL[chip.state])}`;
-	return `${prefix}${strong(theme, theme.fg(chip.tone, form.value))}${state}${form.suffix === undefined ? "" : theme.fg("dim", form.suffix)}`;
+	const tone = entry.chip.tone;
+	return chipSegments(entry.chip, entry.form, theme)
+		.map(segment =>
+			segment.style === "dim" ? theme.fg("dim", segment.text) :
+			segment.style === "value" ? strong(theme, theme.fg(tone, segment.text)) : theme.fg(tone, segment.text))
+		.join("");
 }
 
-/** One whole ANSI row of chips; separators exist only between included chips. */
-function ansiMetrics(chips: readonly LiveMetricChip[], columns: number, theme: Theme): string {
-	const lead = isAscii(theme) ? "> " : "› ";
-	const fitted = fitChips(chips, columns - visibleWidth(lead), theme);
-	if (fitted.length === 0) return "";
+/** One ANSI row: its head, then whole chips with separators only between them. */
+function ansiLine(facts: LiveMetricFacts, line: LiveLine, theme: Theme): string {
 	const sep = theme.fg("dim", sepOf(theme));
-	return `${theme.fg("dim", lead)}${fitted.map(entry => ansiChip(entry, theme)).join(sep)}`;
+	const chips = line.chips.map(entry => ansiChip(entry, theme)).join(sep);
+	if (line.head === "lead") return `${theme.fg("dim", leadOf(theme))}${chips}`;
+	const phase = theme.fg(facts.phase.tone, facts.phase.label);
+	const head = line.head === "mark" ? `${strong(theme, theme.fg("accent", markFor(theme)))}${sep}${phase}` : phase;
+	return chips === "" ? head : `${head}${sep}${chips}`;
 }
 
-function singleRow(facts: LiveMetricFacts, columns: number, theme: Theme): readonly string[] {
-	const chosen = chooseLine(facts, columns, theme);
-	if (chosen === undefined) {
-		return [truncate(theme.fg(facts.phase.tone, facts.phase.label), columns, isAscii(theme) ? "..." : "…")];
-	}
-	const header = chosen.fullHeader
-		? `${strong(theme, theme.fg("accent", markFor(theme)))}${theme.fg("dim", sepOf(theme))}${theme.fg(facts.phase.tone, facts.phase.label)}`
-		: theme.fg(facts.phase.tone, facts.phase.label);
-	if (chosen.chips.length === 0) return [header];
-	const sep = theme.fg("dim", sepOf(theme));
-	return [`${header}${sep}${chosen.chips.map(entry => ansiChip(entry, theme)).join(sep)}`];
+/** The compact rows as ANSI; below the phase's own width only the phase truncates. */
+function ansiLines(facts: LiveMetricFacts, lines: readonly LiveLine[] | undefined, columns: number, theme: Theme): string[] {
+	if (lines === undefined) return [truncate(theme.fg(facts.phase.tone, facts.phase.label), columns, isAscii(theme) ? "..." : "…")];
+	return lines.map(line => ansiLine(facts, line, theme));
 }
 
-/** The same chip chrome as ANSI, as spans: dim icon/word, toned number, state word only when spend has one. */
+/** The same chip chrome as ANSI, as spans. */
 function chipSpans(entry: FittedChip, theme: Theme): Span[] {
-	const { chip, form } = entry;
-	const icon = chipIcon(chip, theme);
-	const spans: Span[] = icon === "" ? [] : [span(icon, "dim"), span(" ", "dim")];
-	if (chip.key === "time" || chip.key === "hub") {
-		spans.push(span(form.value, "dim"));
-		return spans;
-	}
-	spans.push(span(form.value, `${chip.tone} strong`));
-	if (chip.state !== undefined) spans.push(span(" ", "dim"), span(LIVE_STATE_LABEL[chip.state], chip.tone));
-	if (form.suffix !== undefined) spans.push(span(form.suffix, "dim"));
-	return spans;
+	const tone = entry.chip.tone;
+	return chipSegments(entry.chip, entry.form, theme).map(segment =>
+		span(segment.text, segment.style === "dim" ? "dim" : segment.style === "value" ? `${tone} strong` : tone));
 }
 
 /** A whole chip text node with its full accessible sentence; the layout only includes forms that fit. */
@@ -439,10 +480,8 @@ function nativeChip(entry: FittedChip, theme: Theme): UiNode {
 	});
 }
 
-function nativeMetricsRow(chips: readonly LiveMetricChip[], columns: number, theme: Theme): UiNode {
-	const lead = isAscii(theme) ? "> " : "› ";
-	const fitted = fitChips(chips, columns - visibleWidth(lead), theme);
-	const children: UiNode[] = [h("text", { spans: [span(lead, "dim")], wrap: "none", shrink: 0 })];
+function nativeMetricsRow(fitted: readonly FittedChip[], theme: Theme): UiNode {
+	const children: UiNode[] = [h("text", { spans: [span(leadOf(theme), "dim")], wrap: "none", shrink: 0 })];
 	for (const entry of fitted) {
 		if (children.length > 1) children.push(h("text", { spans: [span(sepOf(theme), "dim")], wrap: "none", shrink: 0 }));
 		children.push(nativeChip(entry, theme));
@@ -450,26 +489,31 @@ function nativeMetricsRow(chips: readonly LiveMetricChip[], columns: number, the
 	return h("row", { align: "baseline", gap: "none", role: "omp.storm.live.metrics" }, ...children);
 }
 
-/** A narrow native host gets the same compact line as ANSI, with one overall accessible sentence. */
-function nativeCompactLine(facts: LiveMetricFacts, columns: number, theme: Theme): UiNode {
-	const chosen = chooseLine(facts, columns, theme);
-	if (chosen === undefined) {
-		return h("text", {
-			spans: [span(facts.phase.label, facts.phase.tone)],
-			wrap: "none",
-			truncate: "end",
-			shrink: 0,
-			role: "omp.storm.live",
-			aria: `${facts.phase.label}: ${facts.chips.map(chip => chip.aria).join(" · ")}`,
-		});
-	}
-	const spans: Span[] = chosen.fullHeader
-		? [span(markFor(theme), "accent"), span(sepOf(theme), "dim"), span(facts.phase.label, facts.phase.tone)]
-		: [span(facts.phase.label, facts.phase.tone)];
-	for (const entry of chosen.chips) spans.push(span(sepOf(theme), "dim"), ...chipSpans(entry, theme));
-	const header = chosen.fullHeader ? `${markFor(theme)}${sepOf(theme)}${facts.phase.label}` : facts.phase.label;
-	const aria = `${header}: ${facts.chips.map(chip => chip.aria).join(" · ")}`;
-	return h("text", { spans, wrap: "none", truncate: "end", shrink: 0, role: "omp.storm.live", aria });
+function lineSpans(facts: LiveMetricFacts, line: LiveLine, theme: Theme): Span[] {
+	const phase = span(facts.phase.label, facts.phase.tone);
+	const spans: Span[] = line.head === "lead" ? [span(leadOf(theme), "dim")] :
+		line.head === "mark" ? [span(markFor(theme), "accent"), span(sepOf(theme), "dim"), phase] : [phase];
+	line.chips.forEach((entry, at) => {
+		if (at > 0 || line.head !== "lead") spans.push(span(sepOf(theme), "dim"));
+		spans.push(...chipSpans(entry, theme));
+	});
+	return spans;
+}
+
+/** The compact rows as native text, with one overall accessible sentence. */
+function nativeLines(facts: LiveMetricFacts, lines: readonly LiveLine[] | undefined, theme: Theme): UiNode {
+	const shown: readonly LiveLine[] = lines ?? [{ head: "phase", chips: [] }];
+	const header = shown[0]!.head === "mark" ? `${markFor(theme)}${sepOf(theme)}${facts.phase.label}` : facts.phase.label;
+	const aria = facts.chips.length === 0 ? header : `${header}: ${facts.chips.map(chip => chip.aria).join(" · ")}`;
+	const text = (line: LiveLine, labelled: boolean): UiNode => h("text", {
+		spans: lineSpans(facts, line, theme),
+		wrap: "none",
+		truncate: "end",
+		shrink: 0,
+		...(labelled ? { role: "omp.storm.live", aria } : {}),
+	});
+	if (shown.length === 1) return text(shown[0]!, true);
+	return h("col", { gap: "none", role: "omp.storm.live", aria }, ...shown.map(line => text(line, false)));
 }
 
 /**
@@ -680,7 +724,7 @@ interface StatusRow {
 class LiveRunWidget {
 	#mount: { mount: Mount; token: object } | undefined;
 	#phase: RunPhase;
-	/** Shaped on a controller update or a minute boundary, never per animation frame. */
+	/** Shaped on a controller update or a semantic wake, never per animation frame. */
 	#facts: LiveMetricFacts;
 	#record: RunRecord;
 	readonly #onDropped: (() => void) | undefined;
@@ -696,7 +740,7 @@ class LiveRunWidget {
 	#semanticAt: number | undefined;
 	#columns = 0;
 	#frame = 0;
-	#layout: RadarLayout | undefined;
+	#layout: LineLayout | undefined;
 	#status: StatusRow | undefined;
 	#laneView: boolean;
 	#runId: string;
@@ -718,7 +762,6 @@ class LiveRunWidget {
 	#pictured = false;
 	/** Size, look and timeline revision the channel's last picture was drawn from. */
 	#encodedKey: string | undefined;
-	#imagePhrase = "";
 	#missingArt = false;
 	#drawTier: StageDrawTier = "t2";
 	/** The host's image rows measured 0 cells where the terminal's facts promised placeholder cells. */
@@ -819,7 +862,6 @@ class LiveRunWidget {
 		if (box === undefined) return undefined;
 		this.#imageBox = undefined;
 		this.#encodedKey = undefined;
-		this.#imagePhrase = "";
 		return { source: this.#channel.clear(), ...box };
 	}
 
@@ -933,22 +975,20 @@ class LiveRunWidget {
 
 	#metrics(now: number, phase = this.#phase): LiveMetricFacts {
 		const lanes = this.#timeline.tracks;
-		const lookup = lanes.some(lane => lane.agent !== undefined) ? LANE_HUB_HINT : lanes.length > 0 ? "/storm agents" : undefined;
+		const lookup: LiveLookup | undefined = lanes.some(lane => lane.agent !== undefined) ? "hub" : lanes.length > 0 ? "agents" : undefined;
 		return liveMetricFacts(this.#record, phase, now, {
 			...(this.#integration === undefined ? {} : { integration: this.#integration }),
-			...(lookup === undefined ? {} : { hubHint: lookup }),
+			...(lookup === undefined ? {} : { lookup }),
 		});
 	}
 
-	/** Wake for wall-clock facts or the next eyelid edge, without a repeating frame timer for a resting stage. */
+	/** Wake when a lane goes quiet or at the next eyelid edge, without a repeating frame timer for a resting stage. */
 	#scheduleSemantic(): void {
 		if (this.#mount === undefined || this.#columns === 0 || this.#record.status !== "running") return this.#stopSemantic();
 		const now = this.#clock();
-		const start = Date.parse(this.#record.startedAt);
-		const minute = Number.isFinite(start) ? start + (Math.max(0, Math.floor((now - start) / 60_000)) + 1) * 60_000 : Infinity;
 		const quiet = this.#laneView && this.#timeline.nextQuietAt > now ? this.#timeline.nextQuietAt : Infinity;
 		const blink = this.#idleBlinkAt(now);
-		const at = Math.min(minute, quiet, blink);
+		const at = Math.min(quiet, blink);
 		if (this.#semanticAt === at) return;
 		this.#stopSemantic();
 		if (!Number.isFinite(at)) return;
@@ -1037,7 +1077,6 @@ class LiveRunWidget {
 	#singleRows(columns: number, theme: Theme): readonly string[] {
 		this.#syncTimer();
 		if (columns === 0) return [];
-		if (plainTerminal()) return singleRow(this.#facts, columns, theme);
 		return this.#lineRows(columns, theme);
 	}
 
@@ -1079,8 +1118,9 @@ class LiveRunWidget {
 	}
 
 	/**
-	 * The picture rows (placements step the cursor over the picture), an optional counts row, and the graph beside
-	 * them. Without an image the caller draws T2.
+	 * The picture rows (placements step the cursor over the picture) with the graph beside them, then the graph rows
+	 * below the picture behind a blank stage column. Without an image the caller draws T2: the host's fallback text is
+	 * empty, never a caption over the stage.
 	 *
 	 * Image rows that measure 0 cells (direct placements, iTerm2, SIXEL: everything but kitty's placeholder cells) are
 	 * laid out one column short of the terminal: the host ends such a row with an erase that clears the cell the cursor
@@ -1101,26 +1141,21 @@ class LiveRunWidget {
 		const placeholders = terminal?.images === "kitty" && terminal.placeholders && !this.#zeroWidth;
 		const parts = laneViewParts(snapshot, placeholders ? columns : columns - 1, this.#animTime, options);
 		if (parts === undefined) return undefined;
-		const pictureRows = parts.rows - 1;
+		const pictureRows = parts.rows;
 		const want = `${parts.stageCols}x${pictureRows}|${options.dark}|${this.#timeline.revision}|${snapshot.closedAt ?? ""}`;
 		const encoded = this.#channel.frames;
-		let nextPhrase: string | undefined;
 		const source = this.#channel.frame(now, laneTickMs(), () => {
 			const picture = stagePicture(snapshot, parts.stageCols, pictureRows, this.#animTime, options, "t1");
 			if (!picture.artAvailable) {
 				this.#missingArt = true;
 				return undefined;
 			}
-			nextPhrase = picture.phrase;
 			return { w: picture.w, h: picture.h, rgb: picture.rgb, dark: options.dark, laneColours: stageLaneColours(snapshot, options.dark) };
 		}, options.motion ? undefined : want);
 		if (source === undefined) return undefined;
-		if (this.#channel.frames !== encoded) {
-			this.#encodedKey = want;
-			this.#imagePhrase = nextPhrase!;
-		} else if (want !== this.#encodedKey) this.#trailingPaint();
-		const phrase = this.#imagePhrase;
-		const got = images.rows(source, { maxColumns: parts.stageCols, maxRows: pictureRows, fallback: phrase });
+		if (this.#channel.frames !== encoded) this.#encodedKey = want;
+		else if (want !== this.#encodedKey) this.#trailingPaint();
+		const got = images.rows(source, { maxColumns: parts.stageCols, maxRows: pictureRows, fallback: "" });
 		// Pending formats remain subscribed through the painter: show text cells until the host has a picture.
 		if (got.state !== "image") return undefined;
 		const first = got.rows[0];
@@ -1131,16 +1166,7 @@ class LiveRunWidget {
 		}
 		this.#pictured = true;
 		this.#imageBox = { columns: parts.stageCols, rows: pictureRows };
-		return joinStageRows(
-			got,
-			parts.stageCols,
-			pictureRows,
-			phraseRow(phrase, parts.stageCols, options.dark, options.colour),
-			parts.graph,
-			parts.graphCols,
-			visibleWidth,
-			this.#channel.frames % 2 === 1,
-		);
+		return joinStageRows(got, parts.stageCols, pictureRows, parts.graph, parts.graphCols, visibleWidth, this.#channel.frames % 2 === 1);
 	}
 
 	/** Asks once for a paint after the picture's interval, so a record change the pace held back is drawn. */
@@ -1161,44 +1187,54 @@ class LiveRunWidget {
 		this.#trailing = undefined;
 	}
 
-	/** Row zero: the same prioritised actions and facts as the compact line. */
+	/** Row zero: the same prioritised actions and facts as the compact line, on one row. */
 	#statusRow(columns: number, theme: Theme): string {
 		const cached = this.#status;
 		if (cached?.columns === columns && cached.theme === theme) return cached.row;
-		const row = singleRow(this.#facts, columns, theme)[0] ?? "";
+		const row = ansiLines(this.#facts, compactLines(this.#facts, columns, theme, 1), columns, theme)[0] ?? "";
 		this.#status = { columns, theme, row };
 		return row;
 	}
 
-	/** The compact status line and radar carry only the run's phase and facts, not a cast caption. */
+	/** The single line carries only the run's phase and facts, not a cast caption. */
 	#lineRows(columns: number, theme: Theme): readonly string[] {
-		const layout = this.#layout?.columns === columns && this.#layout.theme === theme
-			? this.#layout : (this.#layout = this.#buildLayout(columns, theme));
-		if (!this.#ticking()) return layout.still;
+		const layout = this.#lineLayout(columns, theme);
+		if (!layout.radar || !this.#ticking()) return layout.still;
 		return (layout.frames[this.#frame] ??= [
 			`${layout.prefix}${radarFrame(this.#phase, this.#frame, theme, layout.track)}${theme.fg("dim", "]")}`,
-			layout.metrics,
+			...(layout.metrics === undefined ? [] : [layout.metrics]),
 		]);
 	}
 
-	#buildLayout(columns: number, theme: Theme): RadarLayout {
-		const track = isAscii(theme) ? RADAR_ASCII[this.#phase] : RADAR[this.#phase];
-		const header = `${strong(theme, theme.fg("accent", markFor(theme)))}${theme.fg("dim", sepOf(theme))}${theme.fg(this.#facts.phase.tone, this.#facts.phase.label)}`;
-		if (columns < RADAR_COLUMNS) {
-			return { columns, theme, prefix: "", metrics: "", track, still: singleRow(this.#facts, columns, theme), frames: [] };
+	#lineLayout(columns: number, theme: Theme): LineLayout {
+		const kept = this.#layout;
+		if (kept?.columns === columns && kept.theme === theme && kept.plain === plainTerminal()) return kept;
+		return (this.#layout = this.#buildLayout(columns, theme));
+	}
+
+	#buildLayout(columns: number, theme: Theme): LineLayout {
+		const facts = this.#facts;
+		const plain = plainTerminal();
+		const plan = liveLayout(facts, columns, theme, !plain);
+		if (plan.kind === "lines") {
+			const still = ansiLines(facts, plan.lines, columns, theme);
+			return { columns, theme, plain, radar: false, prefix: "", track: "", metrics: undefined, still, frames: [] };
 		}
-		const headerWidth = visibleWidth(markFor(theme)) + visibleWidth(sepOf(theme)) + visibleWidth(this.#facts.phase.label);
+		const track = isAscii(theme) ? RADAR_ASCII[this.#phase] : RADAR[this.#phase];
+		const header = `${strong(theme, theme.fg("accent", markFor(theme)))}${theme.fg("dim", sepOf(theme))}${theme.fg(facts.phase.tone, facts.phase.label)}`;
+		const headerWidth = visibleWidth(markFor(theme)) + visibleWidth(sepOf(theme)) + visibleWidth(facts.phase.label);
 		const gap = Math.max(1, columns - headerWidth - visibleWidth(track) - 2);
 		const prefix = `${header}${" ".repeat(gap)}${theme.fg("dim", "[")}`;
-		const metrics = ansiMetrics(this.#facts.chips, columns, theme);
-		const still = [`${prefix}${theme.fg(this.#facts.phase.tone, track)}${theme.fg("dim", "]")}`, metrics];
-		return { columns, theme, prefix, metrics, track, still, frames: [] };
+		const metrics = plan.metrics.length === 0 ? undefined : ansiLine(facts, { head: "lead", chips: plan.metrics }, theme);
+		const still = [`${prefix}${theme.fg(facts.phase.tone, track)}${theme.fg("dim", "]")}`, ...(metrics === undefined ? [] : [metrics])];
+		return { columns, theme, plain, radar: true, prefix, track, metrics, still, frames: [] };
 	}
 
 	/**
-	 * What a native host draws: the compact line under 52 columns, otherwise the header with the radar and the chips.
-	 * The radar is a `shimmer` the host clocks itself (it honours the host's reduced motion), so no Storm timer runs.
-	 * Reads the revision, the theme and the terminal width, so it is built again when any of them changes.
+	 * What a native host draws: the terminal's layout (`liveLayout`), the phase with the radar and a row of chips from 52
+	 * columns, the compact rows otherwise. The radar is a `shimmer` the host clocks itself (it honours the host's reduced
+	 * motion), so no Storm timer runs. Reads the revision, the theme and the terminal width, so it is built again when
+	 * any of them changes.
 	 */
 	#nativeNode(mount: Mount): JSXNode {
 		this.#revision();
@@ -1206,8 +1242,8 @@ class LiveRunWidget {
 		const columns = Math.max(0, Math.floor(mount.ui.size().columns));
 		this.#columns = columns;
 		if (this.#semanticTimer === undefined) this.#scheduleSemantic();
-		const wide = columns >= RADAR_COLUMNS;
-		if (!wide) return nativeCompactLine(this.#facts, columns, theme);
+		const layout = liveLayout(this.#facts, columns, theme, true);
+		if (layout.kind === "lines") return nativeLines(this.#facts, layout.lines, theme);
 		const track = isAscii(theme) ? RADAR_ASCII[this.#phase] : RADAR[this.#phase];
 		const tone = this.#facts.phase.tone;
 		const header = h("text", {
@@ -1231,7 +1267,7 @@ class LiveRunWidget {
 				field,
 				h("text", { spans: [span("]", "dim")], shrink: 0 }),
 			),
-			nativeMetricsRow(this.#facts.chips, columns, theme),
+			...(layout.metrics.length === 0 ? [] : [nativeMetricsRow(layout.metrics, theme)]),
 		);
 	}
 
@@ -1239,8 +1275,11 @@ class LiveRunWidget {
 		return this.#motion && RUN_APPEARANCE[this.#phase].motion;
 	}
 
+	/** The terminal radar moves: an animated phase, and the layout at this width draws the radar row. */
 	#ticking(): boolean {
-		return !plainTerminal() && this.#columns >= RADAR_COLUMNS && this.#animated() && !nativeRendering();
+		const current = this.#mount;
+		if (current === undefined || plainTerminal() || nativeRendering() || this.#columns < RADAR_COLUMNS || !this.#animated()) return false;
+		return this.#lineLayout(this.#columns, this.#themeOf(current.mount)).radar;
 	}
 
 	/**

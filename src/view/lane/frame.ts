@@ -102,7 +102,7 @@ export function stageColumns(cols: number): number {
 export interface LaneViewParts {
 	stageCols: number;
 	graphCols: number;
-	/** Space for the picture and its counts; the last row is omitted if neither side has content for it. */
+	/** The stage picture's rows. Graph rows past them sit below the picture, behind a blank stage column. */
 	rows: number;
 	graph: readonly string[];
 }
@@ -131,13 +131,14 @@ export function laneViewParts(snapshot: LaneSnapshot, cols: number, t: number, o
 	const graphCols = width - stageCols - 1;
 	const graph = laneFrame(snapshot, graphCols, t, options);
 	if (graph.length === 0) return undefined;
-	return { stageCols, graphCols, rows: Math.min(maxRows, Math.max(graph.length, STAGE_MIN_ROWS)), graph };
+	// One row short of a tall graph (its last row sits below the picture), never under the minimum or over `maxRows`.
+	return { stageCols, graphCols, rows: Math.min(maxRows, Math.max(STAGE_MIN_ROWS, graph.length - 1)), graph };
 }
 
 /**
- * The whole lane view: the stage on the left, one blank column, the lane graph on the right, row by row. The picture
- * keeps its rows even when the stage's counts row is empty. That last row is only drawn if there are counts or a
- * graph row beside it. Too narrow or too short for the stage: the graph alone. The image tier composes these parts itself.
+ * The whole lane view: the stage on the left, one blank column, the lane graph on the right, row by row. Graph rows
+ * below the picture keep a blank stage column; picture rows below the graph keep a blank graph. Too narrow or too
+ * short for the stage: the graph alone. The image tier composes these parts itself.
  */
 export function laneViewFrame(snapshot: LaneSnapshot, cols: number, t: number, options: LaneFrameOptions, stage: "t2" | "t3" = "t3"): readonly string[] {
 	const parts = laneViewParts(snapshot, cols, t, options, stage);
@@ -146,10 +147,11 @@ export function laneViewFrame(snapshot: LaneSnapshot, cols: number, t: number, o
 	const lines = stage === "t2"
 		? stageCellsFrame(snapshot, stageCols, rows, t, options)
 		: stageFrame(snapshot, stageCols, rows, t, options);
-	const height = graph.length < rows && lines[rows - 1]!.trim() === "" ? rows - 1 : rows;
-	const blank = " ".repeat(graphCols);
+	const stageBlank = " ".repeat(stageCols);
+	const graphBlank = " ".repeat(graphCols);
+	const height = Math.max(rows, graph.length);
 	const frame = new Array<string>(height);
-	for (let i = 0; i < height; i++) frame[i] = `${lines[i]!} ${graph[i] ?? blank}`;
+	for (let i = 0; i < height; i++) frame[i] = `${lines[i] ?? stageBlank} ${graph[i] ?? graphBlank}`;
 	return frame;
 }
 

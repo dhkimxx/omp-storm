@@ -1,6 +1,6 @@
 /**
  * The scrollable report overlay, optionally divided into independently scrolling status tabs. It leaves nothing in
- * the transcript and resolves once closed.
+ * the transcript and resolves once closed; a report that offers one action closes with it when the person presses `a`.
  *
  * The overlay is docked to the bottom at full width without a frame, so the view caps its own height from the terminal
  * and each page carries Storm's frame. In the terminal a page scrolls through Storm's `storm.window` role (the host's
@@ -20,12 +20,16 @@ export interface ReportRequest {
 	readonly info: readonly InfoLine[] | undefined;
 	/** Whether annotated sections become tabs; an approval's full view is one linear page. */
 	readonly sectional: boolean;
+	/** The one action the view offers, leading its key hint as `a <action>`; absent or blank offers none. */
+	readonly action?: string;
 }
 
 /** Share of the terminal a report overlay may take. */
 export const OVERLAY_SHARE = 0.85;
 const SCROLL_HINT = "↑↓ PgUp PgDn 스크롤 · Esc·Enter·q 닫기";
 const TAB_HINT = `←→·Tab 탭 · ${SCROLL_HINT}`;
+/** The lower-case key that takes a report's action; an uppercase `A` is `shift+a`, another key. */
+const ACTION_KEY = "a";
 /** Rows a shift+arrow moves. */
 const FAST_SCROLL_LINES = 5;
 const REPORT_TABS = [
@@ -73,13 +77,18 @@ interface Page {
 
 const asNode = (render: ExtensionRender): JSXNode => (typeof render === "object" && render !== null && "render" in render ? undefined : (render as JSXNode));
 
-/** Opens the report as an overlay (TUI only). `transcript` is the fallback when it cannot draw. */
-export async function openReport(ctx: ExtensionContext, request: ReportRequest, transcript: Transcript): Promise<void> {
+/**
+ * Opens the report as an overlay (TUI only). `transcript` is the fallback when it cannot draw. Resolves true only when
+ * the request offers an action and a fresh press of `a` took it; Esc, Enter, q, the fallback and a view the host could
+ * not open are all false.
+ */
+export async function openReport(ctx: ExtensionContext, request: ReportRequest, transcript: Transcript): Promise<boolean> {
 	if (!windowingAvailable()) {
 		transcript(request.title, request.markdown);
-		return;
+		return false;
 	}
-	await ctx.ui.custom<void>(
+	const action = request.action?.trim() || undefined;
+	const taken = await ctx.ui.custom<boolean>(
 		(ui, _theme, _keys, done) => {
 			const sections = request.sectional ? infoSections(request.markdown, request.info) : undefined;
 			const tabs = REPORT_TABS.filter(tab => sections?.has(tab.id));
@@ -133,7 +142,12 @@ export async function openReport(ctx: ExtensionContext, request: ReportRequest, 
 			const onKey = (key: KeyEvent): boolean => {
 				if (key.kind === "release") return false;
 				if (key.id === "escape" || key.id === "enter" || key.id === "q") {
-					done();
+					done(false);
+					return true;
+				}
+				// Only a fresh press takes the action: a held key's repeat is not a choice.
+				if (action !== undefined && key.id === ACTION_KEY && key.kind === "press") {
+					done(true);
 					return true;
 				}
 				if (tabs.length > 0) {
@@ -181,9 +195,13 @@ export async function openReport(ctx: ExtensionContext, request: ReportRequest, 
 					page.body,
 				);
 			});
-			const hint = h("text", { spans: [span(tabs.length > 1 ? TAB_HINT : SCROLL_HINT, "dim")], wrap: "none", truncate: "end" });
+			// The action leads the hint, so truncation on a narrow terminal cuts the scroll keys before it.
+			const keys = tabs.length > 1 ? TAB_HINT : SCROLL_HINT;
+			const spans = action === undefined ? [span(keys, "dim")] : [span(`${ACTION_KEY} ${action}`, "accent"), span(` · ${keys}`, "dim")];
+			const hint = h("text", { spans, wrap: "none", truncate: "end" });
 			return h("col", { key: "view", onKey }, ...(strip === undefined ? [] : [strip]), ...bodies, hint);
 		},
 		{ overlay: true },
 	);
+	return taken === true;
 }

@@ -23,7 +23,8 @@
  *   a native ask ............... omp's own ask form, live widget (A)
  *   a run sent back ............ live widget (A), `/storm status` overlay (C)
  *   three lane view scenarios ... the lane view (A): its own height, no blank row under it, folding past the cap
- *   narrow motion off, under 60, ASCII ... live widget single line (A), `/storm` hub and status overlay (C)
+ *   narrow motion off, over SSH, without colour, under 60, ASCII ... live widget single line or plain row (A),
+ *                                 `/storm` hub and status overlay (C)
  *   Escape flow, shutdown ...... omp's ask form, footer (A), closeout card (B)
  *
  * The driver is closed-loop: every key is followed by a wait for the repaint it must cause, and every check by a
@@ -94,7 +95,9 @@ const mains = (entries: LlmEntry[]): LlmEntry[] => entries.filter(entry => entry
  * the result label and every width/wrap measurement below render exactly as before.
  */
 const TRACKED_CLAIM = FACT_CLAIM;
-const trackedAnswer = (id: string): Record<string, unknown> => ({ id, kind: "answer", criterion: `report what ${FACT_FILE} line 1 says`, path: FACT_FILE, contains: FACT_LINE });
+/** The probes' declared criterion: long enough that a live row which repeated it would push out what a person acts on. */
+const TRACKED_CRITERION = `report what ${FACT_FILE} line 1 says`;
+const trackedAnswer = (id: string): Record<string, unknown> => ({ id, kind: "answer", criterion: TRACKED_CRITERION, path: FACT_FILE, contains: FACT_LINE });
 const readProbe = `E2E-CHILD-READ ${FACT_FILE} E2E-CHILD-CLAIM ${TRACKED_CLAIM}`;
 const plan = (name: string, kind: string): Step => ({ storm: { action: "plan", plan: { lanes: [{ name, kind, results: [trackedAnswer(`${name}-answer`)] }] } } });
 const primary = (config: StormConfig | undefined, role: string): string | undefined => modelId(config?.roles[role]?.models[0]);
@@ -120,10 +123,21 @@ let cardRunId: string | undefined;
 const phaseHeader = (phase: RunPhase): string => `${STORM_MARK} · ${RUN_APPEARANCE[phase].label}`;
 
 const RADAR_FIELD = /\[[\u2801-\u28ff]{18}\]/;
-const metricsRow = (text: string, preset: "unicode" | "ascii" = "unicode"): string | undefined => {
-	// The round chip carries a maximum only for a capped run; the worker chip always shows running over total.
-	const chips = preset === "unicode" ? /↻\s*\d+(?:\/\d+)?.*👥\s*\d+\/\d+/u : /\bloop\s*\d+(?:\/\d+)?.*\bAG\s*\d+\/\d+/;
-	return text.split("\n").map(line => line.trim()).findLast(line => chips.test(line));
+/** Where the workers are found: the whole lookup where it fits, and its first step alone where it does not. */
+const LOOKUP_FULL = "/storm agents → /hub";
+const LOOKUP = "/storm agents";
+/**
+ * The round, worker, elapsed-time and spend counters, in either symbol preset. `/storm status` holds them; the live row
+ * keeps its width for the phase, the declared progress, a warning and the lookup.
+ */
+const ROUTINE_TELEMETRY = /[↻👥⏱💲]|\b(?:loop|AG)\s*\d|\bt:\s*\d|\d\s*라운드|\d+분|\$\d/u;
+const HANGUL = /[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]/u;
+/** What a stage cell may hold: blank, Braille dots, block and quadrant pieces. A letter, digit or Hangul there is a caption. */
+const STAGE_ART = /^[\s\u2800-\u28ff\u2580-\u259f]*$/u;
+/** The chips row under a single-line header, behind the preset's lead (`› `, `> ` in ASCII); it names the lookup. */
+const chipsRow = (text: string, preset: "unicode" | "ascii" = "unicode"): string | undefined => {
+	const lead = preset === "unicode" ? "› " : "> ";
+	return text.split("\n").map(line => line.trim()).findLast(line => line.startsWith(lead) && line.includes(LOOKUP));
 };
 
 function radarFrames(text: string, phase: RunPhase): Set<string> {
@@ -148,11 +162,11 @@ function trunkFrames(text: string): Set<string> {
 	return new Set(text.split("\n").map(row => row.trimEnd()).filter(isTrunkRow));
 }
 /**
- * The status row, trunk and lane rows, within the cap. A stage contributes at least four picture rows; its counts
- * add a row only if they cannot share the last row of the graph.
+ * The status row, trunk and lane rows, within the cap. A stage is at least four picture rows beside the graph; a
+ * taller graph's last row sits under the picture, so the stage adds no row of its own.
  */
-const laneViewRows = (columns: number, rows: number, laneCount: number, counts = false): number =>
-	Math.min(laneHeight(rows), Math.max(2 + laneCount, stageColumns(columns) > 0 ? STAGE_MIN_ROWS + Number(counts) : 0));
+const laneViewRows = (columns: number, rows: number, laneCount: number): number =>
+	Math.min(laneHeight(rows), Math.max(2 + laneCount, stageColumns(columns) > 0 ? 1 + STAGE_MIN_ROWS : 0));
 /** The states a lane's row showed, in order of appearance, without consecutive repeats. */
 function laneSequence(text: string, lane: string): LaneState[] {
 	const sequence: LaneState[] = [];
@@ -384,18 +398,34 @@ const certifies = (files: StormFiles): boolean => (files.config().requiredChecks
 const endsAsExpected = (run: RunRecord, files: StormFiles): boolean =>
 	certifies(files) ? run.status === "done" && run.endReason === "verified" : run.endReason === "no-changes";
 
+/** How a narrow run's terminal presents itself: a local one, a session over SSH, or one that asks for no colour. */
+type NarrowTerminal = "local" | "ssh" | "no-color";
+
+/**
+ * The fixture as omp sees it from a terminal of that kind: the same profile, work dir and session, plus only the
+ * variable that terminal sets. An SSH session is known by `SSH_CONNECTION`; `NO_COLOR` asks for plain text.
+ */
+function terminalEnv(terminal: NarrowTerminal): typeof env {
+	if (terminal === "local") return env;
+	const set = terminal === "ssh" ? { SSH_CONNECTION: "192.0.2.10 52000 192.0.2.20 22" } : { NO_COLOR: "1" };
+	return { ...env, childEnv: { ...env.childEnv, ...set } };
+}
+
 /**
  * The narrow, motion-off run in one terminal appearance; the light variant proves no theme assumption. At 60 columns
  * and 18 rows or more the lane view is drawn (still, with motion off); below either the old single line with its radar
- * is, so `columns` and `rows` choose which of the two is proven.
+ * is, so `columns` and `rows` choose which of the two is proven. A terminal without colour draws neither: one plain
+ * row. Whichever is drawn says what a person acts on (the phase, the declared progress, where the workers are found)
+ * and leaves the round, worker, time and spend counters to `/storm status`.
  */
-async function narrowMotionOff(background: "dark" | "light", columns = LANE_MIN_COLUMNS, rows = 30): Promise<void> {
+async function narrowMotionOff(background: "dark" | "light", columns = LANE_MIN_COLUMNS, rows = 30, terminal: NarrowTerminal = "local"): Promise<void> {
 	if (ownedSession === undefined) throw new Error("the TUI fixture session was not created");
 	const files = new StormFiles(env, ownedSession.id);
 	requireApprovedTeam(files, `${background}: narrow motion-off`);
-	const lanes = columns >= LANE_MIN_COLUMNS && rows >= LANE_MIN_ROWS;
-	const tui = new Tui(env, { model: "fake/general-b", flags: ["--motion", "none"], columns, rows, background, resume: ownedSession.id, sessionDir: ownedSession.dir });
-	const named = (name: string): string => `${background}, ${columns}x${rows}: ${name}`;
+	const plain = terminal === "no-color";
+	const lanes = !plain && columns >= LANE_MIN_COLUMNS && rows >= LANE_MIN_ROWS;
+	const tui = new Tui(terminalEnv(terminal), { model: "fake/general-b", flags: ["--motion", "none"], columns, rows, background, resume: ownedSession.id, sessionDir: ownedSession.dir });
+	const named = (name: string): string => `${background}, ${columns}x${rows}${terminal === "local" ? "" : `, ${terminal}`}: ${name}`;
 	try {
 		await readyForSubmission(tui);
 		await tui.seen(0, () => (idleFooter(statusLine(tui)) ? true : undefined), named("narrow idle footer"), 30_000);
@@ -407,15 +437,16 @@ async function narrowMotionOff(background: "dark" | "light", columns = LANE_MIN_
 		const started = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
 		await tui.seen(started, text => (phaseRow(text, "workers") !== undefined ? true : undefined), named("workers phase"), 30_000);
 		const active = await tui.seen(started, text => {
-			// In a one-row header the result and lookup can displace counters; the live lane itself proves active work.
-			if (lanes) {
+			// The lane view's status row and the plain row carry the chips themselves; with lanes, the live lane proves active work.
+			if (lanes || plain) {
 				const header = phaseRow(text, "workers");
-				return header?.includes("0/1") && header.includes("/storm agents") && laneSequence(text, "impl").includes("running") ? header : undefined;
+				return header?.includes("0/1") && header.includes(LOOKUP) && (plain || laneSequence(text, "impl").includes("running")) ? header : undefined;
 			}
-			const metrics = metricsRow(text);
-			return metrics && /👥\s*1\/1\b/u.test(metrics) ? metrics : undefined;
-		}, named(lanes ? "an active lane with its result and worker lookup" : "the live chip to report one active worker out of one"), 20_000);
-		// Let the child's request land and its spend repaint once; then the still row is what motion off should hold.
+			// Under the radar the whole lookup fits: its hub step appears once the lane has its worker.
+			const chips = chipsRow(text);
+			return chips?.includes("0/1") && chips.includes(LOOKUP_FULL) ? chips : undefined;
+		}, named(lanes ? "an active lane with its declared progress and worker lookup" : plain ? "one plain row with the declared progress and worker lookup" : "the row under the radar with the declared progress and the whole worker lookup"), 20_000);
+		// Let the child's request land and the row repaint once; then the still row is what motion off should hold.
 		let first = phaseRow(tui.text(started), "workers");
 		let stableSince = Date.now();
 		while (Date.now() - stableSince < 700) {
@@ -426,6 +457,11 @@ async function narrowMotionOff(background: "dark" | "light", columns = LANE_MIN_
 				stableSince = Date.now();
 			}
 		}
+		check(
+			named("the live status names no round, worker, time or spend counter and no long criterion"),
+			[first, active].every(row => row !== undefined && !ROUTINE_TELEMETRY.test(row) && !row.includes(TRACKED_CRITERION)),
+			`${first} / ${active}`,
+		);
 		if (lanes) {
 			// The status row loses its radar (the trunk carries the motion); every row of the view fits the terminal.
 			const live = liveScreen(tui);
@@ -434,6 +470,9 @@ async function narrowMotionOff(background: "dark" | "light", columns = LANE_MIN_
 				first !== undefined && !RADAR_FIELD.test(first) && live?.lanes === true && [first, active, ...(live?.rows ?? [])].every(line => Bun.stringWidth(line) <= columns),
 				`${first} / ${active} / ${live?.rows.join(" | ")}`,
 			);
+			// The phase is named once, in the status row: the director's row names the director and no phase.
+			const trunk = live?.rows[1] ?? "";
+			check(named("the director's row carries no phase word of its own"), isTrunkRow(trunk) && !HANGUL.test(trunk.replace(TRUNK_LABEL, "")), trunk);
 			// Motion off: the picture is repainted only when the run changes (the time axis moves with it), never on a
 			// timer. At the 85 ms tick, 800 ms would paint about nine different trunk rows.
 			const mark = tui.raw.length;
@@ -446,9 +485,21 @@ async function narrowMotionOff(background: "dark" | "light", columns = LANE_MIN_
 				first !== undefined && second === first && painted.size <= 2 && live !== undefined && again?.status === live.status,
 				`${first === second}, ${painted.size} trunk rows in 800 ms, status row ${live?.status} → ${again?.status}`,
 			);
+		} else if (plain) {
+			// NO_COLOR is a plain terminal: no picture and no radar at any size, the chips on the header's own row.
+			const live = liveScreen(tui);
+			check(
+				named("without colour the live status is one plain row at the bottom, with no radar or picture, within the terminal"),
+				first !== undefined && live !== undefined && live.rows.length === 1 && live.blankUnder === 0 && !RADAR_FIELD.test(first) && !BRAILLE.test(live.rows[0]!) &&
+					Bun.stringWidth(first) <= columns && trunkFrames(tui.text(started)).size === 0,
+				`${first} / ${live?.rows.join(" | ")}`,
+			);
+			await Bun.sleep(800);
+			const second = phaseRow(tui.text(started), "workers");
+			check(named("motion off leaves the plain row still"), first !== undefined && second === first, `${first} → ${second}`);
 		} else {
 			check(
-				named("the single line keeps its phase, radar and active worker count within the terminal"),
+				named("the single line keeps its phase, radar, declared progress and worker lookup within the terminal"),
 				first !== undefined && RADAR_FIELD.test(first) && [first, active].every(line => Bun.stringWidth(line) <= columns) && trunkFrames(tui.text(started)).size === 0,
 				`${first} / ${active}`,
 			);
@@ -460,7 +511,7 @@ async function narrowMotionOff(background: "dark" | "light", columns = LANE_MIN_
 		check(named(`the narrow run accepts its answer and ${certifies(files) ? "verifies it" : "does not certify the unrun code check"}`),
 			run.results?.some(row => row.id === "impl-answer" && row.state === "accepted") === true && endsAsExpected(run, files), `${run.status} ${run.endReason}`);
 		await suite.eventually(named("the narrow footer returns to idle"), () => idleFooter(statusLine(tui)), () => statusLine(tui) ?? "no status line", 30_000);
-		if (background === "dark" && columns === LANE_MIN_COLUMNS && rows === 30) {
+		if (background === "dark" && columns === LANE_MIN_COLUMNS && rows === 30 && terminal === "local") {
 			const hub = await tui.submit("/storm");
 			const full = await pickMenuRow(tui, hub, "Storm 메뉴", "전체 현황");
 			check("the narrow hub reaches the dashboard without a second link above the menu", !tui.text(hub).includes("전체 현황은 /storm status"));
@@ -488,16 +539,16 @@ async function asciiDashboard(): Promise<void> {
 	writeFileSync(profile, `${original.trimEnd()}\nsymbolPreset: ascii\n`);
 	const columns = 60;
 	const resume = ownedSession;
-	const resultPrefix = `> report what ${FACT_FILE} line 1 says `;
+	/** The ASCII preset spells the lookup's arrow `->`; around the Korean words a row draws ASCII alone. */
+	const lookupAscii = LOOKUP_FULL.replace("→", "->");
+	const asciiOnly = /^[\x20-\x7e\uac00-\ud7a3]*$/u;
 
 	/**
-	 * The compact row keeps the result fraction and worker lookup. A roomier terminal also proves the full criterion,
-	 * round, spend and time alongside the lookup, at their actual widths.
+	 * A roomy ASCII terminal: the spare width stays spare. The row keeps the compact progress and the whole lookup, and
+	 * never brings back the long criterion or the round, worker, spend and time counters `/storm status` holds.
 	 */
-	async function asciiWideWorkerChips(): Promise<void> {
+	async function asciiWideStatus(): Promise<void> {
 		const wideColumns = 160;
-		// A per-run budget (the sent-back scenario sets one) shows spend over the budget; without one, the spend alone.
-		const spend = files.config().budget === undefined ? /\$0\.\d+/ : /\$0\.\d+\/\$0\.\d+/;
 		const wide = new Tui(env, { model: "fake/general-b", flags: ["--motion", "none"], columns: wideColumns, rows: 30, resume: resume.id, sessionDir: resume.dir });
 		try {
 			await readyForSubmission(wide);
@@ -505,31 +556,15 @@ async function asciiDashboard(): Promise<void> {
 			const steps: Step[] = [plan("impl", "code"), { task: ["storm-implementer"], as: "AsciiWide", say: `E2E-CHILD-DELAY 2500 ${readProbe}` }, { awaitChild: true }];
 			const started = await wide.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
 			const chips = await wide.seen(started, text => {
-				const row = metricsRow(text, "ascii");
-				return row && /\bAG\s*1\/1\b/.test(row) && spend.test(row) ? row : undefined;
-			}, "the wide ASCII row with an active worker and spend", 20_000);
-			const parts = chips.split(" - ");
-			const result = parts[0]!;
-			const loop = parts[1];
-			const workers = parts[2];
-			const cost = parts[3];
-			const elapsed = parts[4];
-			const agents = parts[5];
+				const row = chipsRow(text, "ascii");
+				return row?.includes("0/1") && row.includes(lookupAscii) ? row : undefined;
+			}, "the wide ASCII row with the declared progress and the whole lookup", 20_000);
 			check(
-				"the wider ASCII row leads with the result and keeps round, active workers and spend whole",
-				result.startsWith(resultPrefix) &&
-					/(?:(?:대기|진행 중|미충족|검토 가능) · )?이행 \d\/1$/.test(result.slice(resultPrefix.length)) &&
-					loop === "loop 1라운드" &&
-					workers === "AG 1/1" &&
-					cost !== undefined && new RegExp(`^${spend.source}$`).test(cost) &&
-					elapsed !== undefined && /^t: \d+분$/.test(elapsed) && agents === "/storm agents > /hub",
+				"the wide ASCII row is the compact progress and the whole lookup: no criterion, round, worker, spend or time fills the spare width",
+				/^> 이행 0\/1(?: |$)/u.test(chips) && chips.endsWith(lookupAscii) && !chips.includes(TRACKED_CRITERION) && !ROUTINE_TELEMETRY.test(chips),
 				chips,
 			);
-			check(
-				"the wider ASCII chips fit without Braille, emoji or a duplicated currency sign",
-				Bun.stringWidth(chips) <= wideColumns && !/[\u2800-\u28ff≋↻👥💲⏱›]/u.test(chips) && !/\$\s+\$/.test(chips),
-				chips,
-			);
+			check("the wide ASCII row fits and draws only ASCII chrome around its Korean words", Bun.stringWidth(chips) <= wideColumns && asciiOnly.test(chips), chips);
 			await files.finishedRun(before, 30_000);
 		} finally {
 			await wide.close();
@@ -545,15 +580,12 @@ async function asciiDashboard(): Promise<void> {
 		const started = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
 		const displayed = await tui.seen(started, text => {
 			const state = text.split("\n").findLast(line => line.includes("STORM") && line.includes(RUN_APPEARANCE.workers.label));
-			const chips = text
-				.split("\n")
-				.map(line => line.trim())
-				.findLast(line => line.startsWith("> ") && /\bAG\s*1\/1\b/.test(line));
-			return state && chips ? { state: state.trim(), chips } : undefined;
-		}, "the 60-column Storm phase and result-first ASCII status", 20_000);
+			const chips = chipsRow(text, "ascii");
+			return state && chips?.includes("0/1") && chips.includes(lookupAscii) ? { state: state.trim(), chips } : undefined;
+		}, "the 60-column Storm phase and progress-first ASCII status with the worker lookup", 20_000);
 		check(
-			"the 60-column ASCII row keeps the running result, worker count and lookup instead of clipping the criterion",
-			/^> 0\/1 진행 중 - /.test(displayed.chips) && displayed.chips.includes("/storm agents"),
+			"the 60-column ASCII row leads with the declared progress and keeps the whole lookup, with no criterion or routine counter",
+			/^> 이행 0\/1(?: |$)/u.test(displayed.chips) && displayed.chips.endsWith(lookupAscii) && !displayed.chips.includes(TRACKED_CRITERION) && !ROUTINE_TELEMETRY.test(displayed.chips),
 			displayed.chips,
 		);
 		check(
@@ -563,7 +595,11 @@ async function asciiDashboard(): Promise<void> {
 				/\[[ -~]{18}\]$/.test(displayed.state),
 			`${displayed.state} / ${displayed.chips}`,
 		);
-		check("the measured ASCII rows fit the actual terminal", [displayed.state, displayed.chips].every(line => Bun.stringWidth(line) <= columns), displayed.chips);
+		check(
+			"the measured ASCII rows fit the actual terminal and draw only ASCII chrome around their Korean words",
+			[displayed.state, displayed.chips].every(line => Bun.stringWidth(line) <= columns && asciiOnly.test(line)),
+			`${displayed.state} / ${displayed.chips}`,
+		);
 		const run = await files.finishedRun(before, 30_000);
 		check("the ASCII view run retains its answer and does not claim an unrun code check",
 			run.results?.some(row => row.id === "impl-answer" && row.state === "accepted") === true && endsAsExpected(run, files), `${run.status} ${run.endReason}`);
@@ -574,8 +610,8 @@ async function asciiDashboard(): Promise<void> {
 		tui.send(KEY.enter);
 		await tui.close();
 		closed = true;
-		// The full criterion and remaining chips belong to the roomier row; the compact row above did not hide the action.
-		await asciiWideWorkerChips();
+		// The roomier row must not spend its spare width on what the compact row left to `/storm status`.
+		await asciiWideStatus();
 	} finally {
 		if (!closed) await tui.close();
 		writeFileSync(profile, original);
@@ -741,8 +777,10 @@ async function main(): Promise<void> {
 			const approvals = files.approvals().length;
 			const bytes = files.configBytes();
 			const llm = new LlmCursor(env);
+			// Changing the team lives in the hub's 설정 panel.
 			const hub = await tui.submit("/storm");
-			const chooseDirect = await pickMenuRow(tui, hub, "Storm 메뉴", DIRECT_MODEL);
+			const settings = await pickMenuRow(tui, hub, "Storm 메뉴", "설정");
+			const chooseDirect = await pickMenuRow(tui, settings, "Storm 설정", DIRECT_MODEL);
 			const openSlot = async (from: number, level: string): Promise<void> => {
 				const opened = await openExplorerPrimary(tui, from);
 				const slot = tui.text(from).split("\n").find(line => line.includes("탐색 · 주 모델") && line.includes(OUTSIDE));
@@ -1180,7 +1218,9 @@ async function main(): Promise<void> {
 			const files = new StormFiles(env, ownedSession.id);
 			const approvals = files.approvals().length;
 			files.editConfig(config => {
-				config.budget = { perRunUsd: 0.01, onExceed: "block-spawns" };
+				// The warning line sits under the first billed request: the live row must show the crossed warning with its
+				// limit. Spend under a warning line is routine and stays in `/storm status`; the run ends well inside the limit.
+				config.budget = { perRunUsd: 0.01, warnAtUsd: 0.000001, onExceed: "block-spawns" };
 				// A real required check, not a test hook: it holds the verifying phase long enough to see it.
 				config.requiredChecks = [{ name: "e2e-verify-hold", argv: [process.execPath, "-e", "setTimeout(() => process.exit(0), 4000)"] }];
 			});
@@ -1216,13 +1256,13 @@ async function main(): Promise<void> {
 					const before = files.runIds();
 					const started = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
 					await suite.eventually(
-						"the live widget shows the lane view and a fixed row with the round and budget",
+						"the lane view's status row names the crossed budget warning and its limit, with no round, worker or time counter",
 						() => {
-							const painted = tui.text(started);
-							const numbers = metricsRow(painted);
-							return numbers !== undefined && numbers.includes("💲") && numbers.includes("0.01") && trunkFrames(painted).size !== 0;
+							const live = liveScreen(tui);
+							const status = live?.rows[0] ?? "";
+							return live?.lanes === true && status.includes("예산 경고") && status.includes("$0.01") && !/[↻👥⏱]|\d\s*라운드|\d+분/u.test(status);
 						},
-						() => "",
+						() => liveScreen(tui)?.rows.slice(0, 2).join(" | ") ?? "no live widget",
 						30_000,
 					);
 					const verifying = await tui.seen(
@@ -1299,8 +1339,8 @@ async function main(): Promise<void> {
 		async () => {
 			const [origin, api, ui] = ["origin", "api-verify", "ui-preview"] as const;
 			const view = { columns: 120, rows: 36 };
-			// The unstarted lane gives the stage counts to show even below this short graph.
-			const drawn = laneViewRows(view.columns, view.rows, 3, true);
+			// The unstarted lane keeps three lane rows under the trunk: a graph no taller than the stage's four picture rows.
+			const drawn = laneViewRows(view.columns, view.rows, 3);
 			const answerResult = (id: string, criterion: string): Record<string, unknown> => ({ id, kind: "answer", criterion, path: FACT_FILE, contains: FACT_LINE });
 			const retryRelease = "release-lane-view-retry";
 			const steps: Step[] = [
@@ -1361,6 +1401,26 @@ async function main(): Promise<void> {
 						"no blank row under the last lane: the last lane is the bottom row of the screen",
 						first.blankUnder === 0 && (first.viewport.at(-1) ?? "").trim() !== "",
 						`blank rows under the view: ${first.blankUnder}\n${first.viewport.slice(first.status).join("\n")}`,
+					);
+					// At 120 columns the stage stands left of the graph, and every one of its cells is picture: no state count,
+					// caption or tally of actors it could not draw sits under or beside the art.
+					const stageCols = stageColumns(view.columns);
+					const stageCells = first.rows.slice(1).map(row => row.slice(0, stageCols));
+					check(
+						"the stage beside the graph is art alone: no caption, state count or hidden-actor tally in its cells",
+						stageCols > 0 && stageCells.every(cells => STAGE_ART.test(cells)) && stageCells.some(cells => cells.trim() !== ""),
+						first.rows.join("\n"),
+					);
+					const trunk = first.rows[1] ?? "";
+					check("the director's row carries no phase word of its own: the status row names the phase", isTrunkRow(trunk) && !HANGUL.test(trunk.replace(TRUNK_LABEL, "")), trunk);
+					await suite.eventually(
+						"the wide status row keeps the declared progress and the whole worker lookup, with no round, worker, time or spend counter",
+						() => {
+							const status = liveScreen(tui)?.rows[0] ?? "";
+							return /\d\/3\b/u.test(status) && status.includes(LOOKUP_FULL) && !ROUTINE_TELEMETRY.test(status) && Bun.stringWidth(status) <= view.columns;
+						},
+						() => liveScreen(tui)?.rows[0] ?? "no live widget",
+						20_000,
 					);
 					const lead = trunkFrames(tui.text(started));
 					await suite.eventually("the trunk moves: two distinct frames", () => trunkFrames(tui.text(started)).size >= Math.max(2, lead.size), () => `frames=${trunkFrames(tui.text(started)).size}`, 15_000);
@@ -1427,8 +1487,9 @@ async function main(): Promise<void> {
 					const painted = tui.text(started);
 					check("the independent lane went to accepted and the excluded lane ended excluded", laneSequence(painted, origin).at(-1) === "accepted" && laneSequence(painted, ui).at(-1) === "excluded", `${laneSequence(painted, origin)} / ${laneSequence(painted, ui)}`);
 					check("the retry reads on the view as unmet then running again", inOrder(laneSequence(painted, api), ["running", "unmet", "running", "accepted"]), laneSequence(painted, api).join(" > "));
-					// The excluded lane leaves the plan, so the picture loses a row then: its status row moves by exactly that and no
-					// other time (typing, the switch and the retry never moved it), and nothing blank is ever under it.
+					// The excluded lane leaves the plan; beside the stage's four picture rows the view may keep its height. Its status
+					// row moves only when its row count does and no other time (typing, the switch and the retry never moved it),
+					// and nothing blank is ever under it.
 					const sizes = new Map<number, Set<number>>();
 					for (const entry of seen) sizes.set(entry.rows, (sizes.get(entry.rows) ?? new Set<number>()).add(entry.status));
 					check(
@@ -1575,6 +1636,15 @@ async function main(): Promise<void> {
 		async () => {
 			await narrowMotionOff("dark", LANE_MIN_COLUMNS - 1, 30);
 			await narrowMotionOff("light", 100, LANE_MIN_ROWS - 1);
+		},
+		300_000,
+	);
+
+	await scenario(
+		"a narrow terminal over SSH or without colour keeps a useful live status",
+		async () => {
+			await narrowMotionOff("dark", LANE_MIN_COLUMNS, 30, "ssh");
+			await narrowMotionOff("dark", LANE_MIN_COLUMNS, 30, "no-color");
 		},
 		300_000,
 	);

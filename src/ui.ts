@@ -14,6 +14,7 @@ import { SELECTOR_ROWS, showContextPanel } from "./ui/context-panel.ts";
 import { pickStormModel } from "./ui/model-picker.ts";
 import { openReport } from "./ui/report-view.ts";
 import { selectRowsPlain, selectRowsView } from "./ui/rows-select.ts";
+import { windowingAvailable } from "./ui/window.ts";
 
 export { registerReportRenderer } from "./ui/report-renderer.ts";
 
@@ -33,9 +34,9 @@ export function createUiPort(pi: ExtensionAPI, ctx: ExtensionContext): UiPort {
 		);
 	};
 	const drawsComponents = ctx.mode === "tui" && ctx.hasUI;
-	const showReport = (title: string, markdown: string, info: readonly InfoLine[] | undefined, sectional: boolean): Promise<void> => {
+	const showReport = (title: string, markdown: string, info: readonly InfoLine[] | undefined, sectional: boolean, action?: string): Promise<boolean> => {
 		const tabbed = sectional && info?.some(line => line.section !== undefined) === true;
-		return openReport(ctx, { title, markdown, info, sectional: tabbed }, transcript);
+		return openReport(ctx, { title, markdown, info, sectional: tabbed, ...(action !== undefined && { action }) }, transcript);
 	};
 	const report = async (title: string, markdown: string, info?: readonly InfoLine[]): Promise<void> => {
 		if (!drawsComponents) {
@@ -86,6 +87,13 @@ export function createUiPort(pi: ExtensionAPI, ctx: ExtensionContext): UiPort {
 		// Outside the TUI a notification may go nowhere (ACP only logs it), and it is the only word on how a flow ended.
 		notify: (message, level = "info") => (drawsComponents ? ctx.ui.notify(message, level) : transcript(NOTICE_TITLE[level], message)),
 		report,
+		// Only where the overlay can draw: a transcript copy could show no key, so other hosts are offered no action.
+		...(drawsComponents && windowingAvailable()
+			? {
+					reportAction: (title: string, markdown: string, info: readonly InfoLine[], actionLabel: string) =>
+						showReport(title, markdown, info, true, actionLabel),
+				}
+			: {}),
 		// Always transcript-only. A closeout's styling is persisted only when it matches the text it styles; the plain
 		// content stays the whole record for RPC, ACP and any renderer that cannot use the details.
 		record: (title, markdown, style) => transcript(title, markdown, closeoutDetails(markdown, style)),

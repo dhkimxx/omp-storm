@@ -1,6 +1,7 @@
 /**
  * Direct runtime steering: the bounded natural grammar, one native plan exclusion, one host-settled read-only retry,
- * and the admission/continuation edges that must not replay either action.
+ * a menu pick that never outlives its run, plan or attempt, and the admission/continuation edges that must not replay
+ * either action.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
@@ -216,6 +217,83 @@ describe("native exclusion and retry", () => {
 			inputsAvailable: true,
 		});
 		expect(writer).toContain("쓰기 레인");
+	});
+});
+
+describe("adjustment menu", () => {
+	test("only acceptable exclusions are offered, and an old pick never applies to a changed plan or a later run", async () => {
+		const h = session();
+		const runId = await h.start();
+		expect(await h.controller.setPlan(h.ctx, planFor())).toEqual({ ok: true });
+		const first = h.controller.adjustmentMenu(h.ctx)!;
+		expect(first.choices).toEqual([
+			{ kind: "exclude", resultId: "ui-preview", laneName: "ui-preview", label: "UI 미리보기 결과를 요약한다" },
+			{ kind: "exclude", resultId: "api-verify", laneName: "api-verify", label: "API 검증 결과를 보고한다" },
+			{ kind: "exclude", resultId: "api-docs", laneName: "api-docs", label: "API 문서를 정리한다" },
+		]);
+		const [ui, , docs] = first.choices;
+		expect(await h.controller.applyAdjustmentChoice(h.ctx, first, ui!)).toMatchObject({ ok: true });
+		expect(h.controller.active()?.plan?.lanes.map(lane => lane.name)).toEqual(["api-verify", "api-docs"]);
+
+		// The same prompt is stale now: its docs choice is still acceptable, but only from a menu of the current plan.
+		expect(await h.controller.applyAdjustmentChoice(h.ctx, first, docs!)).toMatchObject({
+			ok: false,
+			reason: expect.stringContaining("계획이 바뀌어"),
+		});
+		expect(h.controller.active()?.plan?.lanes.map(lane => lane.name)).toEqual(["api-verify", "api-docs"]);
+		const second = h.controller.adjustmentMenu(h.ctx)!;
+		expect(second.choices.map(choice => `${choice.kind}:${choice.resultId}`)).toEqual(["exclude:api-verify", "exclude:api-docs"]);
+		expect(await h.controller.applyAdjustmentChoice(h.ctx, second, second.choices[1]!)).toMatchObject({ ok: true });
+		// Excluding the only lane left would leave no plan, so it is not offered at all.
+		expect(h.controller.adjustmentMenu(h.ctx)?.choices).toEqual([]);
+
+		await h.controller.finish("no-changes");
+		await until(async () => (await readRun(h.sessionDir, runId))?.status === "ended");
+		expect(h.controller.adjustmentMenu(h.ctx)).toBeUndefined();
+		// A later run at the same plan revision is another run: the first prompt's pick does not exclude its lane.
+		await h.start();
+		expect(await h.controller.setPlan(h.ctx, planFor())).toEqual({ ok: true });
+		expect(h.controller.adjustmentMenu(h.ctx)?.planRevision).toBe(first.planRevision);
+		expect(await h.controller.applyAdjustmentChoice(h.ctx, first, ui!)).toMatchObject({
+			ok: false,
+			reason: expect.stringContaining("이미 끝나"),
+		});
+		expect(h.controller.active()?.plan?.lanes.map(lane => lane.name)).toEqual(["ui-preview", "api-verify", "api-docs"]);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a retry pick names its settled attempt: a busy lane or a newer attempt refuses it, and a grant is offered once", async () => {
+		const h = session();
+		const runId = await h.start();
+		expect(await h.controller.setPlan(h.ctx, planFor())).toEqual({ ok: true });
+		expect(await prepare(h, runId, "api-verify", "api-1")).toEqual({ ok: true });
+		// An attempt in flight: its lane can be neither excluded nor retried.
+		expect(h.controller.adjustmentMenu(h.ctx)?.choices.map(choice => choice.resultId)).toEqual(["ui-preview", "api-docs"]);
+		await settleFailure(h, runId, "api-verify", "api-1");
+		const first = h.controller.adjustmentMenu(h.ctx)!;
+		expect(first.choices.filter(choice => choice.resultId === "api-verify")).toEqual([
+			{ kind: "retry", resultId: "api-verify", laneName: "api-verify", label: "API 검증 결과를 보고한다", attemptId: "job:api-1:api-verify-api-1" },
+		]);
+		const pick = first.choices.find(choice => choice.kind === "retry")!;
+
+		// The lane is dispatched again before the user picks: the open prompt queues no grant behind that attempt.
+		expect(await prepare(h, runId, "api-verify", "api-2")).toEqual({ ok: true });
+		expect(await h.controller.applyAdjustmentChoice(h.ctx, first, pick)).toMatchObject({ ok: false, reason: expect.stringContaining("진행 중") });
+		await settleFailure(h, runId, "api-verify", "api-2");
+		// The pick was about the first attempt; the newer settled one is a different request.
+		expect(await h.controller.applyAdjustmentChoice(h.ctx, first, pick)).toMatchObject({ ok: false, reason: expect.stringContaining("새 시도") });
+		expect(h.controller.active()?.adjustments).toBeUndefined();
+
+		const second = h.controller.adjustmentMenu(h.ctx)!;
+		const again = second.choices.find(choice => choice.kind === "retry")!;
+		expect(again.attemptId).toBe("job:api-2:api-verify-api-2");
+		expect(await h.controller.applyAdjustmentChoice(h.ctx, second, again)).toMatchObject({ ok: true });
+		expect(h.controller.active()?.adjustments).toEqual([expect.objectContaining({ kind: "retry", id: "api-verify", lane: "api-verify" })]);
+		// A granted retry is no longer offered, and repeating the pick is the same one grant.
+		expect(h.controller.adjustmentMenu(h.ctx)?.choices.some(choice => choice.kind === "retry")).toBe(false);
+		expect(await h.controller.applyAdjustmentChoice(h.ctx, second, again)).toMatchObject({ ok: true, already: true });
+		expect(h.controller.active()?.adjustments).toHaveLength(1);
+		await h.controller.finish("no-progress");
 	});
 });
 

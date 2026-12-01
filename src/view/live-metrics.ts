@@ -1,23 +1,47 @@
 /**
- * The live widget's metric facts. The controller's snapshot is shaped once here, then the ANSI row and the native
+ * The live widget's metric facts. The controller's snapshot is shaped once here, then the ANSI rows and the native
  * description read the same chips; only the layout decides which whole chips fit. Animation never reaches this file.
+ *
+ * The widget is a glance, not the report: the round, worker counts, elapsed time and a spend under its warning line are
+ * in `/storm status`. A chip exists for what a person acts on: the declared results and their state, the worker
+ * admissions Storm stopped or refused, a budget past its warning line, and the one lookup that leads further.
  */
 import { formatUsd } from "../policy/spawn.ts";
-import { INTEGRATION_CANDIDATES, NO_DECLARED_RESULTS, OUT_OF_PLAN_LABEL, TREE_CHANGE_LABEL, WORKER_CHANGE_LABEL, WORKER_LABEL, resultFacts, type ResultFactOptions, type ResultFacts } from "../runtime/result-facts.ts";
+import { ALL_EXCLUDED_VERDICT } from "../runtime/closeout.ts";
+import {
+	INTEGRATION_CANDIDATES,
+	NO_DECLARED_RESULTS,
+	OUT_OF_PLAN_LABEL,
+	resultFacts,
+	TREE_CHANGE_LABEL,
+	WORKER_CHANGE_LABEL,
+	type ResultFactOptions,
+	type ResultFacts,
+} from "../runtime/result-facts.ts";
 import type { InfoTone, RunRecord } from "../types.ts";
 import { RUN_APPEARANCE, type RunPhase } from "./appearance.ts";
 import { RETAINED_ACCEPTED, RETAINED_LABEL } from "./results.ts";
 
-export type LiveMetricKey = "results" | "round" | "workers" | "cost" | "time" | "hub";
-export type LiveMetricIcon = "icon.goal" | "icon.loop" | "icon.agents" | "icon.cost" | "icon.time";
+/** The command that maps a short lane name to its actual worker, then the command to talk to that worker. */
+export const LANE_HUB_HINT = "/storm agents → /hub";
+/** The full lane names (and, once placed, their workers). */
+export const LANE_AGENTS_HINT = "/storm agents";
+/** The details of an urgent state, when no worker is there to reach. */
+export const STATUS_HINT = "/storm status";
+
+/** What the lanes offer to look up: workers to talk to (`hub`), or only their full names (`agents`). */
+export type LiveLookup = "hub" | "agents";
+export type LiveMetricKey = "results" | "stopped" | "refused" | "budget" | "lookup";
+export type LiveMetricIcon = "icon.goal" | "icon.cost";
 export type LiveMetricTone = InfoTone | "dim";
 /** Spend only: the run crossed the approved warning line, or the approved hard limit. */
-export type LiveSpendState = "warn" | "limit" | "over";
+type LiveSpendState = "warn" | "limit" | "over";
 
 /** One whole way to show a chip's value; the layout may pick a shorter form, never a clipped fragment. */
 export interface LiveMetricForm {
+	/** The fact, bold in the chip's tone. Empty when this form keeps only the chip's state words. */
 	readonly value: string;
-	/** Muted unit after the value, so the number keeps the focus ("라운드"). */
+	/** Muted detail after the value and the state words. */
 	readonly suffix?: string;
 }
 
@@ -26,23 +50,25 @@ export interface LiveMetricChip {
 	readonly icon?: LiveMetricIcon;
 	/** Longest first. */
 	readonly forms: readonly LiveMetricForm[];
+	/** Words in the chip's tone that every form keeps after its value: a result's state, a budget's state and action. */
+	readonly state?: string;
 	/** One accessible sentence for native aria, independent of the form the layout chose. */
 	readonly aria: string;
 	readonly tone: LiveMetricTone;
-	/** Keep an actionable state before optional telemetry and long titles. */
+	/** Something to act on: the layout keeps it before the lookup and a calm result. */
 	readonly urgent?: true;
-	readonly state?: LiveSpendState;
 }
 
 export interface LiveMetricFacts {
 	readonly phase: { readonly label: string; readonly tone: LiveMetricTone };
-	/** Display order; the layout may skip optional chips to preserve actionable ones. */
+	/** Display order; the layout may skip a chip to keep an urgent one. */
 	readonly chips: readonly LiveMetricChip[];
 	/** The values the widget dedupes updates on; animation ticks never rebuild it. */
 	readonly key: string;
 }
 
-export const LIVE_STATE_LABEL: Record<LiveSpendState, string> = { warn: "경고", limit: "한도 도달", over: "초과" };
+/** The word 예산 is in each: without colour (plain, 16 colours) or with the ASCII preset's bare `$`, it still says what crossed. */
+const SPEND_LABEL: Record<LiveSpendState, string> = { warn: "예산 경고", limit: "예산 한도 도달", over: "예산 초과" };
 
 /** The ledger closes spending at equality, not on the next billed request. */
 function spendState(run: RunRecord): LiveSpendState | undefined {
@@ -59,175 +85,151 @@ function money(value: number, digits: number): string {
 	return Number.isFinite(value) ? `$${value.toFixed(digits)}` : "$?";
 }
 
+const form = (value: string, suffix: string): LiveMetricForm => (suffix === "" ? { value } : { value, suffix });
+
+/** Longest first, without a form that draws the same as the one before it. */
+function distinct(forms: readonly LiveMetricForm[]): LiveMetricForm[] {
+	const out: LiveMetricForm[] = [];
+	for (const next of forms) {
+		const last = out.at(-1);
+		if (last === undefined || last.value !== next.value || last.suffix !== next.suffix) out.push(next);
+	}
+	return out;
+}
+
+const present = <T>(value: T | undefined): value is T => value !== undefined;
+
+/** The candidate count, only when the caller read this run's integration journal (a typed projection exists). */
+function candidatesText(facts: ResultFacts): string | undefined {
+	const integration = facts.integration;
+	return integration?.kind === "recorded" ? `${INTEGRATION_CANDIDATES} ${Math.max(0, Math.floor(integration.candidates ?? 0))}` : undefined;
+}
+
 /**
- * Official result progress, never a lane's model-supplied progress. The full form carries the focus criterion, its
- * state, and the accepted/in-scope count; narrower forms keep the count and the state word so a small terminal still
- * shows what is blocked rather than only worker telemetry.
+ * Official result progress, never a lane's model-supplied progress and never the long criterion. Every form keeps the
+ * accepted/in-scope count and the result's state words: blocked, exhausted or unmet first. Retained acceptance keeps
+ * its word in every form, the narrowest included, so it never reads as applied work (B7). Out-of-plan deliveries and
+ * integration candidates are evidence that fills only spare width. Without a declared result there is no fraction:
+ * `선언된 결과 없음`, then what the record holds instead (workers that recorded changes, or the caller's own tree read).
  */
 function resultChip(facts: ResultFacts): LiveMetricChip | undefined {
-	const progress = facts.progress;
+	const outOfPlan = facts.outOfPlan === 0 ? undefined : `${OUT_OF_PLAN_LABEL} ${facts.outOfPlan}`;
+	const candidates = candidatesText(facts);
+	const evidence = [outOfPlan, candidates].filter(present);
 	if (!facts.hasDeclared) {
 		if (!facts.noResultsNotice) return undefined;
-		const workers = `${WORKER_LABEL} ${facts.activity.placed}`;
 		const changed =
 			facts.changedPaths === undefined
 				? facts.activity.changed === 0
 					? undefined
 					: `${WORKER_CHANGE_LABEL} ${facts.activity.changed}`
 				: `${TREE_CHANGE_LABEL} ${facts.changedPaths}`;
-		const out = facts.outOfPlan === 0 ? undefined : `${OUT_OF_PLAN_LABEL} ${facts.outOfPlan}`;
-		const integration =
-			facts.integration?.kind === "recorded"
-				? `${INTEGRATION_CANDIDATES} ${Math.max(0, Math.floor(facts.integration.candidates ?? 0))}`
-				: undefined;
-		const tail = [workers, changed, out, integration].filter((part): part is string => part !== undefined).join(" · ");
-		const forms: LiveMetricForm[] =
-			tail === workers
-				? [{ value: NO_DECLARED_RESULTS, suffix: ` · ${workers}` }, { value: NO_DECLARED_RESULTS }]
-				: [
-						{ value: NO_DECLARED_RESULTS, suffix: ` · ${tail}` },
-						{ value: NO_DECLARED_RESULTS, suffix: ` · ${workers}` },
-						{ value: NO_DECLARED_RESULTS },
-					];
+		const tail = [changed, ...evidence].filter(present).join(" · ");
 		return {
 			key: "results",
 			icon: "icon.goal",
-			forms,
-			aria: `${NO_DECLARED_RESULTS}, ${tail}`,
+			forms: distinct([form(NO_DECLARED_RESULTS, tail === "" ? "" : ` · ${tail}`), form(NO_DECLARED_RESULTS, "")]),
+			aria: tail === "" ? NO_DECLARED_RESULTS : `${NO_DECLARED_RESULTS}, ${tail}`,
 			tone: "dim",
 		};
 	}
-	const counts = progress.counts;
-	const label = progress.focus?.label ?? "결과";
-	const focusState = progress.focus?.state;
+	const tail = evidence.map(part => ` · ${part}`).join("");
+	const counts = facts.progress.counts;
+	if (counts.inScope === 0) {
+		// Every declared row is out of the user's scope: no fraction, no success.
+		const excluded = `${ALL_EXCLUDED_VERDICT} ${counts.excluded}`;
+		return { key: "results", icon: "icon.goal", forms: distinct([form(excluded, tail), form(excluded, "")]), aria: `${excluded}${tail}`, tone: "dim" };
+	}
 	const action = counts.blocked > 0 ? `차단 ${counts.blocked}` : counts.exhausted > 0 ? `재시도 소진 ${counts.exhausted}` :
 		counts.unmet > 0 ? (counts.unmet > 1 ? `미충족 ${counts.unmet}` : "미충족") : "";
-	const state = action || (progress.focus?.excluded === true ? "사용자 제외" : (progress.focus?.stateLabel ?? "결과"));
+	const state = action !== "" ? action : counts.accepted === counts.inScope ? undefined :
+		counts.unjudged > 0 ? `판정 전 종료 ${counts.unjudged}` : facts.progress.focus?.stateLabel;
+	const retained = facts.retained.count;
+	const retainedOnly = retained > 0 && retained === counts.accepted;
+	const value = `${retainedOnly ? RETAINED_ACCEPTED : "이행"} ${counts.accepted}/${counts.inScope}`;
+	const kept = retained > 0 && !retainedOnly ? ` · ${RETAINED_LABEL} ${retained}` : "";
 	const excluded = counts.excluded === 0 ? "" : ` · 제외 ${counts.excluded}`;
-	const mixed = facts.outOfPlan === 0 ? "" : ` · ${OUT_OF_PLAN_LABEL} ${facts.outOfPlan}`;
-	// Row 1: retained artifact acceptance is not tree work; the count carries that word instead of a bare `이행`.
-	// Every narrower form keeps the word too: a compact `1/1` would read as integrated work (B7).
-	const retainedOnly = facts.retained.count > 0 && facts.retained.count === counts.accepted;
-	const retainedPart = facts.retained.count > 0 && !retainedOnly ? ` · ${RETAINED_LABEL} ${facts.retained.count}` : "";
-	const retainedCount = `${RETAINED_ACCEPTED} ${counts.accepted}/${counts.inScope}`;
-	const plainCount = `${counts.accepted}/${counts.inScope}`;
-	const progressText = retainedOnly ? retainedCount : `이행 ${plainCount}${retainedPart}`;
-	const integrationPart =
-		facts.integration?.kind === "recorded"
-			? ` · ${INTEGRATION_CANDIDATES} ${Math.max(0, Math.floor(facts.integration.candidates ?? 0))}`
-			: "";
-	const full = (focusState === "accepted" ? ` ${progressText}${excluded}` : ` ${state} · ${progressText}${excluded}`) + mixed + integrationPart;
-	const compactCount = retainedOnly ? retainedCount : plainCount;
-	const compactState = state === "수용" || focusState === "accepted" ? "" : ` ${state}`;
-	const forms: LiveMetricForm[] =
-		counts.inScope > 0
-			? [
-					{ value: label, suffix: full },
-					{ value: compactCount, suffix: `${compactState}${retainedPart}${excluded}${mixed}` },
-					// Do not make a blocked or retained result look like an ordinary progress fraction.
-					{ value: compactCount, suffix: `${action === "" ? "" : ` ${action}`}${retainedPart}` },
-				]
-			: [
-					{ value: label, suffix: ` 사용자 제외 ${counts.excluded}${mixed}` },
-					{ value: `제외 ${counts.excluded}` },
-				];
-	const tone: LiveMetricTone = progress.tone === "muted" ? "dim" : progress.tone;
-	return { key: "results", icon: "icon.goal", forms, aria: progress.aria, tone, ...(action === "" ? {} : { urgent: true }) };
-}
-
-function roundChip(run: RunRecord): LiveMetricChip {
-	const turns = run.turns ?? 0;
-	const current = run.maxRounds === undefined ? turns + 1 : Math.min(turns + 1, run.maxRounds);
-	const value = run.maxRounds === undefined ? `${current}` : `${current}/${run.maxRounds}`;
+	const tone: LiveMetricTone = facts.progress.tone === "muted" ? "dim" : facts.progress.tone;
 	return {
-		key: "round",
-		icon: "icon.loop",
-		forms: [{ value, suffix: "라운드" }, { value }],
-		aria: `라운드 ${value}`,
-		tone: "accent",
+		key: "results",
+		icon: "icon.goal",
+		forms: distinct([form(value, `${kept}${excluded}${tail}`), form(value, `${kept}${excluded}`), form(value, kept)]),
+		...(state === undefined ? {} : { state }),
+		aria: `결과 ${[...facts.parts, ...(candidates === undefined ? [] : [candidates])].join(" · ")}`,
+		tone,
+		...(action === "" ? {} : { urgent: true }),
 	};
 }
 
-/** Running over total, explicit even for 0/0; the total counts every agent still in the ledger. */
-function workersChip(run: RunRecord): LiveMetricChip {
-	const agents = run.agents ?? [];
-	const running = agents.filter(agent => agent.state === "running").length;
-	const value = `${running}/${agents.length}`;
-	return {
-		key: "workers",
-		icon: "icon.agents",
-		forms: [{ value }],
-		aria: `워커 실행 중 ${value}`,
-		tone: "accent",
-	};
+/** Worker admissions Storm itself stopped or refused: each is a worker's action state, never a result's. */
+function workerChips(facts: ResultFacts): LiveMetricChip[] {
+	const chips: LiveMetricChip[] = [];
+	const stopped = facts.stormStops?.count ?? 0;
+	if (stopped > 0) {
+		chips.push({ key: "stopped", forms: [{ value: `워커 중단 ${stopped}` }], aria: `Storm이 멈춘 워커 ${stopped}`, tone: "warning", urgent: true });
+	}
+	const refused = facts.activity.refused;
+	if (refused > 0) {
+		chips.push({ key: "refused", forms: [{ value: `워커 차단 ${refused}` }], aria: `Storm이 거부한 워커 배치 ${refused}`, tone: "warning", urgent: true });
+	}
+	return chips;
 }
 
-function costChip(run: RunRecord): LiveMetricChip {
+/** Spend appears only past the approved warning line. At the hard limit every form keeps the action it takes. */
+function budgetChip(run: RunRecord): LiveMetricChip | undefined {
 	const state = spendState(run);
 	const budget = run.budget;
-	const limit = budget && Number.isFinite(budget.perRunUsd) && budget.perRunUsd > 0 ? formatUsd(budget.perRunUsd) : undefined;
-	const spent = Number.isFinite(run.costUsd) ? formatUsd(run.costUsd) : "$?";
+	if (state === undefined || budget === undefined) return undefined;
+	const limit = formatUsd(budget.perRunUsd);
+	const spent = formatUsd(run.costUsd);
 	const floor = run.spend?.lowerBound === true ? " (하한)" : "";
-	const action = state === "limit" || state === "over" ? (budget?.onExceed === "stop" ? " · 종료 중" : " · 새 배치 차단") : "";
-	const full = `${spent}${floor}${limit ? `/${limit}` : ""}`;
-	const minimal = `${money(run.costUsd, 2)}${floor}`;
-	const compact = limit ? `${minimal}/${limit}` : minimal;
-	const forms: LiveMetricForm[] = [
-		{ value: full, suffix: action },
-		{ value: compact, suffix: action },
-		{ value: minimal, suffix: action },
-		...(action === "" ? [] : [{ value: minimal }]),
-	];
-	const tone: LiveMetricTone = state === "limit" || state === "over" ? "error" : state === "warn" ? "warning" : "accent";
-	const stateText = state === undefined ? "" : `, 예산 ${LIVE_STATE_LABEL[state]}${action}`;
+	const action = state === "warn" ? "" : budget.onExceed === "stop" ? "종료 중" : "새 배치 차단";
+	const label = SPEND_LABEL[state];
 	return {
-		key: "cost",
+		key: "budget",
 		icon: "icon.cost",
-		forms,
-		aria: `비용 ${spent}${floor}${limit ? ` / 예산 ${limit}` : ""}${stateText}`,
-		tone,
-		...(state === undefined ? {} : { state, urgent: true }),
+		forms: distinct([{ value: `${spent}${floor}/${limit}` }, { value: `${money(run.costUsd, 2)}${floor}` }, { value: "" }]),
+		state: action === "" ? label : `${label} · ${action}`,
+		aria: `비용 ${spent}${floor} / 예산 ${limit}, ${action === "" ? label : `${label}, ${action}`}`,
+		tone: state === "warn" ? "warning" : "error",
+		urgent: true,
 	};
 }
 
-function timeChip(run: RunRecord, now: number): LiveMetricChip {
-	const started = Date.parse(run.startedAt);
-	const minutes = Number.isFinite(started) ? Math.max(0, Math.floor((now - started) / 60_000)) : 0;
-	const value = `${minutes}분`;
-	return {
-		key: "time",
-		icon: "icon.time",
-		forms: [{ value }],
-		aria: `경과 ${value}`,
-		tone: "dim",
-	};
+/** Workers to reach first; an urgent state without one points at its details; otherwise the lanes' full names. */
+function lookupChip(lookup: LiveLookup | undefined, urgent: boolean): LiveMetricChip | undefined {
+	if (lookup === "hub") {
+		return {
+			key: "lookup",
+			forms: [{ value: LANE_HUB_HINT }, { value: LANE_AGENTS_HINT }],
+			aria: "전체 레인 이름과 워커는 /storm agents, 워커와 대화는 /hub",
+			tone: "dim",
+		};
+	}
+	if (urgent) return { key: "lookup", forms: [{ value: STATUS_HINT }], aria: "자세한 상태는 /storm status", tone: "dim" };
+	if (lookup === "agents") return { key: "lookup", forms: [{ value: LANE_AGENTS_HINT }], aria: "전체 레인 이름은 /storm agents", tone: "dim" };
+	return undefined;
 }
 
-/** Shape the snapshot once per controller update; the same facts feed ANSI and native output. */
+/**
+ * Shape the snapshot once per controller update; the same facts feed ANSI and native output. No chip reads the clock:
+ * `_now` keeps the callers' argument order.
+ */
 export function liveMetricFacts(
 	run: RunRecord,
 	phase: RunPhase,
-	now: number,
-	options: ResultFactOptions & { hubHint?: string } = {},
+	_now: number,
+	options: ResultFactOptions & { lookup?: LiveLookup } = {},
 ): LiveMetricFacts {
 	const look = RUN_APPEARANCE[phase];
 	const facts = resultFacts(run, options);
-	const results = resultChip(facts);
-	const chips = [results, roundChip(run), workersChip(run), costChip(run), timeChip(run, now)].filter(
-		(chip): chip is LiveMetricChip => chip !== undefined,
-	);
-	if (options.hubHint !== undefined) {
-		chips.push({
-			key: "hub",
-			forms: options.hubHint === "/storm agents" ? [{ value: options.hubHint }] : [{ value: options.hubHint }, { value: "/storm agents" }],
-			aria: options.hubHint === "/storm agents" ? "전체 레인 이름은 /storm agents" : "전체 레인 이름과 워커는 /storm agents, 워커와 대화는 /hub",
-			tone: "dim",
-		});
-	}
+	const chips: LiveMetricChip[] = [resultChip(facts), ...workerChips(facts), budgetChip(run)].filter(present);
+	const lookup = lookupChip(options.lookup, chips.some(chip => chip.urgent === true));
+	if (lookup !== undefined) chips.push(lookup);
 	return {
 		phase: { label: look.label, tone: look.tone },
 		chips,
-		// The ledger key includes the displayed result label/state/count: settlement repaints even if counters are stable.
-		key: JSON.stringify([phase, facts.key, chips.map(chip => [chip.key, chip.forms, chip.tone, chip.state, chip.aria])]),
+		// Every displayed word, tone and accessible sentence: a settled ledger repaints, an invisible counter does not.
+		key: JSON.stringify([phase, chips.map(chip => [chip.key, chip.forms, chip.state ?? null, chip.tone, chip.aria])]),
 	};
 }

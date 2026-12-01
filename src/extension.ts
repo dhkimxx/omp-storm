@@ -304,21 +304,20 @@ async function integrationTarget(root: string): Promise<IntegrationTarget | unde
 
 const PLUGIN_AGENTS_DIR = fileURLToPath(new URL("../agents/", import.meta.url));
 /**
- * Words that open a flow or show usage by themselves, without a model call, so muscle memory never turns into a
- * request. Offered as completions after `/storm ` (only after the space, so `/storm` + Enter still opens the hub); read-only
- * `status` comes first in case Enter takes the top candidate. Approval and rollback have none: `/storm` opens the
- * approval screen by itself, and rollback is a menu item.
+ * The everyday words offered as completions after `/storm ` (only after the space, so `/storm` + Enter still opens
+ * the hub): read-only `status` first in case Enter takes the top candidate, then this session's own report and
+ * switches. The list only suggests and never parses: `models`, `setup`, `reset`, `adjust` and `reconcile` stay exact
+ * commands in the handler, typed in full or reached from the hub, so an old word never becomes a request. Approval
+ * and rollback have none: `/storm` opens the approval screen by itself, and rollback is a menu item.
  */
 const SHORTCUTS = [
 	{ value: "status", label: "status", description: "현황만 보기(메뉴 없음)" },
-	{ value: "models", label: "models", description: "모델 점검" },
 	{ value: "agents", label: "agents", description: "워커 목록(레인, 허브에서 보이는 이름)" },
 	{ value: "auto", label: "auto", description: "자동 위임 켜기/끄기(이 세션)" },
 	{ value: "view", label: "view", description: "레인 뷰 켜기/끄기(이 세션)" },
-	{ value: "setup", label: "setup", description: "팀 다시 설정" },
-	{ value: "reset", label: "reset", description: "Storm 설정과 기록 초기화" },
 ] as const;
-const SHORTCUT_NAMES: readonly string[] = SHORTCUTS.map(shortcut => shortcut.value);
+/** How long the hub waits on the journal for its recovery guide; a slower or failed read is no guide, never an error. */
+const RECOVERY_GUIDE_READ_MS = 2_000;
 /** A2-2: the user's turn ended (or was replaced) while this call waited; nothing of it may be committed. */
 const INTEGRATION_TOOL_UNAVAILABLE = "이 세션에는 격리 통합 런타임이 연결되어 있지 않습니다. 후보와 통합 기록을 읽거나 쓸 수 없습니다.";
 const INTEGRATION_TOOL_BAD_ID = "후보 id 형식이 올바르지 않습니다. c1_ 뒤에 소문자 16진수 64자를 쓰는 정확한 id여야 합니다.";
@@ -6128,6 +6127,31 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	};
 
 	/**
+	 * Whether the hub may point this terminal at `/storm reconcile`: only when that command could act on a fence now.
+	 * It needs the bound runtime, this main session's own terminal, the conversation that opened the hub, that
+	 * session's active run with its spend still open, and a positive fence on the run's target; a clear, unreadable,
+	 * slow or historical target is no guide. It only reads; `/storm reconcile` keeps every check and the confirmation.
+	 */
+	const integrationRecoveryAvailable = async (ctx: ExtensionContext, stillOwner: () => boolean): Promise<boolean> => {
+		const owned = (): { ports: IntegrationRuntimePorts; runId: string; root: string } | undefined => {
+			if (!isLiveTui(ctx) || !stillOwner()) return undefined;
+			const ports = boundIntegrationRuntime(agentScope(ctx));
+			const run = runs.active();
+			const ledger = run === undefined ? undefined : getLedgerRun(run.runId);
+			if (ports === undefined || ledger === undefined || ledger.sessionId !== mainSessionId(ctx)) return undefined;
+			return spendFromLedger(ledger.runId)?.kind === "open" ? { ports, runId: ledger.runId, root: ledger.root } : undefined;
+		};
+		const before = owned();
+		if (before === undefined) return false;
+		// Bounded, and a rejected read is undefined: the hub's status never waits long on the journal or breaks over it.
+		const read = async () => before.ports.journal.findFence({ canonicalRoot: before.root });
+		const lookup = await withinDeadline(read(), RECOVERY_GUIDE_READ_MS);
+		// The read may have outlived the conversation, the run or the runtime binding that asked for it.
+		const after = owned();
+		return lookup?.kind === "fenced" && after !== undefined && after.ports === before.ports && after.runId === before.runId && after.root === before.root;
+	};
+
+	/**
 	 * A closeout action is chosen by the user typing its number, not by a model tool. Only direct interactive text
 	 * from this main session's terminal UI can reach it; the runtime accepts an exact number once, while one
 	 * just-finished run still offers it, and invalidates the offer on any other real input. Another host's input never
@@ -6302,6 +6326,15 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				return startUserRun(ctx, spec);
 			};
 			const input = args.trim();
+			/**
+			 * The one door of a direct result adjustment from this command, shared by the exact `/storm adjust` and the
+			 * hub's adjustment pick: only this main session's own terminal may steer, and a dialog that outlived its
+			 * conversation steers nothing. The controller re-checks run ownership either way.
+			 */
+			const adjustRefusal = (): string | undefined => {
+				if (!isLiveTui(ctx)) return "실행 조정은 이 세션의 터미널 상호작용에서만 적용됩니다. RPC·출력 모드나 워커 세션에서는 바꾸지 않습니다.";
+				return stillOwner() ? undefined : "대화가 바뀌어 이전 세션의 실행을 조정하지 않았습니다. 새 대화에서 현재 실행 상태를 확인하세요.";
+			};
 			try {
 				// The human fallback is exact and native. It is not offered by the model tool and carries no text grammar;
 				// a terminal-only main session is the only caller, and the controller re-checks run ownership.
@@ -6311,23 +6344,24 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 						ui.notify("사용법: /storm adjust exclude <결과 id> | /storm adjust retry <결과 id>", "warning");
 						return;
 					}
-					if (ctx.mode !== "tui" || !ctx.hasUI || ctx.agent.kind !== "main") {
-						ui.notify("실행 조정은 이 세션의 터미널 상호작용에서만 적용됩니다. RPC·출력 모드나 워커 세션에서는 바꾸지 않습니다.", "warning");
-						return;
-					}
-					if (!stillOwner()) {
-						ui.notify("대화가 바뀌어 이전 세션의 실행을 조정하지 않았습니다. 새 대화에서 현재 실행 상태를 확인하세요.", "warning");
+					const refused = adjustRefusal();
+					if (refused !== undefined) {
+						ui.notify(refused, "warning");
 						return;
 					}
 					const outcome = await runs.adjust(ctx, { kind: request.kind, target: request.id, exact: true, source: "command" });
 					ui.notify(outcome.ok ? outcome.text : `Storm 실행 조정을 적용하지 않았습니다: ${outcome.reason}`, outcome.ok ? "info" : "warning");
 					return;
 				}
-				const env = flowEnv(ctx, startRun);
-				/** `/storm view`: this session's lane view on or off; a live run changes its picture at once. */
+				const base = flowEnv(ctx, startRun);
+				/** `/storm view` and the hub's lane view row: this session's lane view on or off; a live run changes its picture at once. */
 				const toggleLaneView = (): void => {
 					if (!isLiveTui(ctx)) {
 						ui.notify("레인 뷰는 터미널 화면에서만 쓸 수 있어 아무것도 바꾸지 않습니다.", "warning");
+						return;
+					}
+					if (!stillOwner()) {
+						ui.notify("대화가 바뀌어 이전 세션의 레인 뷰를 바꾸지 않았습니다.", "warning");
 						return;
 					}
 					const nowOn = laneViewOff.delete(sessionId);
@@ -6336,6 +6370,25 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 					if (run) showRunStatus(ctx, run, runs.phase());
 					ui.notify(nowOn ? "레인 뷰를 켰습니다. 이 OMP 세션에서만 적용됩니다." : "레인 뷰를 껐습니다. 한 줄 현황으로 돌아갑니다. 이 OMP 세션에서만 적용됩니다.");
 				};
+				/**
+				 * Only this main session's own terminal hands the hub its live actions, each the very adapter its direct
+				 * command uses; RPC, print and the model's tool get none of them, so no guide promises what cannot act there.
+				 */
+				const env: FlowEnv = isLiveTui(ctx)
+					? {
+							...base,
+							laneView: { enabled: () => !laneViewOff.has(sessionId), toggle: toggleLaneView },
+							resultAdjustment: {
+								menu: () => (adjustRefusal() === undefined ? runs.adjustmentMenu(ctx) : undefined),
+								apply: async (offered, choice) => {
+									const refused = adjustRefusal();
+									if (refused !== undefined) return { ok: false, reason: refused };
+									return runs.applyAdjustmentChoice(ctx, offered, choice);
+								},
+							},
+							integrationRecoveryAvailable: () => integrationRecoveryAvailable(ctx, stillOwner),
+						}
+					: base;
 				/** Bare /storm: the hub, or just the status where no dialog can be answered. */
 				const menu = async (): Promise<void> => {
 					if (!ctx.hasUI) await statusFlow(env, ui);
@@ -6348,7 +6401,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				else if (input === "auto") await autoDelegationFlow(env, ui);
 				else if (input === "view") toggleLaneView();
 				else if (input === "reconcile" || input.startsWith("reconcile ")) await reconcileFlow(ctx, ui, input.slice("reconcile".length));
-				else if (SHORTCUT_NAMES.includes(input)) {
+				else if (input === "setup" || input === "reset") {
 					if (!ctx.hasUI) ui.notify("승인 창을 띄울 수 없는 모드라 아무것도 바꾸지 않습니다. /storm 으로 현황은 볼 수 있습니다.", "warning");
 					else if (input === "setup") await setupFlow(env, ui);
 					else if (await resetFlow(env, ui)) {

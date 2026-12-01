@@ -21,8 +21,8 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { signal } from "../src/tui/kit.ts";
 import { RUN_APPEARANCE, STORM_MARK, type RunPhase } from "../src/view/appearance.ts";
 import * as frameModule from "../src/view/lane/frame.ts";
-import { LANE_HUB_HINT, LANE_MIN_ROWS, laneHeight, LIVE_WIDGET_KEY, LiveStatus, liveWidgetRows } from "../src/view/live.ts";
-import { liveMetricFacts } from "../src/view/live-metrics.ts";
+import { LANE_MIN_ROWS, laneHeight, LIVE_WIDGET_KEY, LiveStatus, liveWidgetRows } from "../src/view/live.ts";
+import { LANE_HUB_HINT, liveMetricFacts } from "../src/view/live-metrics.ts";
 import { NO_DECLARED_RESULTS } from "../src/runtime/result-facts.ts";
 import type { RunRecord, RunResult } from "../src/types.ts";
 import { agentEntry, runRecord, spawnRecord } from "./fixtures.ts";
@@ -39,9 +39,26 @@ const RUN: RunRecord = runRecord({
 	budget: { perRunUsd: 5, onExceed: "block-spawns" },
 	agents: [agentEntry({ id: "Impl", state: "running" }), agentEntry({ id: "Rev", state: "idle" })],
 });
-const COUNTERS = "↻ 1/4라운드 · 👥 1/2 · 💲 $0.1200/$5.00 · ⏱ 3분";
 const ASCII_MARK = "~ STORM";
-const ASCII_COUNTERS = "loop 1/4라운드 - AG 1/2 - $0.1200/$5.00 - t: 3분";
+const WARN_BUDGET = { perRunUsd: 5, warnAtUsd: 4, onExceed: "block-spawns" as const };
+/** Spend at its approved warning line, and nothing else to act on. */
+const WARNED: RunRecord = { ...RUN, costUsd: 4, budget: WARN_BUDGET };
+const WARN_METRICS = "› 💲 $4.00/$5.00 예산 경고 · /storm status";
+const ASCII_WARN_METRICS = "> $4.00/$5.00 예산 경고 - /storm status";
+/**
+ * Four alerts at once and no lane to reach: a blocked declared result, a worker Storm stopped, a refused placement and
+ * spend over its hard limit. The routine round, worker and elapsed counts of `RUN` are still there, undrawn.
+ */
+const ALERT: RunRecord = {
+	...RUN,
+	costUsd: 5.5,
+	budget: WARN_BUDGET,
+	results: [{ id: "docs", lane: "docs", state: "pending", remedy: "blocked" }],
+	spawns: [
+		spawnRecord({ spawnKey: "Impl", lane: "api", stop: { attempt: "a1", reason: "pooled-thread", at: NOW } }),
+		spawnRecord({ spawnKey: "Late", lane: "docs", outcome: "blocked" }),
+	],
+};
 
 /** What the factory returned: a rows object in a terminal host, a node tree in a native one. */
 type Widget = { render(width: number): readonly string[]; dispose?(): void };
@@ -171,6 +188,12 @@ function metricChips(row: NodeView): NodeView[] {
 	return row.kids.filter(node => node.role?.startsWith("omp.storm.live.") === true);
 }
 
+/** The chip nodes of a wide native drawing: its metrics row, when it has one. */
+function nativeChips(drawn: NodeView): NodeView[] {
+	const metrics = drawn.kids[1];
+	return metrics === undefined ? [] : metricChips(metrics);
+}
+
 /**
  * The widget a native host draws for `host`, at `columns`: the tree under the slot's root. A wide host has a header
  * row (label, spacer, "[", field, "]") and a metrics row; a narrow one a single compact text node.
@@ -249,7 +272,7 @@ afterEach(() => {
 });
 
 describe("the live run widget", () => {
-	test("whole metric chips fit at 60, while narrow hosts keep the phase and then phase counters", () => {
+	test("a run with nothing to act on draws its phase and radar alone: round, workers, time and calm spend are not drawn", () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
@@ -259,92 +282,97 @@ describe("the live run widget", () => {
 		const header = liveHeader("working");
 		for (const width of [120, 80, 60, 52]) {
 			const rows = component.render(width);
-			const [title, metrics] = plain(rows);
-			expect(rows).toHaveLength(2);
-			expect(rows.every(line => visibleWidth(line) <= width)).toBe(true);
-			expect(title).toStartWith(header);
-			expect(title).toMatch(radar);
-			expect(metrics).toBe(`› ${COUNTERS}`);
+			// No chip, so no metrics row: never a blank row under the radar.
+			expect(rows).toHaveLength(1);
+			expect(visibleWidth(rows[0]!)).toBeLessThanOrEqual(width);
+			expect(plain(rows)[0]).toStartWith(header);
+			expect(plain(rows)[0]).toMatch(radar);
+			// The radar's own clock and nothing else: no wake for an elapsed minute.
+			expect(vi.getTimerCount()).toBe(1);
 		}
-		// 49 cells of whole chips, including emoji widths, fit inside the 60-cell acceptance width.
-		expect(visibleWidth(component.render(60)[1]!)).toBe(49);
-
-		const narrow: Array<[number, string]> = [
-			// Elapsed is dropped before the Storm mark or a counter; at 51 the mark keeps the compact cost.
-			[51, `${header} · ↻ 1/4라운드 · 👥 1/2 · 💲 $0.12`],
-			[45, `${header} · ↻ 1/4 · 👥 1/2 · 💲 $0.12`],
-			[40, `${header} · ↻ 1/4라운드 · 👥 1/2`],
-			[39, `${header} · ↻ 1/4 · 👥 1/2`],
-			[30, "진행 중 · ↻ 1/4라운드 · 👥 1/2"],
-			[25, "진행 중 · ↻ 1/4 · 👥 1/2"],
-			[24, "진행 중 · ↻ 1/4 · 👥 1/2"],
-			[21, "진행 중 · ↻ 1/4라운드"],
-			[20, "진행 중 · ↻ 1/4"],
-			[17, "진행 중 · ↻ 1/4"],
-			[14, "진행 중"],
-			[8, "진행 중"],
-		];
+		const narrow: Array<[number, string]> = [[51, header], [30, header], [17, header], [16, "진행 중"], [7, "진행 중"]];
 		for (const [width, expected] of narrow) {
 			const rows = component.render(width);
-			expect(rows).toHaveLength(1);
-			expect(plain(rows)[0]).toBe(expected);
+			expect(plain(rows)).toEqual([expected]);
 			expect(visibleWidth(rows[0]!)).toBeLessThanOrEqual(width);
-			expect(plain(rows)[0]).not.toMatch(radar);
-			expect(vi.getTimerCount()).toBe(1); // The minute boundary, not an animation.
+			expect(vi.getTimerCount()).toBe(0);
 		}
-		// Below the phase word itself only the phase may truncate; no chip or separator is ever clipped.
+		// Below the phase word itself only the phase may truncate.
 		const clipped = component.render(6);
-		expect(clipped).toHaveLength(1);
-		expect(plain(clipped)[0]).toBe("진행 …");
+		expect(plain(clipped)).toEqual(["진행 …"]);
 		expect(visibleWidth(clipped[0]!)).toBeLessThanOrEqual(6);
 		expect(component.render(0)).toEqual([]);
 		expect(vi.getTimerCount()).toBe(0);
+		// Round 1/4, workers 1/2, $0.12 of $5.00 and three minutes are the status report's, at every width.
+		for (const width of [200, 120, 60, 30]) {
+			expect(plain(component.render(width)).join("\n")).not.toMatch(/↻|👥|⏱|💲|라운드|1\/4|1\/2|\$|분/u);
+		}
 
-		// Waiting and stopping are not displaced by counters when the width cannot hold both.
+		// Waiting and stopping are not displaced when the width cannot hold more.
 		for (const phase of ["waiting-user", "stopping"] as const) {
 			live.show(host.ctx, RUN, phase);
 			expect(plain(component.render(12))[0]).toBe(RUN_APPEARANCE[phase].label);
 			expect(plain(component.render(8))[0]).toEndWith("…");
 			expect(plain(component.render(6))[0]).toEndWith("…");
 		}
-
 		const radarOf = (phase: RunPhase): string => {
 			live.show(host.ctx, RUN, phase);
 			return plain(component.render(120))[0]!.match(radar)![0];
 		};
 		expect(new Set([radarOf("working"), radarOf("waiting-user"), radarOf("stopping")]).size).toBe(3);
-
-		// The running/total pair is explicit even when the ledger has no agents left.
-		live.show(host.ctx, { ...RUN, agents: [] });
-		expect(plain(component.render(60))[1]).toBe("› ↻ 1/4라운드 · 👥 0/0 · 💲 $0.1200/$5.00 · ⏱ 3분");
 		live.clear();
 	});
 
-	test("an uncapped run shows the round without a maximum, at 60 cells and in the native chips", () => {
+	test("spend shows only past an approved line, in words that hold without colour; the hard limit says what Storm does", () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
-		const { maxRounds: _capped, ...open } = RUN;
-		live.show(host.ctx, { ...open, turns: 2 });
-		const component = host.widgets.get(LIVE_WIDGET_KEY)!;
-		const rows = component.render(60);
-		expect(rows.every(line => visibleWidth(line) <= 60)).toBe(true);
-		expect(plain(rows)[1]).toBe("› ↻ 3라운드 · 👥 1/2 · 💲 $0.1200/$5.00 · ⏱ 3분");
+		const unbudgeted: RunRecord = { ...RUN, costUsd: 99 };
+		delete unbudgeted.budget;
+		const component = () => host.widgets.get(LIVE_WIDGET_KEY)!;
+		live.show(host.ctx, { ...RUN, costUsd: 3.5, budget: WARN_BUDGET });
+		expect(component().render(120)).toHaveLength(1);
+		live.show(host.ctx, WARNED);
+		expect(plain(component().render(120))[1]).toBe(WARN_METRICS);
+		live.show(host.ctx, { ...RUN, costUsd: 5, budget: WARN_BUDGET });
+		expect(plain(component().render(120))[1]).toBe("› 💲 $5.00/$5.00 예산 한도 도달 · 새 배치 차단 · /storm status");
+		live.show(host.ctx, { ...RUN, costUsd: 5.5, budget: { ...WARN_BUDGET, onExceed: "stop" } }, "stopping");
+		expect(plain(component().render(120))[1]).toBe("› 💲 $5.50/$5.00 예산 초과 · 종료 중 · /storm status");
+		// No approved budget means no warning or limit policy to apply, even at a large spend.
+		live.show(host.ctx, unbudgeted);
+		expect(component().render(120)).toHaveLength(1);
 		live.clear();
-		const native = nativeShow({ ...open, turns: 2 });
-		const metrics = nativeDrawn(native.host).kids[1]!;
-		expect(metricChips(metrics).map(chip => chip.aria)[0]).toBe("라운드 3");
+
+		// The same thresholds in the native chips, drawn by a native host: the tone follows the words.
+		const native = nativeShow({ ...RUN, costUsd: 3.5, budget: WARN_BUDGET });
+		const budgetChip = () => nativeChips(nativeDrawn(native.host)).find(chip => chip.role === "omp.storm.live.budget");
+		expect(budgetChip()).toBeUndefined();
+		expect(nativeDrawn(native.host).kids).toHaveLength(1);
+
+		native.live.show(native.host.ctx, WARNED);
+		expect(nodeText(budgetChip()!)).toBe("💲 $4.00/$5.00 예산 경고");
+		expect(styles(budgetChip()!)).toContain("warning strong");
+		expect(styles(budgetChip()!)).toContain("warning");
+		expect(budgetChip()!.aria).toBe("비용 $4.00 / 예산 $5.00, 예산 경고");
+
+		native.live.show(native.host.ctx, { ...RUN, costUsd: 5.5, budget: WARN_BUDGET });
+		expect(styles(budgetChip()!)).toContain("error strong");
+		expect(styles(budgetChip()!)).toContain("error");
+		expect(budgetChip()!.aria).toBe("비용 $5.50 / 예산 $5.00, 예산 초과, 새 배치 차단");
+
+		native.live.show(native.host.ctx, unbudgeted);
+		expect(budgetChip()).toBeUndefined();
 	});
 
-	test("a still phase stops the animation clock immediately without losing the semantic clock", () => {
+	test("a still phase stops the radar's clock at once; nothing else keeps time", () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
-		live.show(host.ctx, RUN);
+		live.show(host.ctx, WARNED);
 		const component = host.widgets.get(LIVE_WIDGET_KEY)!;
 		expect(vi.getTimerCount()).toBe(0);
 		const first = component.render(120);
-		expect(vi.getTimerCount()).toBe(2);
+		expect(vi.getTimerCount()).toBe(1);
 		const ticking = host.requestCount();
 		vi.advanceTimersByTime(100);
 		const next = component.render(120);
@@ -354,23 +382,23 @@ describe("the live run widget", () => {
 		expect(next[1]).toBe(first[1]);
 
 		for (const phase of ["waiting-user", "between-rounds", "stopping"] as const) {
-			live.show(host.ctx, RUN, phase);
-			expect(vi.getTimerCount()).toBe(1);
+			live.show(host.ctx, WARNED, phase);
+			expect(vi.getTimerCount()).toBe(0);
 			const requests = host.requestCount();
-			vi.advanceTimersByTime(1_000);
+			vi.advanceTimersByTime(60_000);
 			expect(host.requestCount()).toBe(requests);
 			const [title, metrics] = plain(component.render(120));
 			expect(title).toStartWith(liveHeader(phase));
 			expect(title).toMatch(radar);
-			expect(metrics).toBe(`› ${COUNTERS}`);
-			expect(vi.getTimerCount()).toBe(1);
+			expect(metrics).toBe(WARN_METRICS);
+			expect(vi.getTimerCount()).toBe(0);
 		}
 
 		// Resume an active phase: one interval, not one more per pause.
-		live.show(host.ctx, RUN, "verifying");
-		expect(vi.getTimerCount()).toBe(2);
-		live.show(host.ctx, RUN, "verifying");
-		expect(vi.getTimerCount()).toBe(2);
+		live.show(host.ctx, WARNED, "verifying");
+		expect(vi.getTimerCount()).toBe(1);
+		live.show(host.ctx, WARNED, "verifying");
+		expect(vi.getTimerCount()).toBe(1);
 		const resumed = host.requestCount();
 		vi.advanceTimersByTime(100);
 		expect(host.requestCount()).toBeGreaterThan(resumed);
@@ -383,71 +411,128 @@ describe("the live run widget", () => {
 		expect(host.statuses).toEqual([undefined]);
 	});
 
-	test("native metrics carry whole labels and aria; a narrow host gets one compact line", () => {
+	test("simultaneous alerts: one row under the radar while they fit, then two compact rows that keep them, never a clipped chip", () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
-		live.show(host.ctx, RUN);
-		live.clear();
-		const native = nativeShow(RUN);
-		const metrics = nativeDrawn(native.host).kids[1]!;
-		const chips = metricChips(metrics);
-		expect(chips.map(nodeText)).toEqual(["↻ 1/4라운드", "👥 1/2", "💲 $0.1200/$5.00", "⏱ 3분"]);
-		expect(chips.map(chip => chip.aria)).toEqual([
-			"라운드 1/4",
-			"워커 실행 중 1/2",
-			"비용 $0.1200 / 예산 $5.00",
-			"경과 3분",
+		live.show(host.ctx, ALERT);
+		const component = host.widgets.get(LIVE_WIDGET_KEY)!;
+		const at = (width: number): string[] => plain(component.render(width));
+		// Roomy: every alert and the lookup under the radar; the amount shortens before anything drops.
+		expect(at(120)[0]).toMatch(radar);
+		expect(at(120)[1]).toBe("› 🎯 이행 0/1 차단 1 · 워커 중단 1 · 워커 차단 1 · 💲 $5.50/$5.00 예산 초과 · 새 배치 차단 · /storm status");
+		expect(at(100)[1]).toBe("› 🎯 이행 0/1 차단 1 · 워커 중단 1 · 워커 차단 1 · 💲 $5.50 예산 초과 · 새 배치 차단 · /storm status");
+		expect(vi.getTimerCount()).toBe(1);
+		// One row under a radar would drop an alert or the lookup: two compact rows keep them, and the radar gives way.
+		expect(at(80)).toEqual([
+			"≋ STORM · 진행 중 · 🎯 이행 0/1 차단 1 · 워커 중단 1 · 워커 차단 1",
+			"› 💲 $5.50/$5.00 예산 초과 · 새 배치 차단 · /storm status",
 		]);
-		expect(flatText(metrics)).toBe(`› ${COUNTERS}`);
+		expect(vi.getTimerCount()).toBe(0);
+		const sixty = at(60);
+		expect(sixty).toEqual(["≋ STORM · 진행 중 · 🎯 이행 0/1 차단 1 · 워커 중단 1", "› 워커 차단 1 · 💲 예산 초과 · 새 배치 차단 · /storm status"]);
+		expect(at(45)).toEqual(["진행 중 · 🎯 이행 0/1 차단 1 · 워커 중단 1", "› 워커 차단 1 · 💲 예산 초과 · 새 배치 차단"]);
+		// Narrower, the two rows hold the most alerts that fit whole, spend and its action first among equals.
+		expect(at(40)).toEqual(["진행 중 · 워커 중단 1 · 워커 차단 1", "› 💲 $5.50 예산 초과 · 새 배치 차단"]);
+		expect(at(30)).toEqual(["진행 중 · 🎯 이행 0/1 차단 1", "› 워커 중단 1 · 워커 차단 1"]);
+		expect(at(20)).toEqual([liveHeader("working"), "› 🎯 이행 0/1 차단 1"]);
+		expect(at(12)).toEqual(["진행 중"]);
+		for (const width of [120, 100, 89, 80, 72, 60, 52, 45, 40, 30, 20, 12]) {
+			const rows = component.render(width);
+			expect(rows.length).toBeLessThanOrEqual(2);
+			for (const row of rows) {
+				expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+				expect(Bun.stripANSI(row).trim()).not.toBe("");
+			}
+			const text = plain(rows).join("\n");
+			// From 45 columns every alert keeps its words; the hard action is never shown without the state it answers.
+			if (width >= 45) for (const word of ["이행 0/1 차단 1", "워커 중단 1", "워커 차단 1", "예산 초과 · 새 배치 차단"]) expect(text).toContain(word);
+			if (width >= 60) expect(text).toContain("/storm status");
+			if (text.includes("새 배치 차단")) expect(text).toContain("예산 초과 · 새 배치 차단");
+			expect(text).not.toMatch(/↻|👥|⏱|라운드|분/u);
+		}
+		live.clear();
 
-		const narrow = nativeDrawn(native.host, 38);
-		expect(flatText(narrow)).toBe("≋ STORM · 진행 중 · ↻ 1/4 · 👥 1/2");
-		expect(narrow.aria).toBe("≋ STORM · 진행 중: 라운드 1/4 · 워커 실행 중 1/2 · 비용 $0.1200 / 예산 $5.00 · 경과 3분");
+		// The lane view's one status row keeps the same order: worker states and spend with its action first.
+		const lane = laneSetup();
+		lane.show(ALERT);
+		expect(plain(lane.component().render(80))[0]).toBe("≋ STORM · 진행 중 · 워커 중단 1 · 워커 차단 1 · 💲 예산 초과 · 새 배치 차단");
+		expect(plain(lane.component().render(120))[0]).toBe(
+			"≋ STORM · 진행 중 · 🎯 이행 0/1 차단 1 · 워커 중단 1 · 워커 차단 1 · 💲 $5.50 예산 초과 · 새 배치 차단 · /storm status",
+		);
+		lane.live.clear();
+
+		// Native makes the same claims: chips with their own sentences under the radar, two text rows where ANSI has two.
+		const native = nativeShow(ALERT);
+		const chips = nativeChips(nativeDrawn(native.host, 100));
+		expect(chips.map(chip => chip.role)).toEqual([
+			"omp.storm.live.results",
+			"omp.storm.live.stopped",
+			"omp.storm.live.refused",
+			"omp.storm.live.budget",
+			"omp.storm.live.lookup",
+		]);
+		expect(chips.map(chip => chip.aria)).toEqual([
+			"결과 이행 0/1 · 대기 1 · 차단 1",
+			"Storm이 멈춘 워커 1",
+			"Storm이 거부한 워커 배치 1",
+			"비용 $5.50 / 예산 $5.00, 예산 초과, 새 배치 차단",
+			"자세한 상태는 /storm status",
+		]);
+		expect(flatText(nativeDrawn(native.host, 100).kids[1]!)).toBe(
+			"› 🎯 이행 0/1 차단 1 · 워커 중단 1 · 워커 차단 1 · 💲 $5.50 예산 초과 · 새 배치 차단 · /storm status",
+		);
+		const two = nativeDrawn(native.host, 60);
+		expect(two.kind).toBe("col");
+		expect(two.role).toBe("omp.storm.live");
+		expect(two.kids.map(nodeText)).toEqual(sixty);
+		expect(two.aria).toBe(`${liveHeader("working")}: ${chips.map(chip => chip.aria).join(" · ")}`);
 		native.live.clear();
 	});
 
-	test("only the approved budget thresholds tint spend; the state word carries it too", () => {
+	test("worker stops and refusals are worker action states: urgent beside a settled result, pointing at /storm status without a lane", () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
-		const budget = { perRunUsd: 5, warnAtUsd: 4, onExceed: "block-spawns" as const };
-		const unbudgeted: RunRecord = { ...RUN, costUsd: 99 };
-		delete unbudgeted.budget;
-		live.show(host.ctx, { ...RUN, costUsd: 3.5, budget });
+		const run: RunRecord = {
+			...RUN,
+			results: [{ id: "docs", lane: "docs", state: "accepted" }],
+			spawns: [
+				spawnRecord({ spawnKey: "Impl", lane: "docs", stop: { attempt: "a1", reason: "state-not-shared", at: NOW } }),
+				spawnRecord({ spawnKey: "Late", lane: "docs", outcome: "blocked" }),
+				spawnRecord({ spawnKey: "Again", lane: "docs", outcome: "blocked" }),
+			],
+		};
+		live.show(host.ctx, run);
 		const component = host.widgets.get(LIVE_WIDGET_KEY)!;
-		expect(plain(component.render(120))[1]).toBe("› ↻ 1/4라운드 · 👥 1/2 · 💲 $3.50/$5.00 · ⏱ 3분");
-		live.show(host.ctx, { ...RUN, costUsd: 4, budget });
-		expect(plain(component.render(120))[1]).toBe("› ↻ 1/4라운드 · 👥 1/2 · 💲 $4.00/$5.00 경고 · ⏱ 3분");
-		live.show(host.ctx, { ...RUN, costUsd: 5.5, budget });
-		expect(plain(component.render(120))[1]).toBe("› ↻ 1/4라운드 · 👥 1/2 · 💲 $5.50/$5.00 초과 · 새 배치 차단 · ⏱ 3분");
-		// No approved budget means no warning/overage policy to apply, even at a large spend.
-		live.show(host.ctx, unbudgeted);
-		expect(plain(component.render(120))[1]).toBe("› ↻ 1/4라운드 · 👥 1/2 · 💲 $99.00 · ⏱ 3분");
+		// The declared result is settled, so there is no `선언된 결과 없음` notice: the worker states stand on their own.
+		expect(plain(component.render(120))[1]).toBe("› 🎯 이행 1/1 · 워커 중단 1 · 워커 차단 2 · /storm status");
+		expect(plain(component.render(30))).toEqual(["진행 중 · 워커 중단 1", "› 워커 차단 2 · /storm status"]);
+		expect(plain(component.render(120)).join("\n")).not.toContain(NO_DECLARED_RESULTS);
 		live.clear();
 
-		// The same thresholds in the native chips, drawn by a native host.
-		const native = nativeShow({ ...RUN, costUsd: 3.5, budget });
-		const costChip = () =>
-			metricChips(nativeDrawn(native.host).kids[1]!).find(chip => chip.role === "omp.storm.live.cost")!;
-		expect(styles(costChip()).some(style => style.includes("warning") || style.includes("error"))).toBe(false);
+		// With lane workers to reach, the hub lookup serves instead of the status report.
+		const lane = laneSetup();
+		const base = laneRun();
+		const stop = { attempt: "a1", reason: "pooled-thread" as const, at: NOW };
+		lane.show({ ...base, spawns: base.spawns!.map(spawn => (spawn.spawnKey === "Api" ? { ...spawn, stop } : spawn)) });
+		const status = plain(lane.component().render(120))[0]!;
+		expect(status).toContain("워커 중단 1");
+		expect(status).toEndWith(LANE_HUB_HINT);
+		expect(status).not.toContain("/storm status");
+		lane.live.clear();
 
-		native.live.show(native.host.ctx, { ...RUN, costUsd: 4, budget });
-		const warned = styles(costChip());
-		expect(warned).toContain("warning strong");
-		expect(warned).toContain("warning");
-		expect(costChip().aria).toBe("비용 $4.00 / 예산 $5.00, 예산 경고");
-
-		native.live.show(native.host.ctx, { ...RUN, costUsd: 5.5, budget });
-		const over = styles(costChip());
-		expect(over).toContain("error strong");
-		expect(over).toContain("error");
-
-		native.live.show(native.host.ctx, unbudgeted);
-		expect(styles(costChip()).some(style => style.includes("warning") || style.includes("error"))).toBe(false);
+		const native = nativeShow(run);
+		expect(nativeChips(nativeDrawn(native.host)).map(chip => [chip.role, chip.aria])).toEqual([
+			["omp.storm.live.results", "결과 이행 1/1"],
+			["omp.storm.live.stopped", "Storm이 멈춘 워커 1"],
+			["omp.storm.live.refused", "Storm이 거부한 워커 배치 2"],
+			["omp.storm.live.lookup", "자세한 상태는 /storm status"],
+		]);
+		native.live.clear();
 	});
 
-	test("blocked results and a budget at its exact limit survive a long criterion", () => {
+	test("a blocked result and spend at its exact limit keep their words at every width; the criterion is never drawn", () => {
 		const host = widgetHost();
 		const live = liveForTest();
 		const result = { id: "result-id", kind: "answer" as const, criterion: "Long deployment criterion with enough words to consume the full header" };
@@ -462,17 +547,26 @@ describe("the live run widget", () => {
 		live.show(host.ctx, record, "workers");
 		const widget = host.widgets.get(LIVE_WIDGET_KEY)!;
 		for (const width of [52, 60, 89, 120]) {
-			const summary = plain(widget.render(width))[1]!;
-			for (const word of ["차단 1", "0/1", "하한", "한도 도달"]) expect(summary).toContain(word);
+			const rows = widget.render(width);
+			const summary = plain(rows).join("\n");
+			for (const word of ["이행 0/1 차단 1", "예산 한도 도달 · 새 배치 차단"]) expect(summary).toContain(word);
 			expect(summary).not.toContain("초과");
+			expect(summary).not.toContain(result.criterion);
+			expect(rows.every(row => visibleWidth(row) <= width)).toBe(true);
 		}
-		expect(plain(widget.render(120))[1]).toContain("새 배치 차단");
+		// The amount and its lower bound are detail, kept where they fit.
+		expect(plain(widget.render(120))[1]).toBe("› 🎯 이행 0/1 차단 1 · 💲 $5.00 (하한)/$5.00 예산 한도 도달 · 새 배치 차단 · /storm status");
+		expect(plain(widget.render(60))).toEqual([
+			`${liveHeader("workers")} · 🎯 이행 0/1 차단 1`,
+			"› 💲 예산 한도 도달 · 새 배치 차단 · /storm status",
+		]);
 		live.show(host.ctx, { ...record, budget: { perRunUsd: 5, onExceed: "stop" } }, "stopping");
-		expect(plain(widget.render(120))[1]).toContain("종료 중");
-		expect(plain(widget.render(120))[1]).not.toContain("새 배치 차단");
+		const stopping = plain(widget.render(120)).join("\n");
+		expect(stopping).toContain("예산 한도 도달 · 종료 중");
+		expect(stopping).not.toContain("새 배치 차단");
 	});
 
-	test("a terminal radar follows omp's motion setting without stopping the elapsed clock", async () => {
+	test("a terminal radar follows omp's motion setting; held still, nothing keeps time", async () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
@@ -480,31 +574,31 @@ describe("the live run widget", () => {
 			live.show(host.ctx, RUN);
 			const component = host.widgets.get(LIVE_WIDGET_KEY)!;
 			component.render(120);
-			expect(vi.getTimerCount()).toBe(2);
+			expect(vi.getTimerCount()).toBe(1);
 
 			setSetting(settings, "display.shimmer", "disabled");
 			await settled();
-			expect(vi.getTimerCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(0);
 			const disabled = component.render(120);
 			vi.advanceTimersByTime(500);
 			expect(component.render(120)).toEqual(disabled);
-			expect(vi.getTimerCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(0);
 
 			setSetting(settings, "display.shimmer", "classic");
 			await settled();
-			expect(vi.getTimerCount()).toBe(2);
+			expect(vi.getTimerCount()).toBe(1);
 			setSetting(settings, "tui.motion", "reduced");
 			await settled();
-			expect(vi.getTimerCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(0);
 			component.render(120);
-			expect(vi.getTimerCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(0);
 			setSetting(settings, "tui.motion", "none");
 			await settled();
-			expect(vi.getTimerCount()).toBe(1);
+			expect(vi.getTimerCount()).toBe(0);
 
 			setSetting(settings, "tui.motion", "full");
 			await settled();
-			expect(vi.getTimerCount()).toBe(2);
+			expect(vi.getTimerCount()).toBe(1);
 			live.clear();
 			expect(vi.getTimerCount()).toBe(0);
 			// The listener went with the widget: a later change starts nothing.
@@ -515,14 +609,14 @@ describe("the live run widget", () => {
 		});
 	});
 
-	test("a run that starts under reduced motion draws its radar still and runs only the semantic clock", () => {
+	test("a run that starts under reduced motion draws its radar still and runs no timer", () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
 		inMotion({ "tui.motion": "reduced" }, () => live.show(host.ctx, RUN));
 		const rows = host.widgets.get(LIVE_WIDGET_KEY)!.render(120);
 		expect(plain(rows)[0]).toMatch(radar);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(0);
 		live.clear();
 	});
 
@@ -533,29 +627,29 @@ describe("the live run widget", () => {
 			const [label, , , field] = header!.kids;
 			return { label: label!, field: field!, metrics: metrics! };
 		};
-		const native = nativeShow(RUN);
+		const native = nativeShow(WARNED);
 		const { label, field, metrics } = parts(nativeDrawn(native.host, 100));
 		expect(nodeText(label)).toBe(liveHeader("working"));
 		expect(field.kind).toBe("shimmer");
 		expect(`[${field.text}]`).toMatch(radar);
-		expect(flatText(metrics)).toBe(`› ${COUNTERS}`);
+		expect(flatText(metrics)).toBe(WARN_METRICS);
 		// The palette names theme colours the host knows.
 		expect(Object.values(field.palette ?? {}).every(key => currentTheme().has(key))).toBe(true);
-		// The host owns the animation; Storm only wakes at semantic boundaries.
-		expect(vi.getTimerCount()).toBe(1);
+		// The host owns the animation, and nothing here reads the clock: Storm keeps no timer.
+		expect(vi.getTimerCount()).toBe(0);
 		const requests = native.host.requestCount();
-		vi.advanceTimersByTime(500);
+		vi.advanceTimersByTime(60_000);
 		expect(native.host.requestCount()).toBe(requests);
 
-		expect(flatText(nativeDrawn(native.host, 38))).toBe("≋ STORM · 진행 중 · ↻ 1/4 · 👥 1/2");
+		expect(flatText(nativeDrawn(native.host, 38))).toBe("진행 중 · 💲 예산 경고 · /storm status");
 		expect(nativeDrawn(native.host, 38).kind).toBe("text");
 
 		// A still phase keeps the track as plain toned text.
-		native.live.show(native.host.ctx, RUN, "waiting-user");
+		native.live.show(native.host.ctx, WARNED, "waiting-user");
 		const waiting = parts(nativeDrawn(native.host, 100));
 		expect(waiting.field.kind).toBe("text");
 		expect(waiting.label.spans.map(part => part.s)).toEqual(["accent", "dim", "warning"]);
-		native.live.show(native.host.ctx, RUN, "working");
+		native.live.show(native.host.ctx, WARNED, "working");
 		expect(parts(nativeDrawn(native.host, 100)).field.kind).toBe("shimmer");
 		native.live.clear();
 		expect(native.host.nodes.size).toBe(0);
@@ -585,31 +679,31 @@ describe("the live run widget", () => {
 		setNativeRenderingForTest(false);
 		const host = widgetHost();
 		const live = liveForTest();
-		live.show(host.ctx, RUN);
+		live.show(host.ctx, WARNED);
 		host.widgets.get(LIVE_WIDGET_KEY)!.render(120);
-		expect(vi.getTimerCount()).toBe(2);
+		expect(vi.getTimerCount()).toBe(1);
 		expect(host.nodes.size).toBe(0);
 
-		// The process turns native: the next show installs the node tree, without a Storm animation timer.
+		// The process turns native: the next show installs the node tree, without a Storm timer.
 		setNativeRenderingForTest(true);
-		live.show(host.ctx, RUN);
+		live.show(host.ctx, WARNED);
 		expect(host.installs).toHaveLength(2);
 		expect(host.nodes.size).toBe(1);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(0);
 		expect(nativeDrawn(host, 100).kids).toHaveLength(2);
 		expect(nativeDrawn(host, 40).kind).toBe("text");
 		expect(nativeDrawn(host, 100).kind).toBe("col");
 		expect(flatText(nativeDrawn(host, 100))).toContain("≋ STORM");
 		useAscii();
 		expect(flatText(nativeDrawn(host, 100))).toContain(ASCII_MARK);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(0);
 
 		// And back to the terminal: rows again, the timer returns with the first render.
 		setNativeRenderingForTest(false);
-		live.show(host.ctx, RUN);
+		live.show(host.ctx, WARNED);
 		expect(host.installs).toHaveLength(3);
 		host.widgets.get(LIVE_WIDGET_KEY)!.render(120);
-		expect(vi.getTimerCount()).toBe(2);
+		expect(vi.getTimerCount()).toBe(1);
 		live.clear();
 	});
 
@@ -618,19 +712,18 @@ describe("the live run widget", () => {
 		expect(currentTheme().symbols.preset).toBe("ascii");
 		const host = widgetHost();
 		const live = liveForTest();
-		live.show(host.ctx, RUN);
+		live.show(host.ctx, WARNED);
 		const component = host.widgets.get(LIVE_WIDGET_KEY)!;
 		const rows = component.render(60);
 		expect(rows).toHaveLength(2);
 		expect(plain(rows)[0]).toStartWith(`${ASCII_MARK} - 진행 중`);
-		expect(plain(rows)[1]).toBe(`> ${ASCII_COUNTERS}`);
-		expect(plain(rows)[1]).not.toContain("$ $");
-		expect(visibleWidth(rows[1]!)).toBe(50);
+		expect(plain(rows)[1]).toBe(ASCII_WARN_METRICS);
+		expect(visibleWidth(rows[1]!)).toBe(39);
 		expect(rows.every(row => visibleWidth(row) <= 60)).toBe(true);
-		expect(plain(rows).join("\n")).not.toMatch(/[\u2801-\u28ff≋↻👥💲⏱›·…]/);
+		expect(plain(rows).join("\n")).not.toMatch(/[\u2801-\u28ff≋↻👥💲⏱›·…→]/u);
 
 		const fieldOf = (phase: RunPhase): string => {
-			live.show(host.ctx, RUN, phase);
+			live.show(host.ctx, WARNED, phase);
 			const title = plain(component.render(60))[0]!;
 			return title.slice(title.lastIndexOf("[") + 1, -1);
 		};
@@ -643,29 +736,33 @@ describe("the live run widget", () => {
 		expect(new Set([working, waiting, stopping]).size).toBe(3);
 
 		live.clear();
-		const nativeAscii = nativeShow(RUN);
+		const nativeAscii = nativeShow(WARNED);
 		const drawn = nativeDrawn(nativeAscii.host, 100);
 		const [headerRow, metrics] = drawn.kids;
 		expect(nodeText(headerRow!.kids[0]!)).toStartWith(`${ASCII_MARK} - `);
 		expect(`[${headerRow!.kids[3]!.text}]`).toMatch(/^\[[ -~]{18}\]$/);
-		expect(flatText(metrics!)).toBe(`> ${ASCII_COUNTERS}`);
-		const asciiCost = metricChips(metrics!).find(chip => chip.role === "omp.storm.live.cost")!;
-		expect(nodeText(asciiCost)).toBe("$0.1200/$5.00");
-		expect(asciiCost.aria).toBe("비용 $0.1200 / 예산 $5.00");
-		expect(flatText(nativeDrawn(nativeAscii.host, 38))).toBe(`${ASCII_MARK} - 진행 중 - loop 1/4 - AG 1/2`);
+		expect(flatText(metrics!)).toBe(ASCII_WARN_METRICS);
+		const asciiBudget = metricChips(metrics!).find(chip => chip.role === "omp.storm.live.budget")!;
+		expect(nodeText(asciiBudget)).toBe("$4.00/$5.00 예산 경고");
+		expect(asciiBudget.aria).toBe("비용 $4.00 / 예산 $5.00, 예산 경고");
+		expect(flatText(nativeDrawn(nativeAscii.host, 38))).toBe("진행 중 - 예산 경고 - /storm status");
 	});
 
-	test("ASCII width pressure keeps cost plus limit intact and drops elapsed first", () => {
+	test("ASCII keeps every alert's words and the budget's action, with no non-ASCII chrome inside a chip", () => {
 		useAscii();
 		const host = widgetHost();
 		const live = liveForTest();
-		live.show(host.ctx, { ...RUN, costUsd: 4, budget: { perRunUsd: 5, warnAtUsd: 4, onExceed: "block-spawns" } });
+		live.show(host.ctx, ALERT);
 		const component = host.widgets.get(LIVE_WIDGET_KEY)!;
-		const rows = component.render(52);
-		expect(plain(rows)[1]).toBe("> loop 1/4라운드 - AG 1/2 - $4.00/$5.00 경고");
-		expect(plain(rows)[1]).not.toContain("t:");
-		expect(plain(rows)[1]).not.toContain("$ $");
-		expect(visibleWidth(rows[1]!)).toBeLessThanOrEqual(52);
+		expect(plain(component.render(120))[1]).toBe("> 이행 0/1 차단 1 - 워커 중단 1 - 워커 차단 1 - $5.50/$5.00 예산 초과 - 새 배치 차단 - /storm status");
+		for (const width of [120, 80, 60, 52]) {
+			const rows = component.render(width);
+			const text = plain(rows).join("\n");
+			expect(rows.every(row => visibleWidth(row) <= width)).toBe(true);
+			expect(text).not.toMatch(/[\u2801-\u28ff≋↻👥💲⏱›·…→🎯]/u);
+			expect(text).not.toContain("$ $");
+			for (const word of ["이행 0/1 차단 1", "워커 중단 1", "워커 차단 1", "예산 초과 - 새 배치 차단"]) expect(text).toContain(word);
+		}
 		live.clear();
 	});
 
@@ -673,42 +770,41 @@ describe("the live run widget", () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
-		live.show(host.ctx, RUN);
+		live.show(host.ctx, WARNED);
 		const component = host.widgets.get(LIVE_WIDGET_KEY)!;
-		expect(plain(component.render(60))[1]).toBe(`› ${COUNTERS}`);
+		expect(plain(component.render(60))[1]).toBe(WARN_METRICS);
 
 		useAscii();
-		expect(plain(component.render(60))[1]).toBe(`> ${ASCII_COUNTERS}`);
+		expect(plain(component.render(60))[1]).toBe(ASCII_WARN_METRICS);
 		expect(plain(component.render(60))[0]).toStartWith(`${ASCII_MARK} - 진행 중`);
 		useDefaultTheme();
-		expect(plain(component.render(60))[1]).toBe(`› ${COUNTERS}`);
+		expect(plain(component.render(60))[1]).toBe(WARN_METRICS);
 		live.clear();
 	});
 
-	test("a live update reuses the component and redraws the new phase, round and spend", () => {
+	test("a live update reuses the component and redraws the new phase and the spend that crossed its line", () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
 		live.show(host.ctx, RUN);
 		const component = host.widgets.get(LIVE_WIDGET_KEY)!;
-		component.render(120);
+		expect(component.render(120)).toHaveLength(1);
 		const installs = host.installs.length;
-		expect(vi.getTimerCount()).toBe(2);
+		expect(vi.getTimerCount()).toBe(1);
 
-		const next = { ...RUN, turns: 1, costUsd: 0.2 };
+		const next: RunRecord = { ...RUN, turns: 1, costUsd: 4.2, budget: WARN_BUDGET };
 		expect(live.show(host.ctx, next, "verifying")).toBe(true);
 		expect(host.installs).toHaveLength(installs);
-		expect(vi.getTimerCount()).toBe(2);
+		expect(vi.getTimerCount()).toBe(1);
 		const [heading, metrics] = plain(component.render(220));
 		expect(heading).toStartWith(liveHeader("verifying"));
-		expect(metrics).toContain("2/4라운드");
-		expect(metrics).toContain("$0.2000/$5.00");
+		expect(metrics).toBe("› 💲 $4.20/$5.00 예산 경고 · /storm status");
 		expect(host.statuses).toEqual([undefined]);
 
 		live.clear();
 	});
 
-	test("result progress leads worker chips and repaints when only the ledger changes", () => {
+	test("result progress states its own words, and repaints when only the ledger changes", () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
@@ -733,23 +829,11 @@ describe("the live run widget", () => {
 		};
 		live.show(host.ctx, run);
 		const component = host.widgets.get(LIVE_WIDGET_KEY)!;
-		for (const width of [200, 120]) {
-			const row = plain(component.render(width))[1]!;
-			expect(row).toContain("API 검증");
-			expect(row).toContain("미충족");
-			expect(row.indexOf("API 검증")).toBeLessThan(row.indexOf("↻"));
-			expect(visibleWidth(component.render(width)[1]!)).toBeLessThanOrEqual(width);
-		}
-		const compact = plain(component.render(60))[1]!;
-		expect(compact).toContain("미충족");
-		if (compact.includes("↻")) expect(compact.indexOf("미충족")).toBeLessThan(compact.indexOf("↻"));
-		expect(visibleWidth(component.render(60)[1]!)).toBeLessThanOrEqual(60);
-		const metrics = plain(component.render(200))[1]!;
-		expect(metrics).toStartWith("› 🎯 API 검증 미충족 · 이행 1/2");
-		const narrow = plain(component.render(30))[0]!;
-		expect(narrow).toContain("미충족");
-		expect(visibleWidth(component.render(30)[0]!)).toBeLessThanOrEqual(30);
-
+		// Unmet is urgent and the lane has no worker to reach: the lookup is the status report.
+		for (const width of [200, 120, 60]) expect(plain(component.render(width))[1]).toBe("› 🎯 이행 1/2 미충족 · /storm status");
+		// Narrow: the result and its lookup take two rows rather than lose the way to the details.
+		expect(plain(component.render(30))).toEqual(["진행 중 · 🎯 이행 1/2 미충족", "› /storm status"]);
+		for (const width of [200, 30]) expect(plain(component.render(width)).join("\n")).not.toContain("API 검증");
 
 		// The counters stay identical; only the ledger settles. The key must still repaint the widget.
 		const requests = host.requestCount();
@@ -761,24 +845,21 @@ describe("the live run widget", () => {
 			],
 		});
 		expect(host.requestCount()).toBeGreaterThan(requests);
-		expect(plain(component.render(200))[1]).toContain("API 검증 이행 2/2");
-		expect(plain(component.render(200))[1]).not.toContain("미충족");
+		expect(plain(component.render(200))[1]).toBe("› 🎯 이행 2/2 · /storm agents");
 		live.clear();
 
 		const native = nativeShow(run);
-		const nativeChips = metricChips(nativeDrawn(native.host).kids[1]!);
-		expect(nativeChips[0]!.role).toBe("omp.storm.live.results");
-		expect(nativeChips[0]!.aria).toBe("결과 API 검증 (api) · 이행 1/2 · 미충족 1");
+		const chips = nativeChips(nativeDrawn(native.host));
+		expect(chips[0]!.role).toBe("omp.storm.live.results");
+		expect(chips[0]!.aria).toBe("결과 이행 1/2 · 미충족 1");
 		native.live.clear();
 		setNativeRenderingForTest(false);
-
 	});
 
-	test("a long criterion yields to the lane lookup on narrow hosts and remains readable with room", () => {
+	test("the result chip is the declared count and its state, never the criterion; the lane lookup outranks a calm result when narrow", () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
-		// The real acceptance criterion is long enough that its full result form owns a 60-column metrics row.
 		const criterion = "report what e2e-tracked.txt line 1 says";
 		const run: RunRecord = {
 			...RUN,
@@ -799,79 +880,71 @@ describe("the live run widget", () => {
 		};
 		live.show(host.ctx, run, "workers");
 		const component = host.widgets.get(LIVE_WIDGET_KEY)!;
+		for (const width of [120, 60]) {
+			const rows = plain(component.render(width));
+			expect(rows).toHaveLength(2);
+			expect(rows[0]).toStartWith(liveHeader("workers"));
+			expect(rows[1]).toBe("› 🎯 이행 0/1 대기 · /storm agents");
+		}
+		// Narrow: the route from a shortened lane name to its full name before a calm result; the phase stays.
+		expect(plain(component.render(40))).toEqual([`${liveHeader("workers")} · /storm agents`]);
+		expect(plain(component.render(30))).toEqual(["워커 작업 중 · /storm agents"]);
+		for (const width of [120, 60, 40, 30]) {
+			const text = plain(component.render(width)).join("\n");
+			expect(text).not.toContain(criterion);
+			// No worker is placed yet: nothing to talk to.
+			expect(text).not.toContain("/hub");
+		}
 
-		// A long title must not hide the only route from a shortened lane name to its actual name.
-		const compact = plain(component.render(60));
-		expect(compact).toHaveLength(2);
-		expect(compact[0]).toStartWith(`${STORM_MARK} · ${RUN_APPEARANCE.workers.label}`);
-		expect(compact[1]).toContain("0/1");
-		expect(compact[1]).toContain("대기");
-		expect(compact[1]).toContain("/storm agents");
-		expect(compact[1]).not.toContain("/hub");
-		expect(visibleWidth(component.render(60)[1]!)).toBeLessThanOrEqual(60);
-
-		// A roomier row keeps both the full criterion and the lane lookup.
-		const wide = plain(component.render(120))[1]!;
-		expect(wide).toStartWith(`› 🎯 ${criterion} 대기 · 이행 0/1`);
-		expect(wide).toContain("/storm agents");
-		expect(visibleWidth(component.render(120)[1]!)).toBeLessThanOrEqual(120);
-
-		// The graph uses one status row, so the criterion yields to the same branded phase, progress and lookup.
+		// The lane view's status row: the same count, state and lookup.
 		const lane = laneSetup();
 		lane.show(run, "workers");
 		for (const width of [60, 80]) {
 			const header = lane.component().render(width)[0]!;
-			expect(plain([header])[0]).toStartWith(liveHeader("workers"));
-			expect(plain([header])[0]).toContain("0/1");
-			expect(plain([header])[0]).toContain("/storm agents");
+			expect(plain([header])[0]).toBe(`${liveHeader("workers")} · 🎯 이행 0/1 대기 · /storm agents`);
 			expect(visibleWidth(header)).toBeLessThanOrEqual(width);
 		}
 		lane.live.clear();
 
-		// The ASCII preset keeps the same result-first row and readable ASCII cost; no Unicode fallback returns.
+		// The ASCII preset: no icon, the same words, no Unicode chrome.
 		useAscii();
-		expect(plain(component.render(60))[1]).toContain("/storm agents");
-		const asciiWide = plain(component.render(120))[1]!;
-		expect(asciiWide).toStartWith(`> ${criterion} 대기 · 이행 0/1`);
-		expect(asciiWide).toContain("/storm agents");
-		expect(asciiWide).not.toMatch(/[\u2801-\u28ff≋↻👥💲⏱›]/u);
-		expect(asciiWide).not.toContain("$ $");
+		expect(plain(component.render(120))[1]).toBe("> 이행 0/1 대기 - /storm agents");
+		expect(plain(component.render(120)).join("\n")).not.toMatch(/[\u2801-\u28ff≋↻👥💲⏱›🎯·…→]/u);
 		live.clear();
 		useDefaultTheme();
 
-		// Native keeps the same lookup alongside the current state and carries the full title to accessibility.
+		// Native: the same chips, and the result's counts as its accessible sentence.
 		const native = nativeShow(run, "workers");
-		const compactChips = metricChips(nativeDrawn(native.host, 60).kids[1]!);
-		expect(compactChips[0]!.role).toBe("omp.storm.live.results");
-		expect(compactChips.some(chip => chip.role === "omp.storm.live.hub")).toBe(true);
-		expect(compactChips[0]!.aria).toBe(`결과 ${criterion} (impl-answer) · 이행 0/1 · 대기 1`);
-		const wideChips = metricChips(nativeDrawn(native.host, 120).kids[1]!);
-		expect(wideChips[0]!.role).toBe("omp.storm.live.results");
-		expect(nodeText(wideChips[0]!)).toContain(criterion);
-		expect(wideChips.some(chip => chip.role === "omp.storm.live.hub")).toBe(true);
+		for (const width of [60, 120]) {
+			const chips = nativeChips(nativeDrawn(native.host, width));
+			expect(chips.map(chip => chip.role)).toEqual(["omp.storm.live.results", "omp.storm.live.lookup"]);
+			expect(nodeText(chips[0]!)).toBe("🎯 이행 0/1 대기");
+			expect(chips[0]!.aria).toBe("결과 이행 0/1 · 대기 1");
+			expect(chips[1]!.aria).toBe("전체 레인 이름은 /storm agents");
+		}
 	});
 
-	test("an operator-excluded result is visibly listed but never counted in scope", () => {
+	test("an operator-excluded result is listed but never counted in scope; all excluded is no fraction and no success", () => {
 		vi.useFakeTimers();
 		const host = widgetHost();
 		const live = liveForTest();
 		const excluded = { id: "skip", state: "accepted", scope: "excluded-by-user" } as unknown as RunResult;
-		live.show(host.ctx, {
-			...RUN,
-			results: [{ id: "blocked", lane: "api", state: "unmet", reason: "검증이 막혔습니다." }, excluded],
-		});
+		const mixed: RunRecord = { ...RUN, results: [{ id: "blocked", lane: "api", state: "unmet", reason: "검증이 막혔습니다." }, excluded] };
+		live.show(host.ctx, mixed);
 		const component = host.widgets.get(LIVE_WIDGET_KEY)!;
-		const metrics = plain(component.render(200))[1]!;
-		expect(metrics).toContain("이행 0/1");
-		expect(metrics).toContain("제외 1");
-		expect(metrics).not.toContain("0/2");
+		expect(plain(component.render(200))[1]).toBe("› 🎯 이행 0/1 미충족 · 제외 1 · /storm status");
+		// Narrow, the excluded count yields first; the in-scope count and its state stay.
+		expect(plain(component.render(30))).toEqual(["진행 중 · 🎯 이행 0/1 미충족", "› /storm status"]);
+		for (const width of [200, 60, 30]) expect(plain(component.render(width)).join("\n")).not.toContain("0/2");
+
+		live.show(host.ctx, { ...RUN, results: [excluded] });
+		const all = plain(component.render(120));
+		expect(all[1]).toBe("› 🎯 결과 전부 사용자 제외 1");
+		expect(all.join("\n")).not.toMatch(/0\/0|이행/u);
 		live.clear();
-		const native = nativeShow({
-			...RUN,
-			results: [{ id: "blocked", lane: "api", state: "unmet", reason: "검증이 막혔습니다." }, excluded],
-		});
-		const nativeChips = metricChips(nativeDrawn(native.host, 200).kids[1]!);
-		expect(nativeChips[0]!.aria).toBe("결과 blocked · 이행 0/1 · 미충족 1 · 사용자 제외 1");
+
+		const native = nativeShow(mixed);
+		expect(nativeChips(nativeDrawn(native.host, 200))[0]!.aria).toBe("결과 이행 0/1 · 미충족 1 · 사용자 제외 1");
 	});
 
 	test("dispose or a replaced host stops the old component; the next show installs a fresh one", () => {
@@ -881,7 +954,7 @@ describe("the live run widget", () => {
 		live.show(host.ctx, RUN);
 		const first = host.widgets.get(LIVE_WIDGET_KEY)!;
 		first.render(120);
-		expect(vi.getTimerCount()).toBe(2);
+		expect(vi.getTimerCount()).toBe(1);
 
 		first.dispose?.();
 		expect(vi.getTimerCount()).toBe(0);
@@ -892,7 +965,7 @@ describe("the live run widget", () => {
 		const second = host.widgets.get(LIVE_WIDGET_KEY)!;
 		expect(second).not.toBe(first);
 		second.render(120);
-		expect(vi.getTimerCount()).toBe(2);
+		expect(vi.getTimerCount()).toBe(1);
 
 		// A new host object replaces the widget in place of the old session's component.
 		const replacement = widgetHost();
@@ -1023,6 +1096,10 @@ describe("the result chip with many workers", () => {
 		for (const form of chip.forms) expect(`${form.value}${form.suffix ?? ""}`.length).toBeLessThan(40);
 		expect(chip.aria).toContain(NO_DECLARED_RESULTS);
 		expect(chip.aria).not.toContain("storm-explorer");
+		// A hundred and twenty placements are routine telemetry; the workers that recorded changes are evidence and stay.
+		expect(chip.forms[0]!.suffix).toBe(" · 변경 기록 워커 30");
+		for (const form of chip.forms) expect(`${form.value}${form.suffix ?? ""}`).not.toContain("120");
+		expect(facts.chips.map(item => item.key)).toEqual(["results"]);
 	});
 });
 
@@ -1070,7 +1147,7 @@ describe("the live run widget in lane mode", () => {
 		fits.live.clear();
 	});
 
-	test("the view keeps pending counts and the lane rows that fit, with nothing blank under it", () => {
+	test("the view keeps the lane rows that fit, with nothing blank under it", () => {
 		const lane = laneSetup({ rows: 50 });
 		const heights: number[] = [];
 		for (const count of [1, 3, 8, 2, 5]) {
@@ -1082,20 +1159,23 @@ describe("the live run widget in lane mode", () => {
 			// What the context panel subtracts from its budget is what the host really gives this widget.
 			expect(liveWidgetRows()).toBe(drawn.length);
 		}
-		// Even the smallest plan in this fixture has pending lanes to count below or beside the picture.
-		expect(heights).toEqual([6, 6, 10, 6, 7]);
+		// The picture takes at least four rows; a graph taller than it keeps its last lane below the picture.
+		expect(heights).toEqual([5, 5, 10, 5, 7]);
 		lane.live.clear();
 		expect(liveWidgetRows()).toBe(0);
 	});
 
-	test("row 0 is today's status line: mark, phase and the same chips", () => {
+	test("row 0 is the single line's status: mark, phase and the same chips, nothing routine", () => {
 		const lane = laneSetup();
 		lane.show(RUN);
-		expect(plain(lane.component().render(120))[0]).toBe(`${liveHeader("working")} · ${COUNTERS}`);
-		// At the contract's smallest width the chips shrink exactly as they do in the single line.
-		const narrow = plain(lane.component().render(60))[0]!;
-		expect(visibleWidth(narrow)).toBeLessThanOrEqual(60);
-		expect(narrow).toStartWith(STORM_MARK);
+		expect(plain(lane.component().render(120))[0]).toBe(liveHeader("working"));
+		lane.show(WARNED);
+		// At the contract's smallest width the chips still fit whole beside the mark.
+		for (const width of [120, 60]) {
+			const row = lane.component().render(width)[0]!;
+			expect(plain([row])[0]).toBe(`${liveHeader("working")} · 💲 $4.00/$5.00 예산 경고 · /storm status`);
+			expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+		}
 	});
 
 	test("the hub route and run phase remain visible without an animal caption in either layout", () => {
@@ -1361,7 +1441,9 @@ describe("the live run widget in lane mode", () => {
 		expect(lane.host.requestCount() - fullFrom).toBeGreaterThanOrEqual(10);
 
 		lane.show(settledRun(), "between-rounds");
-		expect(vi.getTimerCount()).toBe(2);
+		// Only the animation timer while the last events play out: no worker runs, so no lane has a quiet deadline to
+		// wake for, and the run's elapsed minute schedules no wake of its own.
+		expect(vi.getTimerCount()).toBe(1);
 		lane.clock.now += SETTLE_MS;
 		lane.component().render(120);
 		expect(vi.getTimerCount()).toBe(1);
@@ -1426,22 +1508,23 @@ describe("the live run widget in lane mode", () => {
 		expect(vi.getTimerCount()).toBe(1);
 	});
 
-	test("a static terminal repaints for a quiet worker and a new elapsed minute without a record update", () => {
+	test("a static terminal repaints when a worker goes quiet; an elapsed minute is no wake", () => {
 		vi.useFakeTimers();
 		const lane = laneSetup({ settings: Settings.isolated({ "tui.motion": "none" }) });
 		lane.show(laneRun(), "workers");
 		const component = lane.component();
-		expect(plain(component.render(160))[0]).toContain("3분");
+		expect(plain(component.render(160))[0]).not.toMatch(/\d분/u);
 		expect(plain(component.render(160)).join("\n")).not.toContain("조용");
 		const before = lane.host.requestCount();
 		lane.clock.now += 59_000;
 		vi.advanceTimersByTime(59_000);
 		expect(lane.host.requestCount()).toBe(before + 1);
 		expect(plain(component.render(160)).join("\n")).toContain("조용");
-		lane.clock.now += 1_000;
-		vi.advanceTimersByTime(1_000);
-		expect(lane.host.requestCount()).toBe(before + 2);
-		expect(plain(component.render(160))[0]).toContain("4분");
+		// The run's fourth minute begins a second later: nothing on screen reads the clock, so nothing repaints.
+		lane.clock.now += 2_000;
+		vi.advanceTimersByTime(2_000);
+		expect(lane.host.requestCount()).toBe(before + 1);
+		expect(plain(component.render(160))[0]).not.toMatch(/\d분/u);
 	});
 
 	test("no colour emits no escapes, and 16 colours keep actionable text instead of 256-colour graphics", () => {
@@ -1450,12 +1533,12 @@ describe("the live run widget in lane mode", () => {
 		lane.show(laneRun({ costUsd: 5, budget: { perRunUsd: 5, onExceed: "block-spawns" } }), "workers");
 		process.env.NO_COLOR = "1";
 		const mono = lane.component().render(120).join("\n");
-		expect(mono).toContain("한도 도달");
+		expect(mono).toContain("예산 한도 도달 · 새 배치 차단");
 		expect(mono).not.toMatch(/\x1b|[▀\u2800-\u28ff]/u);
 		delete process.env.NO_COLOR;
 		setCurrentTheme(loadThemeSync("dark", { depth: "16" }));
 		const low = lane.component().render(120).join("\n");
-		expect(low).toContain("한도 도달");
+		expect(low).toContain("예산 한도 도달 · 새 배치 차단");
 		expect(low).not.toMatch(/\x1b\[(?:38|48);[25];|▀/u);
 	});
 
@@ -1594,8 +1677,10 @@ describe("the live run widget in lane mode", () => {
 		const line = lane.component().render(120);
 		expect(plain(line)[0]).toStartWith(liveHeader("working"));
 		expect(plain(line)[0]).toMatch(RADAR_ROW);
+		// The radar row and the run's lookup notice below it. The radar's animation is the one timer: a lane's quiet
+		// deadline and the stage's blink are woken for only while the lanes are drawn.
 		expect(line).toHaveLength(2);
-		expect(vi.getTimerCount()).toBe(2);
+		expect(vi.getTimerCount()).toBe(1);
 
 		on = true;
 		lane.show(laneRun());
@@ -1692,9 +1777,9 @@ describe("the live run widget mounted in the host's terminal", () => {
 		// The picture asks for its own repaints while it moves; nothing but the widget's timer drives it.
 		vi.advanceTimersByTime(300);
 		expect(host.view().renderRequests()).toBeGreaterThan(0);
-		lane.show(host.ctx, laneRun({ turns: 2 }));
+		lane.show(host.ctx, laneRun({ costUsd: 4, budget: WARN_BUDGET }));
 		host.view().tick(0);
-		expect(host.view().text()).toContain("3/4");
+		expect(host.view().text()).toContain("예산 경고");
 		live.clear();
 		lane.clear();
 		expect(vi.getTimerCount()).toBe(0);
@@ -1755,9 +1840,10 @@ describe("the live run widget mounted in the host's terminal", () => {
 		live.show(host.ctx, RUN);
 		const text = host.view().text();
 		expect(text).toContain(STORM_MARK);
-		expect(text).toContain("1/4");
-		live.show(host.ctx, { ...RUN, turns: 2 });
+		expect(text).toContain(RUN_APPEARANCE.working.label);
+		live.show(host.ctx, ALERT);
 		host.view().tick(0);
-		expect(host.view().text()).toContain("3/4");
+		expect(host.view().text()).toContain("워커 중단 1");
+		expect(host.view().text()).toContain("예산 초과");
 	});
 });

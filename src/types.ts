@@ -135,6 +135,13 @@ export interface UiPort {
 	notify(message: string, level?: "info" | "warning" | "error"): void;
 	/** A view to read and close. TUI: a scrollable overlay that leaves nothing in the transcript; other hosts: a transcript message. Resolves once closed. */
 	report(title: string, markdown: string, info?: readonly InfoLine[]): Promise<void>;
+	/**
+	 * {@link report} with one offered action: the same view (tabs, section annotations, scrolling) with `a <actionLabel>`
+	 * leading its key hint. Resolves true only when a fresh press of lower-case `a` closed it; Esc, Enter, q, a blank
+	 * label and a view the host could not open resolve false. Present only where that overlay can draw (the TUI): no
+	 * host is shown an action it cannot take, and where it is absent only {@link report} is offered.
+	 */
+	reportAction?(title: string, markdown: string, info: readonly InfoLine[], actionLabel: string): Promise<boolean>;
 	/** Kept in the transcript, never sent to the model: run results and other records. Keep it to a few lines. */
 	record(title: string, markdown: string, style?: CloseoutRecordStyle): void;
 	/** Draws an HTML `<form>` and resolves to its answers, or undefined when cancelled or timed out. Absent when the host has no form surface. */

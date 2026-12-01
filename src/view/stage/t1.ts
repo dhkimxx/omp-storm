@@ -171,10 +171,9 @@ export class StageImageChannel {
 export interface StageImageRows { rows: readonly string[]; columns: number }
 
 /**
- * The view's rows: each stage image row, then the graph's row beside it. Direct placements erase the old text in
- * their box before drawing, then step the cursor over the picture (spaces afterward would erase the pixels).
- * The gap column and uncovered stage cells are written as spaces. The counts row is text, omitted when both sides
- * of it would be blank.
+ * The view's rows: each stage image row with the graph's row beside it, then any graph rows below the picture behind a
+ * blank stage column. Direct placements erase the old text in their box before drawing, then step the cursor over the
+ * picture (spaces afterward would erase the pixels). The gap column and uncovered stage cells are written as spaces.
  *
  * The host's writer measures a placement row without the cells the cursor stepped over and ends it with an erase to
  * the end of the line, which clears the cell the cursor rests on: the caller lays such rows out one column short of
@@ -184,13 +183,13 @@ export function joinStageRows(
 	image: StageImageRows,
 	stageCols: number,
 	pictureRows: number,
-	phrase: string,
 	graph: readonly string[],
 	graphCols: number,
 	measure: (row: string) => number,
 	toggle: boolean,
 ): string[] {
 	const blank = " ".repeat(graphCols);
+	const left = " ".repeat(stageCols + 1);
 	const covered = Math.min(stageCols, Math.max(0, Math.floor(image.columns)));
 	const erase = covered > 0 ? `\x1b[${covered}X` : "";
 	const out: string[] = [];
@@ -198,7 +197,7 @@ export function joinStageRows(
 		const right = graph[i] ?? blank;
 		const cell = image.rows[i];
 		if (cell === undefined) {
-			out.push(`${" ".repeat(stageCols + 1)}${right}`);
+			out.push(`${left}${right}`);
 			continue;
 		}
 		const width = measure(cell);
@@ -223,7 +222,6 @@ export function joinStageRows(
 		const skip = covered > 0 ? `\x1b[${covered}C` : "";
 		out.push(`${draw}${mark}${skip}${" ".repeat(stageCols + 1 - covered)}${right}`);
 	}
-	const footer = graph[pictureRows];
-	if (footer !== undefined || phrase.trim() !== "") out.push(`${phrase} ${footer ?? blank}`);
+	for (let i = pictureRows; i < graph.length; i++) out.push(`${left}${graph[i]!}`);
 	return out;
 }

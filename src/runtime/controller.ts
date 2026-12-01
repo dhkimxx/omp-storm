@@ -57,8 +57,12 @@ import {
 	retryAdjustmentKey,
 	retryNudgeText,
 	retryProblem,
+	sameAdjustChoice,
 	sameInputs,
 	stripExcludedPlan,
+	type AdjustKind,
+	type AdjustMenu,
+	type AdjustMenuChoice,
 	type AdjustOutcome,
 	type AdjustRequest,
 	type AdjustTarget,
@@ -526,6 +530,15 @@ interface RetryTaken {
 	reason?: string;
 	entry?: RunAdjustment;
 }
+
+/**
+ * One exact adjustment judged against the run's current state: refused with its user-facing reason, a no-op the run
+ * already has, or ready with what the apply step needs. Judging grants, acknowledges, reserves and records nothing.
+ */
+type AdjustAdmission<Ready extends object> =
+	| { status: "refused"; reason: string }
+	| { status: "already"; text: string }
+	| ({ status: "ready" } & Ready);
 
 /** The last settled attempt of a lane, kept bounded for a later re-evaluation whose check evidence was not ready yet. */
 interface SettledAttempt {
@@ -4493,18 +4506,15 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/**
-	 * Applies one direct user steering action to this session's active run. Only the interactive input hook and the
-	 * explicit `/storm adjust` fallback call it: there is no model tool, no queued authority, and no new run. The
-	 * resolved target, the run owner and every admission fact are read from the host's current state here, not from
-	 * the text at a later turn.
+	 * Applies one direct user steering action to this session's active run. Only the interactive input hook, the
+	 * explicit `/storm adjust` fallback and a pick from its menu (`applyAdjustmentChoice`) call it: there is no model
+	 * tool, no queued authority, and no new run. The resolved target, the run owner and every admission fact are read
+	 * from the host's current state here, not from the text at a later turn.
 	 */
 	async adjust(ctx: ExtensionContext, request: AdjustRequest): Promise<AdjustOutcome> {
-		const own = this.#own;
-		if (own === undefined) return { ok: false, reason: "진행 중인 Storm 실행이 없습니다. 조정은 이 세션의 실행 중에만 적용됩니다." };
-		if (closeoutSessionId(ctx) !== own.sessionId) return { ok: false, reason: "다른 세션이 시작한 실행은 조정할 수 없습니다." };
-		if (own.ending !== undefined || own.abort.signal.aborted) {
-			return { ok: false, reason: "실행이 끝나는 중이라 범위나 재시도를 바꾸지 않았습니다." };
-		}
+		const owner = this.#adjustOwner(ctx);
+		if (!owner.ok) return owner;
+		const own = owner.own;
 		const resolved = resolveAdjustTarget(own.record.plan, own.record.results, request.kind, request.target, request.exact === true);
 		if (!resolved.ok) return { ok: false, reason: resolved.reason };
 		return request.kind === "exclude"
@@ -4512,17 +4522,104 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			: this.#retryResult(own, resolved.target, request, ctx);
 	}
 
-	/** Removes one untouched lane from the effective plan and records the operator's exclusion. */
-	async #excludeResult(own: OwnRun, target: AdjustTarget, ctx: ExtensionContext): Promise<AdjustOutcome> {
+	/**
+	 * The exact adjustments this session's run would accept now, so the user can pick one without typing its id. Every
+	 * plan result is judged by the same target resolution and admission the exact path applies; a refused target, a
+	 * no-op the run already has (an exclusion in force, a pending or acknowledged retry) and an id that does not
+	 * resolve to its own plan lane are left out. Judging grants, reserves and records nothing. `undefined`: no run of
+	 * this session can be adjusted; empty `choices`: the run has nothing eligible now.
+	 */
+	adjustmentMenu(ctx: ExtensionContext): AdjustMenu | undefined {
+		const owner = this.#adjustOwner(ctx);
+		if (!owner.ok) return undefined;
+		const own = owner.own;
+		const choices: AdjustMenuChoice[] = [];
+		for (const lane of own.record.plan?.lanes ?? []) {
+			for (const result of lane.results ?? []) {
+				for (const kind of ["exclude", "retry"] as const) {
+					const judged = this.#judgeChoice(own, kind, result.id);
+					if (judged.status === "ready" && judged.choice.laneName === lane.name) choices.push(judged.choice);
+				}
+			}
+		}
+		return { runId: own.record.runId, planRevision: own.planRevision, choices };
+	}
+
+	/**
+	 * Applies one choice of `adjustmentMenu` through the exact adjust path, only while that menu still describes this
+	 * session's run: the same run id and plan revision, a choice the menu offered, and the same kind, result, lane and
+	 * settled attempt the run would offer now. A prompt left open across a run end, a replan, an exclusion or a new
+	 * attempt is refused instead of being applied to what replaced it. No await separates these checks from the exact
+	 * path's own admission, so both read the same state.
+	 */
+	async applyAdjustmentChoice(ctx: ExtensionContext, menu: AdjustMenu, choice: AdjustMenuChoice): Promise<AdjustOutcome> {
+		const owner = this.#adjustOwner(ctx);
+		if (!owner.ok) return owner;
+		const own = owner.own;
+		if (own.record.runId !== menu.runId) {
+			return { ok: false, reason: "조정 메뉴를 연 실행이 이미 끝나 지금 실행에는 적용하지 않았습니다. 현재 실행에서 다시 고르세요." };
+		}
+		if (own.planRevision !== menu.planRevision) {
+			return { ok: false, reason: "조정 메뉴를 연 뒤 계획이 바뀌어 적용하지 않았습니다. 현재 계획에서 다시 고르세요." };
+		}
+		if (!menu.choices.some(offered => sameAdjustChoice(offered, choice))) {
+			return { ok: false, reason: "조정 메뉴가 제시하지 않은 선택이라 적용하지 않았습니다." };
+		}
+		// Checked before the admission, so a no-op answer never speaks for an attempt the user did not see.
+		const row = own.record.results?.find(candidate => candidate.id === choice.resultId);
+		if (row?.attemptId !== choice.attemptId) {
+			return { ok: false, reason: "조정 메뉴를 연 뒤 이 결과에 새 시도가 생겨 적용하지 않았습니다. 현재 상태에서 다시 고르세요." };
+		}
+		const judged = this.#judgeChoice(own, choice.kind, choice.resultId);
+		if (judged.status === "refused") return { ok: false, reason: judged.reason };
+		if (judged.status === "already") return { ok: true, already: true, text: judged.text };
+		if (!sameAdjustChoice(judged.choice, choice)) {
+			return { ok: false, reason: "선택한 결과의 레인이나 시도가 현재 실행과 달라 적용하지 않았습니다. 현재 상태에서 다시 고르세요." };
+		}
+		return this.adjust(ctx, { kind: choice.kind, target: choice.resultId, exact: true, source: "command" });
+	}
+
+	/** This session's run while it can still take a direct adjustment, or why it cannot. */
+	#adjustOwner(ctx: ExtensionContext): { ok: true; own: OwnRun } | { ok: false; reason: string } {
+		const own = this.#own;
+		if (own === undefined) return { ok: false, reason: "진행 중인 Storm 실행이 없습니다. 조정은 이 세션의 실행 중에만 적용됩니다." };
+		if (closeoutSessionId(ctx) !== own.sessionId) return { ok: false, reason: "다른 세션이 시작한 실행은 조정할 수 없습니다." };
+		if (own.ending !== undefined || own.abort.signal.aborted) {
+			return { ok: false, reason: "실행이 끝나는 중이라 범위나 재시도를 바꾸지 않았습니다." };
+		}
+		return { ok: true, own };
+	}
+
+	/**
+	 * One exact adjustment judged now, through the target resolution and admission the exact path applies, as the
+	 * choice a menu would offer. It reads runtime state only.
+	 */
+	#judgeChoice(own: OwnRun, kind: AdjustKind, resultId: string): AdjustAdmission<{ choice: AdjustMenuChoice }> {
+		const resolved = resolveAdjustTarget(own.record.plan, own.record.results, kind, resultId, true);
+		if (!resolved.ok) return { status: "refused", reason: resolved.reason };
+		const target = resolved.target;
+		if (kind === "exclude") {
+			const admission = this.#excludeAdmission(own, target);
+			return admission.status === "ready" ? { status: "ready", choice: { ...target, kind } } : admission;
+		}
+		const admission = this.#retryAdmission(own, target);
+		return admission.status === "ready" ? { status: "ready", choice: { ...target, kind, attemptId: admission.baseAttempt } } : admission;
+	}
+
+	/**
+	 * Whether the run accepts excluding `target` now: the one admission the exact path and the menu share. It reads the
+	 * plan, the ledger, the spawn record and lane activity; nothing is reserved or written.
+	 */
+	#excludeAdmission(own: OwnRun, target: AdjustTarget): AdjustAdmission<{ plan: RunPlan; lane: PlanLane; row: RunResult }> {
 		const plan = own.record.plan;
-		if (plan === undefined) return { ok: false, reason: "이 실행에는 적용 중인 계획이 없어 결과를 제외할 수 없습니다." };
+		if (plan === undefined) return { status: "refused", reason: "이 실행에는 적용 중인 계획이 없어 결과를 제외할 수 없습니다." };
 		const row = own.record.results?.find(candidate => candidate.id === target.resultId);
-		if (row === undefined) return { ok: false, reason: `결과 '${target.resultId}'의 기록을 찾지 못해 제외하지 않았습니다.` };
+		if (row === undefined) return { status: "refused", reason: `결과 '${target.resultId}'의 기록을 찾지 못해 제외하지 않았습니다.` };
 		if (row.scope === "excluded-by-user") {
-			return { ok: true, already: true, text: `'${target.label}' 결과(${target.resultId})는 이미 범위에서 제외되어 있습니다.` };
+			return { status: "already", text: `'${target.label}' 결과(${target.resultId})는 이미 범위에서 제외되어 있습니다.` };
 		}
 		const lane = plan.lanes.find(candidate => candidate.name === target.laneName);
-		if (lane === undefined) return { ok: false, reason: "대상 레인이 현재 계획에 없어 결과를 제외할 수 없습니다." };
+		if (lane === undefined) return { status: "refused", reason: "대상 레인이 현재 계획에 없어 결과를 제외할 수 없습니다." };
 		const touched = (spawnsByRun.get(own.record.runId) ?? []).some(spawn => spawn.lane === lane.name && spawn.outcome !== "blocked");
 		const problem = excludeProblem({
 			plan,
@@ -4532,7 +4629,16 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			laneBusy: this.#laneBusy(own, lane.name),
 			laneTouched: touched,
 		});
-		if (problem !== undefined) return { ok: false, reason: problem };
+		if (problem !== undefined) return { status: "refused", reason: problem };
+		return { status: "ready", plan, lane, row };
+	}
+
+	/** Removes one untouched lane from the effective plan and records the operator's exclusion. */
+	async #excludeResult(own: OwnRun, target: AdjustTarget, ctx: ExtensionContext): Promise<AdjustOutcome> {
+		const admission = this.#excludeAdmission(own, target);
+		if (admission.status === "refused") return { ok: false, reason: admission.reason };
+		if (admission.status === "already") return { ok: true, already: true, text: admission.text };
+		const { plan, lane, row } = admission;
 		const nextPlan: RunPlan = { ...plan, lanes: plan.lanes.filter(candidate => candidate.name !== lane.name) };
 		// Validation had no await, so this is the same plan the guards read. Keep the check anyway: a host callback can
 		// run between two statements only through an await, and this method must never apply on an obsolete owner.
@@ -4560,26 +4666,33 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		};
 	}
 
-	/** Grants exactly one retry of a host-settled, unmet, read-only single-result lane on its unchanged route. */
-	async #retryResult(own: OwnRun, target: AdjustTarget, request: AdjustRequest, ctx: ExtensionContext): Promise<AdjustOutcome> {
+	/**
+	 * Whether the run grants one retry of `target` now: the one admission the exact path and the menu share. `replay`
+	 * is an ordinary input's bounded text, so a redelivered interactive directive is a duplicate rather than a second
+	 * grant; the command and the menu carry none. It reads the plan, the ledger, the pending grant, the one-shot
+	 * acknowledgements and lane activity; nothing is granted, acknowledged or written.
+	 */
+	#retryAdmission(
+		own: OwnRun,
+		target: AdjustTarget,
+		replay?: { text: string; at: number },
+	): AdjustAdmission<{ lane: PlanLane; result: PlanLaneResult; inputs: ResultInputVersion[]; baseAttempt: string; key: string }> {
 		const plan = own.record.plan;
-		if (plan === undefined) return { ok: false, reason: "이 실행에는 적용 중인 계획이 없어 재시도를 예약할 수 없습니다." };
+		if (plan === undefined) return { status: "refused", reason: "이 실행에는 적용 중인 계획이 없어 재시도를 예약할 수 없습니다." };
 		const lane = plan.lanes.find(candidate => candidate.name === target.laneName);
-		if (lane === undefined) return { ok: false, reason: "대상 레인이 현재 계획에 없어 재시도할 수 없습니다." };
+		if (lane === undefined) return { status: "refused", reason: "대상 레인이 현재 계획에 없어 재시도할 수 없습니다." };
 		const row = own.record.results?.find(candidate => candidate.id === target.resultId);
-		if (row?.scope === "excluded-by-user") return { ok: false, reason: `'${target.label}' 결과는 사용자가 범위에서 제외해 재시도하지 않습니다.` };
-		const now = this.deps.now();
-		const normalized = request.target.normalize("NFC").trim();
+		if (row?.scope === "excluded-by-user") return { status: "refused", reason: `'${target.label}' 결과는 사용자가 범위에서 제외해 재시도하지 않습니다.` };
 		const last = own.lastRetry;
-		if (request.source === "interactive" && last !== undefined && last.text === normalized && last.lane === lane.name &&
-			last.result === target.resultId && now - last.at < ADJUST_REPLAY_MS) {
-			return { ok: true, already: true, text: `방금 같은 재시도 요청을 접수했습니다. 결과 '${target.label}'(${target.resultId})에 중복 시도를 만들지 않습니다.` };
+		if (replay !== undefined && last !== undefined && last.text === replay.text && last.lane === lane.name &&
+			last.result === target.resultId && replay.at - last.at < ADJUST_REPLAY_MS) {
+			return { status: "already", text: `방금 같은 재시도 요청을 접수했습니다. 결과 '${target.label}'(${target.resultId})에 중복 시도를 만들지 않습니다.` };
 		}
 		if (own.retry !== undefined) {
 			if (own.retry.lane === lane.name && own.retry.result === target.resultId) {
-				return { ok: true, already: true, text: `결과 '${target.label}'(${target.resultId})의 재시도가 이미 한 번 예약되어 있습니다.` };
+				return { status: "already", text: `결과 '${target.label}'(${target.resultId})의 재시도가 이미 한 번 예약되어 있습니다.` };
 			}
-			return { ok: false, reason: "이미 다른 결과의 재시도가 예약되어 있습니다. 그 시도가 시작된 뒤 다시 요청하세요." };
+			return { status: "refused", reason: "이미 다른 결과의 재시도가 예약되어 있습니다. 그 시도가 시작된 뒤 다시 요청하세요." };
 		}
 		const inputs = inputSnapshot(plan, lane, own.record.results);
 		const problem = retryProblem({
@@ -4591,15 +4704,26 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			inputsMatch: sameInputs(inputs, row?.consumed),
 			inputsAvailable: !(row?.consumed ?? []).some(input => input.version === "missing"),
 		});
-		if (problem !== undefined) return { ok: false, reason: problem };
+		if (problem !== undefined) return { status: "refused", reason: problem };
 		const baseAttempt = row?.attemptId;
-		if (baseAttempt === undefined) return { ok: false, reason: `'${target.label}' 결과는 호스트가 확정한 시도가 없어 재시도할 수 없습니다.` };
+		if (baseAttempt === undefined) return { status: "refused", reason: `'${target.label}' 결과는 호스트가 확정한 시도가 없어 재시도할 수 없습니다.` };
 		const key = retryAdjustmentKey(lane.name, target.resultId, baseAttempt);
 		if (own.retryAcks.has(key)) {
-			return { ok: true, already: true, text: `결과 '${target.label}'(${target.resultId})의 같은 시도에 대한 재시도는 이미 접수했습니다.` };
+			return { status: "already", text: `결과 '${target.label}'(${target.resultId})의 같은 시도에 대한 재시도는 이미 접수했습니다.` };
 		}
 		const result = lane.results?.[0];
-		if (result === undefined) return { ok: false, reason: "대상 레인에 결과가 없어 재시도할 수 없습니다." };
+		if (result === undefined) return { status: "refused", reason: "대상 레인에 결과가 없어 재시도할 수 없습니다." };
+		return { status: "ready", lane, result, inputs, baseAttempt, key };
+	}
+
+	/** Grants exactly one retry of a host-settled, unmet, read-only single-result lane on its unchanged route. */
+	async #retryResult(own: OwnRun, target: AdjustTarget, request: AdjustRequest, ctx: ExtensionContext): Promise<AdjustOutcome> {
+		const now = this.deps.now();
+		const normalized = request.target.normalize("NFC").trim();
+		const admission = this.#retryAdmission(own, target, request.source === "interactive" ? { text: normalized, at: now } : undefined);
+		if (admission.status === "refused") return { ok: false, reason: admission.reason };
+		if (admission.status === "already") return { ok: true, already: true, text: admission.text };
+		const { lane, result, inputs, baseAttempt, key } = admission;
 		const agentId = own.lanes.agentForLane(lane.name);
 		const grant: RetryGrant = {
 			key,

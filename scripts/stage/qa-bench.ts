@@ -4,14 +4,14 @@
  *   node_modules/.bin/bun scripts/stage/qa-bench.ts [--frames N] [--case name,...] [--cols N,...] [--rows N,...]
  *       [--mode dark|light|both] [--fake]
  *
- * For stage widths 28, 40 and 48 columns and lane views of 5, 8 and 12 rows (the stage's picture rows plus its phrase
- * row), with a full cast (ten lanes: the individual cap on stage, the rest in the swarm, two pieces each), the species'
- * background, rain and a species change in progress, it times per frame:
+ * For stage widths 28, 40 and 48 columns and picture heights of 4, 7 and 11 rows, with a full cast (ten lanes: the
+ * individual cap on stage, the rest in the swarm, two pieces each), the species' background, rain and a species change
+ * in progress, it times per frame:
  *
  * - T1 compose + encode: scene, composite (`stagePicture`, 9x18 px per cell) and the 256-colour indexed PNG in base64
  *   (`encodeStageFrame`). The budget covers this encoded payload, not host protocol, repeated placements or graph bytes.
- * - T2 render: the half-block rows with the phrase row (`stageCellsFrame`).
- * - T3 render: the braille rows with the phrase row (`stageFrame`), in 256 colours as a non-truecolour terminal gets it.
+ * - T2 render: the half-block rows (`stageCellsFrame`).
+ * - T3 render: the braille rows (`stageFrame`), in 256 colours as a non-truecolour terminal gets it.
  *
  * Each size is timed in a dark and a light theme. `ennp` is the challenge fixture (`scripts/lane-preview-scenario.ts`)
  * at 330m: fourteen lanes, four action states, a retained result and the whole stage path. `--case`, `--cols`, `--rows`
@@ -38,7 +38,7 @@ const CPU_BUDGET_MS = 2;
 const TICK_MS = 85;
 const WARMUP = 6;
 const COLUMNS = [28, 40, 48] as const;
-const ROWS = [5, 8, 12] as const;
+const ROWS = [4, 7, 11] as const;
 const HANDOFF_JOB_AT = 59_400;
 /** The middle of the handoff the job's start causes: 59.4s + 0.7s dwell + half of 1.2s. */
 const HANDOFF_MID = HANDOFF_JOB_AT + CAST_DWELL_MS + HANDOFF_MS / 2;
@@ -166,7 +166,7 @@ function bench(kind: Case, cols: number, rows: number, frames: number, assets: S
 		// The handoff and the challenge stay at their documented moment; the others advance in run time too.
 		const snapshot = handoff ?? ennp ?? snapshotOf(kind, t);
 		let start = performance.now();
-		const picture = stagePicture(snapshot, cols, rows - 1, t, options, "t1", assets);
+		const picture = stagePicture(snapshot, cols, rows, t, options, "t1", assets);
 		const data = encodeStageFrame({ w: picture.w, h: picture.h, rgb: picture.rgb, dark, laneColours: stageLaneColours(snapshot, dark) });
 		const t1Ms = performance.now() - start;
 		start = performance.now();

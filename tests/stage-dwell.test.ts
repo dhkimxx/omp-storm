@@ -6,9 +6,11 @@
  */
 import { describe, expect, test } from "bun:test";
 import type { RunPhase } from "../src/view/appearance.ts";
+import { LANE_MIN_COLUMNS } from "../src/view/lane/frame.ts";
+import { layout, STATE_WORD } from "../src/view/lane/layout.ts";
 import type { LaneIntent, LaneJudgment, LaneMilestone, LanePiece, LaneSnapshot, LaneSpan, LaneState, LaneTrack } from "../src/view/lane/model.ts";
 import { CAST_PHRASE, type CastRule, GATHER_MS, stageTracks } from "../src/view/stage/cast.ts";
-import { stagePhrase } from "../src/view/stage/render-pixels.ts";
+import { stageFrame } from "../src/view/stage/render-braille.ts";
 import { stageScene, LOW_TIER_BEAT_MS, type StageScene } from "../src/view/stage/scene.ts";
 import { CAST_DWELL_MS, type StageMoment, stageAt, stageBusy, stagePlan } from "../src/view/stage/sequencer.ts";
 
@@ -167,9 +169,14 @@ describe("a brief cast never shows", () => {
 		// Motion off shows the record's owl between the gathering and the first busy lane.
 		const still = stageAt(firstLaneAt(2_600), 2_500, false);
 		expect(still).toMatchObject({ species: "owl", caption: { phrase: CAST_PHRASE.solo } });
-		const summary = stagePhrase(prefix(firstLaneAt(2_600), 2_500), 36, 6, false);
-		expect(summary).toContain("대기1");
-		expect(summary).not.toMatch(/올빼미|직접 들여다보는 중/);
+		// The stage names nothing: its rows are dots alone. The graph beside it names the waiting lane, never the cast.
+		const live = prefix(firstLaneAt(2_600), 2_500);
+		const rows = stageFrame(live, 36, 6, 0, { motion: false, colour: "256", dark: true }).map(row => row.replace(/\x1b\[[0-9;]*m/g, ""));
+		expect(rows).toHaveLength(6);
+		for (const row of rows) expect(row).toMatch(/^[\u2800-\u28ff ]{36}$/u);
+		const labels = layout(live, LANE_MIN_COLUMNS, 6).labels.map(label => label.text);
+		expect(labels).toContain(STATE_WORD.reserved);
+		expect(labels.join("\n")).not.toMatch(/올빼미|직접 들여다보는 중/);
 	});
 
 	test("the view keeps its pace while a cast waits out its dwell, so it wakes when the cast reaches the stage", () => {

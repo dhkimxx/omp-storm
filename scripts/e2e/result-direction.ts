@@ -1,21 +1,24 @@
 #!/usr/bin/env bun
 /**
  * Result-first user steering in a real interactive OMP session: one manual Storm run declares three independent
- * answer results, its director waits on a held child, and the user types two ordinary composer messages while the
- * run is active. The first excludes the unstarted UI leaf by user scope; the second asks for the genuinely unmet API
- * result alone to be retried. The fixture proves one run, one extra normal attempt on that lane, no UI spawn, an
- * untouched accepted investigation, the same declared criterion labels at the bound plan, status report and final
- * brief, and the focused declared label plus separate counts on the live chip.
+ * answer results and its director waits on a held child. While the run is active the user excludes the unstarted UI
+ * leaf through the full status view's own action (`a 결과 조정`: a chooser by result name, then a confirmation), and
+ * then types one ordinary composer message that asks for the genuinely unmet API result alone to be retried. The
+ * fixture proves one run, one extra normal attempt on that lane, no UI spawn, an untouched accepted investigation, the
+ * declared labels in the ledger and on the status view read from the screen, the excluded row marked there, and the
+ * official counts with the exclusion apart on the live status row.
  *
  * Usage: bun scripts/e2e/result-direction.ts   (env: see harness.ts; E2E_PORT/E2E_WORK apply)
  */
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { STORM_VERSION } from "../../src/roles.ts";
 import type { RunRecord, RunResult } from "../../src/types.ts";
 import { RUN_APPEARANCE, STORM_MARK } from "../../src/view/appearance.ts";
 import {
 	approveTeam,
 	cancelAll,
+	focused,
 	KEY,
 	LlmCursor,
 	linkPlugin,
@@ -42,7 +45,10 @@ const check = suite.check.bind(suite);
 
 const MAIN = "fake/general-b";
 const SEED = "Storm result-direction fixture transcript.";
-const FIRST_INPUT = "UI는 빼고 API만 계속해";
+/** The full status view's one action, as its key hint draws it, and the words the chooser and its rows are known by. */
+const ADJUST_KEY_HINT = "a 결과 조정";
+const ADJUST_CHOOSER = "결과 조정";
+const EXCLUDE = "제외";
 const RETRY_INPUT = "실패한 API 검증만 다시 해";
 const ORIGIN_LABEL = "원본 행 수";
 const API_LABEL = "API 검증";
@@ -62,6 +68,38 @@ const b64 = (value: unknown): string => `b64:${Buffer.from(JSON.stringify(value)
 const results = (run: RunRecord | undefined): RunResult[] => run?.results ?? [];
 const row = (run: RunRecord | undefined, id: string): RunResult | undefined => results(run).find(candidate => candidate.id === id);
 const allLabels = (text: string): boolean => LABELS.every(label => text.includes(label));
+
+/** The status report on the screen now: from its `≋ STORM · … · v<version>` head down to its key hint. */
+function statusOverlay(tui: Tui): string | undefined {
+	const viewport = tui.screen().viewport;
+	const top = viewport.findIndex(line => line.includes(`${STORM_MARK} · `) && line.includes(` · v${STORM_VERSION}`));
+	const end = viewport.findLastIndex(line => line.includes(OVERLAY_HINT));
+	return top >= 0 && end > top ? viewport.slice(top, end + 1).join("\n") : undefined;
+}
+
+/** The live widget's status row on the screen now: the lowest row that opens with Storm's mark and a run phase. */
+function liveRow(tui: Tui): string | undefined {
+	const phases = Object.values(RUN_APPEARANCE).map(appearance => appearance.label);
+	return tui.screen().viewport.findLast(line => line.startsWith(`${STORM_MARK} · `) && phases.some(label => line.includes(label)) && !/ · v\d+\.\d+\.\d+/.test(line));
+}
+
+/**
+ * Moves the focus of the chooser painted after `from` (it names `title`) down to the first row `wanted` accepts and
+ * picks it; returns the raw offset at the Enter and the row as drawn.
+ */
+async function pickRow(tui: Tui, from: number, title: string, wanted: (row: string) => boolean): Promise<{ at: number; row: string }> {
+	let current = await tui.seen(from, text => (text.includes(title) ? focused(text) : undefined), `the ${title} chooser`, 15_000);
+	for (let move = 0; !wanted(current); move++) {
+		if (move === 10) throw new Error(`the ${title} chooser offered no matching row; the focus ended on ${current}`);
+		const previous = current;
+		const mark = await tui.press(KEY.down, text => {
+			const next = focused(text);
+			return next !== undefined && next !== previous;
+		}, `the next row in the ${title} chooser`, 8_000);
+		current = focused(tui.text(mark))!;
+	}
+	return { at: tui.send(KEY.enter), row: current };
+}
 
 interface NormalizedRow {
 	id: string;
@@ -152,7 +190,7 @@ async function main(): Promise<void> {
 	if (!existsSync(files.configFile) || files.approvals().length === 0) throw new Error("the fixture team was not approved");
 
 	await suite.step(
-		"result-first steering excludes one leaf and retries only the failed API result",
+		"result-first steering excludes one leaf through the status action and retries only the failed API result",
 		async () => {
 			const before = files.runIds();
 			const llm = new LlmCursor(env);
@@ -171,13 +209,6 @@ async function main(): Promise<void> {
 					"the one run to bind the three-result plan",
 				);
 				const runId = bound.runId;
-				const startText = await tui.seen(
-					started,
-					text => (allLabels(text) ? text : undefined),
-					"the first bound plan to list all three declared result labels",
-					30_000,
-				);
-				check("the bound plan lists every declared result label", LABELS.filter(label => startText.includes(label)).length === 3, startText.slice(-500));
 
 				// The independent investigation settles first; the API child is already running and delayed, so the run
 				// stays active while the composer accepts the two human messages.
@@ -191,6 +222,8 @@ async function main(): Promise<void> {
 					60_000,
 					"the accepted investigation and the running API attempt",
 				);
+				const declared = results(prepared).map(value => value.contract?.criterion);
+				check("the bound ledger declares each result label once", LABELS.every(label => declared.filter(criterion => criterion === label).length === 1), JSON.stringify(declared));
 				const originBefore = normalize(row(prepared, "origin-count"));
 				await until(
 					() => {
@@ -202,9 +235,26 @@ async function main(): Promise<void> {
 					"the director's held native wait after the API task",
 				);
 
+				// The full status view is where results are adjusted: it lists every declared result and offers its own key.
 				const runAtFirst = files.run(runId);
-				check("the first steering input arrives while its run is active", runAtFirst?.status === "running", `${runAtFirst?.status}`);
-				const firstMark = await tui.submit(FIRST_INPUT);
+				check("the status action is taken while its run is active", runAtFirst?.status === "running", `${runAtFirst?.status}`);
+				await tui.submit("/storm status");
+				const offered = await until(() => {
+					const shown = statusOverlay(tui);
+					return shown !== undefined && allLabels(shown) ? shown : undefined;
+				}, 30_000, "the status view on the screen with the three result labels");
+				check("the active status view lists the three declared results and offers its adjustment key", offered.includes(ADJUST_KEY_HINT), offered.slice(-800));
+				// Only the explicit key opens the chooser: it names results by label, never an id to type.
+				const chosen = await pickRow(tui, tui.send("a"), ADJUST_CHOOSER, choice => choice.startsWith(EXCLUDE) && choice.includes(UI_LABEL));
+				const options = await tui.selector(chosen.at);
+				const consent = options.find(option => option.includes(EXCLUDE));
+				if (consent === undefined) throw new Error(`excluding ${UI_LABEL} asked no confirmation that excludes: ${options.join(", ")} (picked ${chosen.row})`);
+				check(
+					"excluding asks once more, with a way out, before the plan changes",
+					options.includes("취소") && row(files.run(runId), "ui-preview")?.scope === undefined,
+					`${chosen.row} → ${options.join(", ")}`,
+				);
+				await tui.pick(options, consent);
 				/* The run remains active here; the excluded row is a persisted scope change, never a new run. */
 				const excluded = await until(
 					() => {
@@ -217,29 +267,30 @@ async function main(): Promise<void> {
 				const uiAtExclusion = normalize(row(excluded, "ui-preview"));
 				const originAtExclusion = normalize(row(excluded, "origin-count"));
 				check(
-					"the first native input excludes the unstarted UI leaf without accepting it",
+					"the confirmed status action excludes the unstarted UI leaf without accepting it",
 					uiAtExclusion?.scope === "excluded-by-user" && uiAtExclusion.state !== "accepted" && uiAtExclusion.attempt === undefined && uiAtExclusion.version === undefined && uiAtExclusion.proof === false,
 					JSON.stringify(uiAtExclusion),
 				);
 				check("the excluded leaf keeps its declared contract", uiAtExclusion?.criterion === UI_LABEL, JSON.stringify(uiAtExclusion));
 				check("the accepted independent investigation is untouched by the exclusion", JSON.stringify(originAtExclusion) === JSON.stringify(originBefore), `${JSON.stringify(originBefore)} → ${JSON.stringify(originAtExclusion)}`);
 				check(
-					"no UI worker was spawned by either input",
+					"the exclusion spawned no UI worker",
 					(files.run(runId)?.spawns ?? []).every(spawn => spawn.lane !== "ui-preview" && (spawn.spawnKey ?? "").includes("ui-preview") === false),
 					JSON.stringify((files.run(runId)?.spawns ?? []).map(spawn => [spawn.lane, spawn.spawnKey, spawn.agent])),
 				);
 
-				// The active-run status is the full result surface: every row, including the operator exclusion.
-				const statusAt = await tui.submit("/storm status");
-				await tui.shows(OVERLAY_HINT, statusAt, 30_000);
-				const statusText = await tui.seen(
-					statusAt,
-					text => (allLabels(text) ? text : undefined),
-					"the active status report with all three result labels",
-					30_000,
+				// The status view as a person sees it again: the same three rows, the UI row marked, the exclusion counted apart.
+				await tui.submit("/storm status");
+				const after = await until(() => {
+					const shown = statusOverlay(tui);
+					return shown !== undefined && /제외\s*1/u.test(shown) && allLabels(shown) ? shown : undefined;
+				}, 30_000, "the status view on the screen with the exclusion counted");
+				check("the status view counts the accepted in-scope result apart from the exclusion", /이행\s*1\/2/u.test(after) && /제외\s*1/u.test(after), after.slice(-800));
+				check(
+					"the status view marks the UI result's own row as excluded by the user",
+					after.split("\n").some(line => line.includes(UI_LABEL) && line.includes(`사용자 ${EXCLUDE}`)),
+					after.split("\n").filter(line => line.includes(UI_LABEL)).join(" | "),
 				);
-				check("the status report keeps the same three declared result labels", allLabels(statusText), statusText.slice(-800));
-				check("the status report counts accepted in-scope results apart from the exclusion", /이행\s*1\/2/u.test(statusText) && /제외\s*1/u.test(statusText), statusText.slice(-800));
 				tui.send(KEY.enter);
 
 				// The retry is requested only after the delayed first attempt has settled as a genuinely unmet row.
@@ -261,7 +312,7 @@ async function main(): Promise<void> {
 					JSON.stringify(apiFirst),
 				);
 				const runAtSecond = files.run(runId);
-				check("the retry steering input arrives while the same run is still active", runAtSecond?.status === "running", `${runAtSecond?.status}`);
+				check("the typed retry arrives while the same run is still active", runAtSecond?.status === "running", `${runAtSecond?.status}`);
 				const retryInputAt = Date.now();
 				await tui.submit(RETRY_INPUT);
 				await until(
@@ -269,21 +320,14 @@ async function main(): Promise<void> {
 					20_000,
 					"the retry request to bind to the host-settled attempt",
 				);
+				// The held retry keeps the run live: its status row on the screen keeps the official counts apart, one accepted
+				// in-scope result of two and one exclusion, never folded into each other. It is not the final card.
+				const live = await until(() => {
+					const status = liveRow(tui);
+					return status !== undefined && /이행\s*1\/2/u.test(status) && /제외\s*1/u.test(status) ? status : undefined;
+				}, 30_000, "the live status row with the official counts").catch(() => liveRow(tui) ?? "no live status row");
+				check("the live status row counts one accepted in-scope result of two and the exclusion apart", /이행\s*1\/2/u.test(live) && /제외\s*1/u.test(live), live);
 				writeFileSync(join(env.work, RELEASE_RETRY_ROUND), "");
-
-				// The live chip names the first declared criterion it is focused on and keeps the official counts apart:
-				// one accepted in-scope result, one pending, one operator exclusion. It is not the final card.
-				const liveText = await tui.seen(
-					firstMark,
-					text => {
-						const phaseLabels = Object.values(RUN_APPEARANCE).map(appearance => appearance.label);
-						const live = text.split("\n").some(line => line.includes(STORM_MARK) && phaseLabels.some(label => line.includes(label)));
-						return live && text.includes(API_LABEL) && /이행\s*1\/2/u.test(text) && /제외\s*1/u.test(text) ? text : undefined;
-					},
-					"the live result chip with a declared label and separate counts",
-					30_000,
-				);
-				check("the live result chip keeps a declared label and counts exclusions separately", liveText.includes(API_LABEL) && /이행\s*1\/2/u.test(liveText) && /제외\s*1/u.test(liveText), liveText.slice(-500));
 
 				await until(
 					() => files.run(runId)?.adjustments?.some(entry => entry.kind === "retry" && entry.takenAt !== undefined) || undefined,
@@ -294,7 +338,7 @@ async function main(): Promise<void> {
 				const finalOrigin = normalize(row(final, "origin-count"));
 				const finalApi = normalize(row(final, "api-check"));
 				const finalUi = normalize(row(final, "ui-preview"));
-				check("the two inputs left exactly one Storm run", files.runs().filter(candidate => !before.has(candidate.runId)).length === 1 && final.runId === runId, final.runId);
+				check("the status action and the typed retry left exactly one Storm run", files.runs().filter(candidate => !before.has(candidate.runId)).length === 1 && final.runId === runId, final.runId);
 				check("the ledger keeps all three declared requirements", results(final).length === 3 && new Set(results(final).map(value => value.id)).size === 3, JSON.stringify(results(final).map(value => value.id)));
 				const finalLabels = results(final).flatMap(value => {
 					const criterion = value.contract?.criterion;

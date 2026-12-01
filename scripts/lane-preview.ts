@@ -7,7 +7,7 @@
  *       [--still MS] [--svg FILE] [--png FILE (T1 only)]
  *
  * It redraws in place at the widget's 85 ms tick and restores the terminal on exit; under the picture it prints the
- * run clock, the tier actually on screen (`graph` when the stage does not fit) and its one-line phrase.
+ * run clock, the tier actually on screen (`graph` when the stage does not fit) and the cast's caption (`castLine`).
  * Colour follows `COLORTERM`, `TERM` and `NO_COLOR`; `--colour` can override it. T2 needs true colour and otherwise
  * falls back to T3; `--still` defaults to plain text unless `--colour` is given. With colour on, `--svg` preserves both
  * halves of the cells, including background colours (`NO_COLOR` or `--colour none` strips them). `--png` encodes the T1
@@ -274,7 +274,7 @@ function main(): void {
 				process.stderr.write(`no stage at ${width} columns and ${args.rows} rows\n`);
 				process.exit(2);
 			}
-			const picture = stagePicture(snapshot, parts.stageCols, parts.rows - 1, t, { motion: args.motion, dark: args.dark }, "t1");
+			const picture = stagePicture(snapshot, parts.stageCols, parts.rows, t, { motion: args.motion, dark: args.dark }, "t1");
 			if (!picture.artAvailable) {
 				process.stderr.write(`no T1 director art for this frame at ${width} columns and ${args.rows} rows; use --svg for T2/T3\n`);
 				process.exit(2);
@@ -282,7 +282,7 @@ function main(): void {
 			const data = encodeStageFrame({ w: picture.w, h: picture.h, rgb: picture.rgb, dark: args.dark, laneColours: stageLaneColours(snapshot, args.dark) });
 			writeFileSync(args.png, Buffer.from(data, "base64"));
 			const kib = (data.length / 1024).toFixed(1);
-			process.stderr.write(`wrote ${args.png} (${picture.w}x${picture.h} px, stage ${parts.stageCols}x${parts.rows - 1} cells + phrase row, ${kib} KiB base64 of the ${FRAME_BUDGET_BYTES / 1024} KiB frame budget, ${artName()}): ${picture.phrase}\n`);
+			process.stderr.write(`wrote ${args.png} (${picture.w}x${picture.h} px, stage ${parts.stageCols}x${parts.rows} cells, ${kib} KiB base64 of the ${FRAME_BUDGET_BYTES / 1024} KiB frame budget, ${artName()})\n`);
 			return;
 		}
 		const lines = asDisplayed(laneViewFrame(snapshot, width, t, options(colour), tier));

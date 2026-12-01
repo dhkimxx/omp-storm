@@ -5,7 +5,8 @@
  *   state (work, waiting for the user, finale, lights out, a blocked lane, an accepted lane) differs from the others
  *   by a visible number of pixels, so species and state read from that one frame.
  * - Colour removed: the same comparisons on luminance alone (T1 and T2 pixels as grey), and on the braille tier with
- *   every colour code stripped (dots and words only). Waiting, stopping and the species also differ by phrase.
+ *   every colour code stripped (dots only). The stage writes no words: where a text tier barely separates two states,
+ *   the lane graph's state words or the live header's phase must.
  * - The one-line phrase exists for every species and every row of the table, within 15 characters.
  *
  * Runs on the test-only fake art and, when `assets/stage/index.json` exists, again on the baked art (an unbaked
@@ -13,7 +14,7 @@
  */
 import { existsSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
-import type { RunPhase } from "../src/view/appearance.ts";
+import { RUN_APPEARANCE, type RunPhase } from "../src/view/appearance.ts";
 import { blue, green, grey, pack, red } from "../src/view/lane/colour.ts";
 import type { LaneIntent, LaneMilestone, LaneSnapshot, LaneState, LaneTrack } from "../src/view/lane/model.ts";
 import { laneFrame } from "../src/view/lane/frame.ts";
@@ -117,16 +118,16 @@ function differing(a: Uint8Array, b: Uint8Array): number {
 	return n;
 }
 
-/** The braille tier with its colour codes removed: dots and words only. */
+/** The braille tier with its colour codes removed: dots only. */
 function glyphs(snap: LaneSnapshot, assets: StageAssets): string[] {
 	// A fresh object per call: the braille renderer keeps its last still frame by snapshot identity.
-	return stageFrame({ ...snap }, COLS, ROWS + 1, 0, { motion: false, colour: "256", dark: true }, assets).map(row => row.replace(ANSI, ""));
+	return stageFrame({ ...snap }, COLS, ROWS, 0, { motion: false, colour: "256", dark: true }, assets).map(row => row.replace(ANSI, ""));
 }
 
-/** Cells that differ between two glyph pictures, the phrase row excluded. */
+/** Cells that differ between two glyph pictures. */
 function differingCells(a: readonly string[], b: readonly string[]): number {
 	let n = 0;
-	for (let row = 0; row < a.length - 1; row++) {
+	for (let row = 0; row < a.length; row++) {
 		const x = [...a[row]!];
 		const y = [...b[row]!];
 		for (let i = 0; i < Math.max(x.length, y.length); i++) if (x[i] !== y[i]) n++;
@@ -146,8 +147,8 @@ const report = process.env.STAGE_A11Y_REPORT === "1";
 function brailleInk(rows: readonly string[]): { x: number; rgb: number }[] {
 	const cube = [0, 95, 135, 175, 215, 255];
 	const ink: { x: number; rgb: number }[] = [];
-	// Ignore the phrase and the bottom picture row, where the world draws its floor.
-	for (const row of rows.slice(0, -2)) {
+	// Ignore the bottom picture row, where the world draws its floor.
+	for (const row of rows.slice(0, -1)) {
 		let x = 0;
 		let rgb = 0;
 		for (const token of row.matchAll(/\x1b\[(?:38;2;(\d+);(\d+);(\d+)|38;5;(\d+)|0)m|([⠀-⣿ ])/gu)) {
@@ -170,8 +171,8 @@ for (const [artName, assets] of ASSET_SETS) {
 	test(`light Braille ink keeps arms and waiting amber readable (${artName})`, () => {
 		for (const colour of ["truecolor", "256"] as const) {
 			const options = { motion: false, dark: false, colour };
-			const work = brailleInk(stageFrame(stateSnapshot("octopus", "work"), COLS, ROWS + 1, 0, options, assets));
-			const waiting = brailleInk(stageFrame(stateSnapshot("octopus", "waiting-user"), COLS, ROWS + 1, 0, options, assets));
+			const work = brailleInk(stageFrame(stateSnapshot("octopus", "work"), COLS, ROWS, 0, options, assets));
+			const waiting = brailleInk(stageFrame(stateSnapshot("octopus", "waiting-user"), COLS, ROWS, 0, options, assets));
 			expect(work.filter(({ x, rgb }) => x >= 14 && x <= 24 && (grey(rgb) & 0xff) <= 160).length, colour).toBeGreaterThan(5);
 			expect(waiting.filter(({ x, rgb }) => x >= 6 && x <= 12 && (grey(rgb) & 0xff) <= 128 && red(rgb) > green(rgb) + 12 && green(rgb) > blue(rgb) + 15).length, colour).toBeGreaterThan(2);
 		}
@@ -215,7 +216,7 @@ for (const [artName, assets] of ASSET_SETS) {
 			expect(differing(luminance(gathering, "t1", assets), luminance(speciesSnapshot("octopus"), "t1", assets))).toBe(0);
 		});
 
-		test("every state of every working species reads from one still: by shape in T1 luminance, by shape or words in the text tiers", () => {
+		test("every state of every working species reads from one still: by shape in T1 luminance, by shape or text beside it in the text tiers", () => {
 			const failures: string[] = [];
 			const weak: string[] = [];
 			for (const species of ["octopus", "bee", "ant", "orca"] as const) {
@@ -226,9 +227,10 @@ for (const [artName, assets] of ASSET_SETS) {
 						t1: luminance(snap, "t1", assets),
 						t2: luminance(snap, "t2", assets),
 						braille,
-						phrase: braille[braille.length - 1]!.trim(),
-						// The lane graph beside the stage keeps each lane's state word (principle 4: facts are text).
+						// The lane graph beside the stage keeps each lane's state word, and the live header above it names the run's
+						// phase (principle 4: facts are text).
 						graph: laneFrame({ ...snap }, 90, 0, { motion: false, maxRows: 8, colour: "256", dark: true }).map(row => row.replace(ANSI, "")).join("\n"),
+						header: RUN_APPEARANCE[snap.phases.at(-1)!.phase].label,
 					}] as const;
 				}));
 				const rows: Record<string, Record<string, string>> = {};
@@ -239,7 +241,7 @@ for (const [artName, assets] of ASSET_SETS) {
 						const pa = pictures.get(a)!;
 						const pb = pictures.get(b)!;
 						const d = { t1: differing(pa.t1, pb.t1), t2: differing(pa.t2, pb.t2), braille: differingCells(pa.braille, pb.braille) };
-						const words = pa.phrase !== pb.phrase ? "phrase" : pa.graph !== pb.graph ? "graph" : "-";
+						const words = pa.graph !== pb.graph ? "graph" : pa.header !== pb.header ? "header" : "-";
 						rows[a]![b] = `${d.t1}/${d.t2}/${d.braille} ${words}`;
 						if (d.t1 < MIN_DIFF.t1) failures.push(`${species} ${a} vs ${b} t1: ${d.t1}`);
 						for (const tier of ["t2", "braille"] as const) {
@@ -258,15 +260,16 @@ for (const [artName, assets] of ASSET_SETS) {
 			expect(failures).toEqual([]);
 		});
 
-		test("the stage shows only state and actor counts, never a narrated animal or phase", () => {
+		test("the stage writes no words: every cell is braille dots or blank, and the graph beside it never names the animal", () => {
+			const art = new RegExp(`^[\\u2800-\\u28ff ]{${COLS}}$`, "u");
 			for (const species of ["octopus", "bee", "ant", "orca"] as const) {
 				for (const state of STATES) {
-					const rows = glyphs(stateSnapshot(species, state), assets);
-					const summary = rows.at(-1)!.trim();
-					expect(summary).not.toContain(SPECIES_NAME[species]);
-					if (summary !== "") {
-						for (const token of summary.split("·")) expect(token).toMatch(/^(?:막힘|미충족|대기|수용|보존|검토|제외|외)\d+$/u);
-					}
+					const snap = stateSnapshot(species, state);
+					const rows = glyphs(snap, assets);
+					expect(rows, `${species} ${state}`).toHaveLength(ROWS);
+					for (const row of rows) expect(row, `${species} ${state}`).toMatch(art);
+					const graph = laneFrame({ ...snap }, 90, 0, { motion: false, maxRows: 8, colour: "256", dark: true }).map(row => row.replace(ANSI, "")).join("\n");
+					expect(graph, `${species} ${state}`).not.toContain(SPECIES_NAME[species]);
 				}
 			}
 		});
