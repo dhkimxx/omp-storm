@@ -39,6 +39,7 @@ import type {
 	RunResult,
 	RunSpec,
 	RunAdjustment,
+	Exec,
 	SpawnBlockCode,
 	SpawnRecord,
 	SpawnStop,
@@ -162,6 +163,7 @@ import type {
 	IntegrationAttemptPort, IntegrationControllerPort, IntegrationSelectionReply, QueueReadiness, QueueWrite,
 } from "./integration-controller-port.ts";
 import { buildHandoff, discardStartRecord, newRunId, pruneRuns, publishRun, readRun, REQUEST_LIMIT, resumableRun, RUN_KEEP, writeRun } from "./run.ts";
+import { captureDeclaredPaths, captureRunBaseline, type RunBaselineSnapshot } from "./run-baseline.ts";
 import { carryGoal } from "./goal.ts";
 import { appendRunIndex, summarizeForIndex } from "./run-index.ts";
 import { discardStartPointer, findResumeCandidate, handoffSpec, noteResumePointer, protectedResumeRunIds, resumeSpec, trustedResume, type ResumeTarget } from "./resume.ts";
@@ -1136,6 +1138,10 @@ interface OwnRun {
 	tree?: TreeState;
 	/** The commit the start tree was read against: every later read compares with it, so a commit does not hide a change. */
 	base?: string;
+	/** The starting bytes and dirty/exception summary fixed at this run's own start; never carried from a continuation. */
+	runBaseline?: RunBaselineSnapshot;
+	/** The one declaration-time capture in flight: attempts and further plans wait on it before reading `runBaseline`. */
+	baselineCapture?: Promise<void>;
 	/** The team's activity when Storm sent its last round message: what the next round is expected to move. */
 	progress?: RoundProgress;
 	/** Rounds in a row that moved nothing, as of the last round sent; memory only, a resumed run starts at 0. */
@@ -1158,6 +1164,16 @@ interface OwnRun {
 	directorEdit?: boolean;
 	/** Isolated-integration candidates/receipts for this run; absent until an admission is prepared. */
 	integration?: IntegrationRunState;
+	/** Per-result attempt order: a newer attempt of one result fences only that result's older settlements. */
+	resultEpoch: Map<string, number>;
+	/** The latest settled attempt epoch per result id; a lane-level fence never hides a newer result attempt. */
+	settledResultEpoch: Map<string, number>;
+	/** Tree-observed rows whose declared check found no approved evidence yet, so the round runs the checks once. */
+	treeCheckDeferred: Set<string>;
+	/** The one tree observation in flight: a later observation waits for it so both rows keep one order. */
+	treeRefresh?: Promise<void>;
+	/** Results whose replacement worker was already told about once; a later spawn does not repeat the notice. */
+	replacementNoticed: Set<string>;
 	/** The final record is being built; no new settlement, capture update or selection may mutate the run. */
 	finalizing?: true;
 }
@@ -1195,6 +1211,8 @@ export interface RunControllerDeps {
 	settleEnds?(runId: string): Promise<string | undefined>;
 	/** The work tree's state against `base` (HEAD when absent); absent in hosts and tests that have no git. */
 	tree?(root: string, base?: string): Promise<TreeReading | undefined>;
+	/** The process exec the run-start baseline reads git through; absent falls back to `truncated: true`. */
+	exec?: Exec;
 	/** Every subagent this process has seen in this session (any run): the janitor only cleans those omp has parked. */
 	ledger?(sessionDir: string): AgentEntry[];
 	/** omp's agent dir: the janitor deletes omp records only below its `sessions/`. Absent → no omp record cleanup. */
@@ -1737,6 +1755,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				schema: "storm.run/v1",
 				runId,
 				configHash: hash,
+				workModel: 2,
 				startedAt: iso(this.deps.now()),
 				status: "running",
 				task: task.slice(0, TASK_CHARS),
@@ -1774,6 +1793,10 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				laneAttempt: new Map(),
 				settled: new Map(),
 				settledEpoch: new Map(),
+				resultEpoch: new Map(),
+				settledResultEpoch: new Map(),
+				treeCheckDeferred: new Set(),
+				replacementNoticed: new Set(),
 				notices: [],
 				noticed: new Set(),
 				startableTold: new Set(),
@@ -1798,6 +1821,17 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				if (receipts.length > 400) return refuse("이전 정형 작업 기록이 너무 많아 중복 실행 없이 이어갈 수 없습니다.");
 				if (receipts.length > 0) record.jobs = receipts;
 			}
+			// This run's own starting bytes, never a continuation's: the start snapshot is memory-only and a plan-less
+			// open keeps inside the host's handler deadline.
+			own.runBaseline = await captureRunBaseline({
+				...(this.deps.exec === undefined ? {} : { exec: this.deps.exec }),
+				root: own.root,
+				...(own.base === undefined ? {} : { baseCommit: own.base }),
+				...(plan === undefined ? {} : { plan }),
+				config: own.config,
+				...(planless === undefined ? {} : { deadlineMs: Math.max(0, planless.deadline - this.deps.now()) }),
+			});
+			if (stale()) return gone();
 			if (continued !== undefined && !handoffContinuation) {
 				await this.#restoreCheckpoint(own, continued, plan);
 				const current = await this.deps.loadState(ctx).catch(() => undefined);
@@ -2870,6 +2904,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				if (old !== null && typeof old === "object" && typeof old.id === "string" && !oldRows.has(old.id)) {
 					oldRows.set(old.id, old);
 				}
+			}
+		}
+		// A carried row observed from the tree, or after a director edit, keeps the run-level gate: this continuation
+		// must still get a current independent review before it may finish verified (4.3.1).
+		for (const old of oldRows.values()) {
+			if (old.origin === "tree" || old.observedAfter?.kind === "director-edit") {
+				own.directorEdit = true;
+				break;
 			}
 		}
 		const rows = new Map(own.record.results?.map(row => [row.id, row]));
@@ -4495,6 +4537,22 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// input, or a level stronger than the producer meets now) reopens with everything that consumed it; a weaker
 		// level or a pure lane rename reopens nothing.
 		this.#syncResults(own, previousPlan, satisfied);
+		// Fix every path this plan newly declares before the director can create or rewrite it (4.1.3). The capture is
+		// one serialized promise so an attempt or a later plan waits for the same before state instead of racing it.
+		const baseline = own.runBaseline;
+		if (baseline !== undefined) {
+			const capture = (own.baselineCapture ?? Promise.resolve())
+				.then(() =>
+					captureDeclaredPaths(baseline, {
+						...(this.deps.exec === undefined ? {} : { exec: this.deps.exec }),
+						plan,
+						config: own.config,
+					}),
+				)
+				.catch(() => undefined);
+			own.baselineCapture = capture;
+			await capture;
+		}
 		for (const lane of plan.lanes) {
 			if (lane.job === undefined || historicalJob(own.record, lane.job)?.status !== "unknown") continue;
 			for (const row of own.record.results ?? []) if (row.lane === lane.name) blockedJobRow(row, UNCERTAIN_JOB);
@@ -8446,7 +8504,7 @@ export function summarizeRun(run: RunRecord): string {
 		const userTurns = agents.reduce((sum, agent) => sum + (agent.userTurns ?? 0), 0);
 		const userStops = agents.reduce((sum, agent) => sum + (agent.userStops ?? 0), 0);
 		const user = userTurnCounts(userTurns, userStops);
-		lines.push(`- 서브에이전트: ${agents.length}개 · 재사용 ${reused}개(후속 지시 ${followUps}회)${user.length ? ` · ${user.join(" · ")}` : ""}${cleanup ? ` · ${cleanup}` : ""}`);
+		lines.push(`- 서브에이전트: ${agents.length}개 · 재사용 ${reused}개(후속 지시 ${followUps}회)${user.length ? ` · ${user.join(" · ")}` : ""}${cleanup ? ` · ${cleanup}` : ""}${(run.replacements ?? 0) > 0 ? ` · 교체 ${run.replacements}회` : ""}`);
 	} else if (cleanup) {
 		lines.push(`- ${cleanup}`);
 	}
