@@ -23,18 +23,19 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AttemptSettlement } from "../src/runtime/attempt-bridge.ts";
 import type { AttemptReport } from "../src/runtime/attempt-report.ts";
+import { captureCheckpointProof } from "../src/runtime/checkpoint-import.ts";
 import { answerReviewReceipt } from "../src/runtime/answer-review.ts";
 import { normalizeAnswerText } from "../src/runtime/attempt-collector.ts";
 import { resetAgents } from "../src/runtime/agents.ts";
 import { resetLedger } from "../src/runtime/ledger.ts";
-import { evaluateSettledResults, verifyAnswerReceipt, type AnswerCitation, type ResultEvidenceItem } from "../src/runtime/result-evidence.ts";
+import { evaluateSettledResults, observeExistingArtifact, verifyAnswerReceipt, type AnswerCitation, type ResultEvidenceItem } from "../src/runtime/result-evidence.ts";
 import { treeFingerprint } from "../src/runtime/rounds.ts";
 import { noteResumePointer } from "../src/runtime/resume.ts";
-import { readRun } from "../src/runtime/run.ts";
+import { readRun, writeRun } from "../src/runtime/run.ts";
 import type { TreeReading } from "../src/runtime/tree.ts";
 import type { AgentEntry, PlanLaneResult, RunPlan, RunResult } from "../src/types.ts";
-import { fakeSession, SESSION_TEAM, until, type FakeSession } from "./fake-session.ts";
-import { agentEntry, treeOf } from "./fixtures.ts";
+import { fakeSession, until, type FakeSession } from "./fake-session.ts";
+import { agentEntry, runRecord, treeOf } from "./fixtures.ts";
 
 const T0 = Date.parse("2026-11-20T09:00:00Z");
 const REPORT = "report.json";
@@ -407,43 +408,51 @@ describe("answer receipts through the run", () => {
 	});
 });
 
-describe("existing shared artifact review", () => {
+describe("review of a saved shared artifact", () => {
 	const id = "saved-reference";
 	const content = "historical receipt, exact bytes\n";
-	const sha256 = createHash("sha256").update(content).digest("hex");
+	const digest = sha256(content);
 	const result: PlanLaneResult = { id, kind: "artifact", path: NOTE, criterion: "contains a complete historical receipt" };
 
-	const intake = async (options: { rounds?: number; extra?: PlanLaneResult; check?: string } = {}) => {
+	/** The previous release could record this proof. The current release can still review it on resume. */
+	const resume = async (options: { rounds?: number; extra?: PlanLaneResult } = {}) => {
 		const agents: AgentEntry[] = [];
-		const config = options.check === undefined ? SESSION_TEAM : {
-			...SESSION_TEAM, requiredChecks: [{ name: "receipt-check", argv: ["/bin/sh", "-c", options.check] }],
-		};
-		const h = fakeSession({ root, agents, tree, config, now: () => T0 + 10 });
+		const h = fakeSession({ root, agents, tree, now: () => T0 + 10 });
 		await writeFile(path.join(root, NOTE), content);
-		const runId = await h.start({ task: "review the existing reference", rounds: options.rounds ?? 1 });
-		const artifact = options.check === undefined ? result : { ...result, check: "receipt-check" };
-		const results = options.extra === undefined ? [artifact] : [artifact, options.extra];
+		const observed = await observeExistingArtifact({
+			root, result, attemptId: "adopt:previous", sha256: digest, adoptedAt: T0 + 1,
+		});
+		if (!observed.ok) throw new Error(observed.reason);
+		const { item } = observed;
+		const proof = captureCheckpointProof(item);
+		if (proof === undefined || item.contentVersion === undefined) throw new Error("missing saved artifact proof");
+		const results = options.extra === undefined ? [result] : [result, options.extra];
 		const plan = planFor([{ name: "reference", kind: "code", role: "implementer", results }], { implementer: 1 });
-		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
-		expect(await h.controller.adoptSharedArtifact(h.ctx, id, "0".repeat(64))).toMatchObject({ ok: false });
-		expect(row(h, id)?.state).toBe("pending");
-		expect(await h.controller.adoptSharedArtifact(h.ctx, id, sha256)).toMatchObject({ ok: true });
-		expect(row(h, id)).toMatchObject({ state: "reviewable", proof: { item: { digest: sha256 } } });
-		return { h, agents, runId, plan };
+		const previous = runRecord({
+			runId: "run-previous-shared-artifact", status: "stopped", endReason: "interrupted", request: "review the existing reference", plan,
+			results: [{
+				id, lane: "reference", state: "reviewable", origin: "attempt", contract: result,
+				identity: item.identity, attemptId: item.attemptId, contentVersion: item.contentVersion, proof,
+			}],
+		});
+		await writeRun(h.sessionDir, previous);
+		await noteResumePointer(h.sessionDir, { repoId: h.repo.repoId, root: h.repo.root }, previous);
+		const runId = await h.start({ task: "continue the review", resumeOf: previous.runId, rounds: options.rounds ?? 1 });
+		return { h, agents, runId, plan, previousRunId: previous.runId };
 	};
 
-	test("unchanged shared bytes are accepted only after an exact reviewer verdict", async () => {
-		const { h, agents, runId } = await intake();
+	test("a saved artifact is accepted only after an exact new reviewer verdict", async () => {
+		const { h, agents, runId } = await resume();
 		const receipt = receiptFor(h, runId, id);
-		expect(h.controller.takeAnswerReviewBatch()).toContain(`SHA-256 ${sha256}`);
+		expect(h.controller.takeAnswerReviewBatch()).toContain(`SHA-256 ${digest}`);
 		agents.push(verdict(h, T0 + 15, true, [scopedEntry(id, receipt, "correct", NOTE)]));
 		await h.turn();
 		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === id))
-			.toMatchObject({ state: "accepted", origin: "review", proof: { item: { digest: sha256 } } });
+			.toMatchObject({ state: "accepted", origin: "review", proof: { item: { digest } } });
 	});
 
 	test("the next round queues independent review instead of another producer", async () => {
-		const { h, runId } = await intake({ rounds: 2 });
+		const { h, runId } = await resume({ rounds: 2 });
 		const admission = await h.controller.prepareAttempt({
 			runId, lane: "reference", spawnKey: "reference", parentId: "main", dispatch: "rerun",
 			followUp: false, artifactMode: "shared", startedAt: T0,
@@ -459,7 +468,7 @@ describe("existing shared artifact review", () => {
 
 	test("a same-lane attempt for a different result leaves the pinned artifact waiting for review", async () => {
 		const extra = { id: "new-report", kind: "change", path: REPORT, criterion: "a new report" } satisfies PlanLaneResult;
-		const { h, agents, runId, plan } = await intake({ extra });
+		const { h, agents, runId, plan } = await resume({ extra });
 		const receipt = receiptFor(h, runId, id);
 		const spawnKey = await admit(h, plan, agents, "reference");
 		await answerAttempt(h, runId, "reference", spawnKey, "no-change", "", []);
@@ -469,31 +478,15 @@ describe("existing shared artifact review", () => {
 		await h.controller.finish("interrupted");
 	});
 
-	test.each([
-		["test -s note.md", "accepted", "passed"],
-		["test -s missing.md", "reviewable", "failed"],
-	] as const)("a correct scoped verdict still needs its approved check (%s)", async (check, state, status) => {
-		const { h, agents, runId } = await intake({ rounds: 3, check });
-		agents.push(verdict(h, T0 + 15, true, [scopedEntry(id, receiptFor(h, runId, id), "correct", NOTE)]));
-		const before = h.sent.length;
-		await h.turn();
-		h.timers.fire();
-		await until(async () => h.sent.length > before || (await readRun(h.sessionDir, runId))?.endedAt !== undefined);
-		const current = h.controller.active() ?? await readRun(h.sessionDir, runId);
-		expect(current?.checks?.find(item => item.name === "receipt-check")?.status).toBe(status);
-		expect(current?.results?.find(item => item.id === id)?.state).toBe(state);
-		await h.controller.finish("interrupted");
-	});
-
-	test("a generic tree verdict does not accept a registered artifact", async () => {
-		const { h, agents, runId } = await intake();
+	test("a generic tree verdict does not accept the saved artifact", async () => {
+		const { h, agents, runId } = await resume();
 		agents.push(verdict(h, T0 + 15, true));
 		await h.turn();
 		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === id)?.state).toBe("reviewable");
 	});
 
-	test("a matching receipt cannot accept bytes replaced after intake", async () => {
-		const { h, agents, runId } = await intake();
+	test("a matching receipt cannot accept bytes replaced after resuming", async () => {
+		const { h, agents, runId } = await resume();
 		const receipt = receiptFor(h, runId, id);
 		await writeFile(path.join(root, NOTE), "not the reviewed receipt\n");
 		agents.push(verdict(h, T0 + 15, true, [scopedEntry(id, receipt, "correct", NOTE)]));
@@ -501,18 +494,16 @@ describe("existing shared artifact review", () => {
 		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === id)?.state).toBe("unmet");
 	});
 
-	test("continuation rehashes the same file and issues a new review receipt without another experiment", async () => {
-		const { h, runId: oldRunId } = await intake();
-		const oldReceipt = receiptFor(h, oldRunId, id);
-		const old = await h.controller.finish("interrupted");
-		expect(old?.results?.find(item => item.id === id)?.state).toBe("reviewable");
-		await noteResumePointer(h.sessionDir, { repoId: h.repo.repoId, root: h.repo.root }, old!);
-		const runId = await h.start({ task: "continue the review", resumeOf: oldRunId, rounds: 2 });
-		expect(row(h, id)).toMatchObject({ state: "reviewable", restoredFrom: oldRunId });
+	test("continuation issues a new receipt without rerunning the producer or reusing a verdict", async () => {
+		const { h, agents, runId, previousRunId } = await resume();
+		expect(row(h, id)).toMatchObject({ state: "reviewable", restoredFrom: previousRunId });
+		const previousReceipt = receiptFor(h, previousRunId, id);
 		const fresh = receiptFor(h, runId, id);
-		expect(fresh).not.toBe(oldReceipt);
+		expect(fresh).not.toBe(previousReceipt);
 		expect(h.controller.takeAnswerReviewBatch()).toContain(fresh);
-		await h.controller.finish("interrupted");
+		agents.push(verdict(h, T0 + 15, true, [scopedEntry(id, previousReceipt, "correct", NOTE)]));
+		await h.turn();
+		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === id)?.state).toBe("reviewable");
 	});
 });
 

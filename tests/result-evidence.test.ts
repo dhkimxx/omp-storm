@@ -141,25 +141,6 @@ describe("existing shared artifact evidence", () => {
 		await put(root, "out/ref.txt", `${prefix}ready`);
 		expect((await observeExistingArtifact({ ...input, sha256: digest(prefix), result: { ...result, contains: "x" } })).ok).toBe(false);
 	});
-
-	test("optional approved checks bind the observation without accepting it", async () => {
-		const root = await tempRoot("adopt-check");
-		await put(root, "out/ref.txt", "ready");
-		const input = { root, result: { ...result, check: "unit" }, attemptId: "attempt-1", sha256: digest("ready"), adoptedAt: 1 };
-		const config: StormConfig = { ...TEAM, requiredChecks: [{ name: "unit", argv: ["true"] }] };
-		const hash = configHash(config);
-		const loaded: ConfigLoad = { status: "ok", path: path.join(root, "config.json"), config, hash, warnings: [] };
-		const approval = approvalRecord(hash, { approvedAt: "2026-01-01T00:00:00.000Z" });
-		const checks = { config: loaded, approval, treeFingerprint: "tree-1" };
-		expect(await observeExistingArtifact(input)).toMatchObject({ ok: true, item: { state: "reviewable" } });
-		const report = reportFor(hash, [{ name: "unit", status: "passed" }]);
-		expect(await observeExistingArtifact({ ...input, checks: { ...checks, report } })).toMatchObject({
-			ok: true, item: { state: "reviewable", check: { name: "unit", status: "passed", configHash: hash, tree: "tree-1" } },
-		});
-		expect((await observeExistingArtifact({ ...input, checks: { ...checks, report, treeFingerprint: "other-tree" } })).ok).toBe(false);
-		const failed = reportFor(hash, [{ name: "unit", status: "failed" }]);
-		expect((await observeExistingArtifact({ ...input, checks: { ...checks, report: failed } })).ok).toBe(false);
-	});
 });
 
 describe("shared change evidence", () => {

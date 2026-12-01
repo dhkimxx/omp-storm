@@ -904,19 +904,16 @@ async function evaluateChange(
 
 // ── Artifact evidence ───────────────────────────────────────────────────────────────────────
 
-/** Attest to the exact bytes of an already-present plan artifact; a separate review and any approved check still apply. */
+/** Re-read the exact bytes behind a saved shared-artifact proof without granting a verdict. */
 export async function observeExistingArtifact(input: {
 	root: string;
 	result: LaneResult;
 	attemptId: string;
 	sha256: string;
 	adoptedAt: number;
-	signal?: AbortSignal;
-	checks?: ApprovedCheckEvidence;
 }): Promise<{ ok: true; item: ResultEvidenceItem } | { ok: false; reason: string }> {
 	const fail = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
-	const { result, attemptId, sha256: expected, adoptedAt, signal, checks } = input;
-	if (signal?.aborted) return fail("기존 산출물 확인이 취소되었습니다.");
+	const { result, attemptId, sha256: expected, adoptedAt } = input;
 	if (typeof expected !== "string" || expected.length !== 64 || !DIGEST.test(expected)) return fail("SHA-256은 소문자 16진수 64자리여야 합니다.");
 	if (typeof attemptId !== "string" || !ATTEMPT_REF.test(attemptId) || UNSAFE_LINE.test(attemptId)) return fail("호스트 시도 id가 올바르지 않습니다.");
 	if (!Number.isSafeInteger(adoptedAt) || adoptedAt <= 0) return fail("기존 산출물 확인 시각이 올바르지 않습니다.");
@@ -942,17 +939,10 @@ export async function observeExistingArtifact(input: {
 	} catch {
 		return fail("작업 트리에서 선언된 산출물 파일을 읽을 수 없습니다.");
 	}
-	if (signal?.aborted) return fail("기존 산출물 확인이 취소되었습니다.");
 	if (state.kind !== "file") return fail(`산출물을 일반 파일로 읽을 수 없습니다(${unsafeDetail(state) ?? state.kind}).`);
 	if (state.truncated || state.bytes !== state.content.length) return fail("산출물 전체를 읽어 SHA-256을 확인할 수 없습니다.");
-	if (state.digest !== expected) return fail("산출물의 SHA-256이 입력한 값과 다릅니다.");
+	if (state.digest !== expected) return fail("산출물의 SHA-256이 저장된 값과 다릅니다.");
 	if (declared.contains !== undefined && !fileContentIncludes(state, declared.contains)) return fail("산출물 내용에 요구 문자열이 없습니다.");
-	let checkView: ResultCheckView | undefined;
-	if (check !== undefined && checks !== undefined) {
-		const checked = evaluateCheck(checks, check);
-		if (!checked.ok) return checked;
-		checkView = { name: check, status: checked.evidence.status, configHash: checked.configHash, tree: checked.tree };
-	}
 	const item: ResultEvidenceItem = {
 		id: declared.id,
 		identity: resultContractIdentity(result),
@@ -963,7 +953,6 @@ export async function observeExistingArtifact(input: {
 		path: relative,
 		digest: state.digest,
 		adoptedAt,
-		...(checkView === undefined ? {} : { check: checkView }),
 	};
 	const contentVersion = contentVersionOf(item);
 	if (contentVersion === undefined) return fail("산출물의 내용 버전을 확인할 수 없습니다.");

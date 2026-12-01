@@ -50,7 +50,6 @@ import {
 } from "./flows.ts";
 import { serialized } from "./fsutil.ts";
 import { execPort, ompBinary } from "./omp.ts";
-import { RESULT_ID_RE } from "./plan/validate.ts";
 import { directorFileChange, pathOf } from "./policy/director.ts";
 import {
 	DIRECTOR_CONTROL_REASON,
@@ -314,7 +313,6 @@ const SHORTCUTS = [
 	{ value: "status", label: "status", description: "현황만 보기(메뉴 없음)" },
 	{ value: "models", label: "models", description: "모델 점검" },
 	{ value: "agents", label: "agents", description: "워커 목록(레인, 허브에서 보이는 이름)" },
-	{ value: "adopt", label: "adopt", description: "기존 공유 산출물을 검토에 제출 (<결과 id> <SHA-256>)" },
 	{ value: "auto", label: "auto", description: "자동 위임 켜기/끄기(이 세션)" },
 	{ value: "view", label: "view", description: "레인 뷰 켜기/끄기(이 세션)" },
 	{ value: "setup", label: "setup", description: "팀 다시 설정" },
@@ -6323,24 +6321,6 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 					}
 					const outcome = await runs.adjust(ctx, { kind: request.kind, target: request.id, exact: true, source: "command" });
 					ui.notify(outcome.ok ? outcome.text : `Storm 실행 조정을 적용하지 않았습니다: ${outcome.reason}`, outcome.ok ? "info" : "warning");
-					return;
-				}
-				if (/^adopt(?=\s|$)/.test(input)) {
-					const [, id, sha256, extra] = input.split(/\s+/);
-					if (id === undefined || !RESULT_ID_RE.test(id) || sha256 === undefined || !/^[0-9a-f]{64}$/.test(sha256) || extra !== undefined) {
-						ui.notify("사용법: /storm adopt <결과 id> <SHA-256> (소문자 16진수 64자)", "warning");
-						return;
-					}
-					if (ctx.mode !== "tui" || !ctx.hasUI || ctx.agent.kind !== "main") {
-						ui.notify("기존 공유 산출물 제출은 메인 세션의 터미널에서 사용자가 직접 할 수 있습니다.", "warning");
-						return;
-					}
-					if (!stillOwner()) {
-						ui.notify("대화가 바뀌어 이전 세션의 실행에 산출물을 제출하지 않았습니다. 새 대화에서 현재 실행 상태를 확인하세요.", "warning");
-						return;
-					}
-					const outcome = await runs.adoptSharedArtifact(ctx, id, sha256);
-					ui.notify(outcome.ok ? outcome.text : `Storm이 기존 공유 산출물을 제출하지 않았습니다: ${outcome.reason}`, outcome.ok ? "info" : "warning");
 					return;
 				}
 				const env = flowEnv(ctx, startRun);

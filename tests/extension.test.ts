@@ -4256,6 +4256,12 @@ describe("native ask decisions", () => {
 	});
 });
 
+test("/storm offers current shortcuts but not the retired adopt command", () => {
+	const names = (fakeOmp(project).completions("") ?? []).map(entry => entry.value);
+	expect(names).toContain("status");
+	expect(names).not.toContain("adopt");
+});
+
 describe("the lane view switch (command)", () => {
 	test("/storm view is offered next to auto, described in Korean, and nothing else changed", () => {
 		const omp = fakeOmp(project);
