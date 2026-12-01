@@ -1778,6 +1778,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			if (!closed.ok) throw new Error(closed.reason);
 		},
 		tree: (root, base) => treeAgainst(exec, root, base),
+		exec,
 		// Cleanup inventory only: the janitor passes the session it is sweeping, never a process-wide view.
 		ledger: sessionDir => listAgents({ scope: sessionDir }),
 		agentDir: pi.pi.getAgentDir(),

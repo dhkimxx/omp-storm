@@ -362,6 +362,8 @@ export interface SessionOptions {
 	agents?: AgentEntry[] | (() => AgentEntry[]);
 	/** The work tree the controller reads, with the root and base it passed; absent → no tree dep, as in a host without git. */
 	tree?: (root: string, base?: string) => TreeReading | undefined | Promise<TreeReading | undefined>;
+	/** The process exec the run-start baseline reads git through; absent → `truncated: true`, as without git. */
+	exec?: RunControllerDeps["exec"];
 	/** What the session reports while Storm decides; idle and empty unless the test says otherwise. */
 	hold?: Partial<SessionHold>;
 	/** The whole process ledger; the run's agents when absent. */
@@ -475,6 +477,7 @@ export function fakeSession(opts: SessionOptions): FakeSession {
 		now: opts.now ?? Date.now,
 		agents: () => (typeof opts.agents === "function" ? opts.agents() : (opts.agents ?? [])),
 		...(opts.tree ? { tree: async (root: string, base?: string) => opts.tree!(root, base) } : {}),
+		...(opts.exec ? { exec: opts.exec } : {}),
 		timers: timers.api,
 		...(opts.timings === undefined ? {} : { timings: opts.timings }),
 		lease,

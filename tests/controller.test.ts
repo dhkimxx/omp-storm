@@ -2852,6 +2852,13 @@ describe("run summary", () => {
 		expect(read).toContain("시도별 실행 모델 관측 1, 승인 밖 1(멈춤)");
 	});
 
+	test("a run that replaced idle workers shows the count at the end of the subagent line", () => {
+		const withAgents = { ...base, agents: [agent()] };
+		expect(summarizeRun(withAgents)).not.toContain("교체");
+		expect(summarizeRun({ ...withAgents, replacements: 0 })).toBe(summarizeRun(withAgents));
+		expect(summarizeRun({ ...withAgents, replacements: 2 }).split("\n")[2]).toContain("교체 2회");
+	});
+
 	test("stays within five lines when every line is present; the director line carries its numbers", () => {
 		const run: RunRecord = {
 			...base,
@@ -2920,6 +2927,62 @@ describe("run summary", () => {
 
 describe("run plan", () => {
 	const plan = { lanes: [{ name: "a", kind: "code" as const, role: "implementer" }], workers: { implementer: 1 }, submittedAt: "2026-11-20T09:00:00.000Z" };
+
+	test("a run records the work model and fixes its starting baseline", async () => {
+		const h = session();
+		const runId = await h.start();
+		expect((await readRun(h.sessionDir, runId))?.workModel).toBe(2);
+		await h.controller.finish("shutdown");
+	});
+
+	test("setPlan fixes each newly declared path before it returns, through the exec port", async () => {
+		const calls: string[][] = [];
+		const deferred = Promise.withResolvers<void>();
+		let gate: Promise<void> | undefined;
+		const h = session({
+			tree: () => treeAt(),
+			exec: async (_command: string, args: string[]) => {
+				calls.push(args);
+				if (gate !== undefined && args.includes("ls-files") && args.includes("notes/out.md")) await gate;
+				const tags = args.includes("ls-files") && args.includes("-t") ? "H notes/out.md\0" : "";
+				return { stdout: tags, stderr: "", code: 0 };
+			},
+		});
+		await h.start();
+		calls.length = 0;
+		const plan: RunPlan = {
+			lanes: [{ name: "write", kind: "code", role: "implementer", results: [{ id: "note", kind: "change", criterion: "writes the note", path: "notes/out.md" }] }],
+			workers: { implementer: 1 },
+			submittedAt: "2026-11-20T09:00:00.000Z",
+		};
+		gate = deferred.promise;
+		let resolved = false;
+		const applying = h.controller.setPlan(h.ctx, plan).then(result => {
+			resolved = true;
+			return result;
+		});
+		await until(() => calls.some(args => args.includes("ls-files") && args.includes("notes/out.md")));
+		expect(resolved).toBe(false);
+		deferred.resolve();
+		expect(await applying).toEqual({ ok: true });
+		// The clean standard file was read under `diff --quiet <base>` before its declared path was frozen.
+		expect(calls.some(args => args.includes("diff") && args.includes("--quiet") && args.includes("notes/out.md"))).toBe(true);
+		await h.controller.finish("shutdown");
+	});
+
+	test("a plan whose baseline capture fails is still applied, leaving the failure for later admissions", async () => {
+		const h = session();
+		await h.start();
+		const files = Array.from({ length: 33 }, (_, index) => `wide-${index}.txt`);
+		const wide: RunPlan = {
+			lanes: [{ name: "wide", kind: "code", role: "implementer", files, results: [{ id: "wide-change", kind: "change", criterion: "changes every file" }] }],
+			workers: { implementer: 1 },
+			submittedAt: "2026-11-20T09:00:00.000Z",
+		};
+		expect(await h.controller.setPlan(h.ctx, wide)).toEqual({ ok: true });
+		expect(h.controller.active()?.plan).toEqual(wide);
+		await h.controller.finish("shutdown");
+	});
 
 	test("setPlan needs an active run; the plan reaches the ledger, the live record and the final record", async () => {
 		const h = session();
