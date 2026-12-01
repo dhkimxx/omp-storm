@@ -52,6 +52,8 @@ const COMPACT_CAPS: Caps = { criterionChars: 40, criterionBytes: 140, containsCh
 
 /** The opening sentence: the verdict is by the declared results, not by what the worker says. */
 export const CONTRACT_HEADER = "Storm이 아래 결과로 완료를 판정합니다. 보고 문장은 근거가 아닙니다.";
+/** §7.3: the last line of every block; what the worker's report must lead with, and what a declaration alone is worth. */
+export const CONTRACT_REPORT_NOTE = "보고: 마칠 때 바꾼 파일(path:줄), 실행한 확인 명령과 종료 코드, 못 한 부분(막힌 이유)을 첫머리에 적으세요. 완료 선언만으로는 수용되지 않으며 Storm이 파일·검사·독립 리뷰로 판정합니다.";
 /** Shown instead of the expected literal of an `answer` result. */
 export const ANSWER_CONTAINS_NOTE = "근거 줄의 내용은 Storm이 직접 확인합니다.";
 /** The scope line of an isolated item: the paths are relative to its own checkout. */
@@ -76,10 +78,11 @@ export const RETAINED_SOURCE_NOTE = "판정 근거는 부모 작업 트리가 �
 /** §5: a placement outside a plan has no recorded isolation fact on this host, so its work location is not established. */
 export const PLANLESS_PLACEMENT_NOTE = "계획 밖 배치의 작업 위치는 기록에 없을 수 있으니 호스트 기록에서 확인하세요.";
 /**
- * Fault 6: the lane names a plan reply shows are the director's own key for each lane. Once this run places the lane,
- * `agent://<lane name>` reaches that worker (the host handle is in the result); the reply must say so.
+ * §3.1/§7.2: A task item's `name` is the only channel that binds a worker to declared results: exactly a lane name
+ * (the whole lane) or a result id (that one result). Any other name, or none, is an activity that changes no row.
+ * Work on a placed worker continues with `write agent://<id>`, not a new spawn.
  */
-export const LANE_ADDRESS_HINT = "레인 이름은 이 실행이 그 레인을 스폰한 뒤 agent://<레인 이름>으로 부를 수 있습니다. 호스트가 붙인 실제 핸들은 결과의 agent와 storm status에 나옵니다.";
+export const LANE_ADDRESS_HINT = "결과를 만들거나 고치는 task는 name에 레인 이름(또는 개별 결과 id)을 그대로 적으세요(미지정·다른 이름은 판정과 무관한 보조 활동으로 기록됨). 스폰한 뒤 보완·후속 지시는 새 스폰 대신 write agent://<레인 이름>(또는 agent://<결과 id>, 실제 핸들은 결과의 agent와 storm status에 표시)으로 이어 가세요.";
 /**
  * Fault 7: the per-role worker count beside a plan is a plan fact, not a limit. The host's `task.maxConcurrency` and the
  * write order decide how many run at once. Every surface that shows the number carries this note.
@@ -253,15 +256,21 @@ function ruleLines(results: readonly PlanLaneResult[], options: { isolated: bool
 export interface LaneContractOptions {
 	/** Whether this task item runs in its own checkout. Per item (from placement), never a global flag. */
 	isolated: boolean;
+	/**
+	 * The results this attempt was bound to (a task item that named result ids). Absent means every result the lane
+	 * declares; present means exactly those ids, in lane order. An id the lane does not declare renders nothing.
+	 */
+	targetResults?: readonly string[];
 }
 
 /**
- * The block for one lane and one task item, or undefined when the lane declares no results (nothing is judged by
- * them). At most `CONTRACT_MAX_BYTES` UTF-8 bytes, cut after a whole result; a cut block ends with a line that says how
- * many results it shows.
+ * The block for one lane and one task item, or undefined when no result is bound to it (nothing is judged by them).
+ * At most `CONTRACT_MAX_BYTES` UTF-8 bytes, cut after a whole result; a cut block ends with a line that says how many
+ * results it shows, and every block ends with the completion report rule.
  */
 export function laneContractText(lane: PlanLane, options: LaneContractOptions): string | undefined {
-	const results = lane.results ?? [];
+	const named = options.targetResults === undefined ? undefined : new Set(options.targetResults);
+	const results = (lane.results ?? []).filter(result => named === undefined || named.has(result.id));
 	if (results.length === 0) return undefined;
 	const full = render(lane, results, options, FULL_CAPS);
 	if (full.shownCount > 0) return full.text;
@@ -284,7 +293,11 @@ function render(lane: PlanLane, results: readonly PlanLaneResult[], options: Lan
 		const lines = [...head, ...ruleLines(results.slice(0, shownCount), options), ...units.slice(0, shownCount).flat()];
 		if (shownCount < results.length) lines.push(`…(결과 ${results.length}개 중 ${shownCount}개 표시)`);
 		text = lines.join("\n");
-		if (byteLength(text) <= CONTRACT_MAX_BYTES) return { text, shownCount };
+		if (byteLength(text) <= CONTRACT_MAX_BYTES) {
+			// The report rule is the last line only when it costs no result or scope: results come first.
+			const withNote = `${text}\n${CONTRACT_REPORT_NOTE}`;
+			return { text: byteLength(withNote) <= CONTRACT_MAX_BYTES ? withNote : text, shownCount };
+		}
 	}
 	return { text, shownCount: 0 };
 }

@@ -1,5 +1,6 @@
 import { formatUsd } from "../policy/spawn.ts";
-import type { RunRecord, UnplannedDelivery } from "../types.ts";
+import { roleTitle } from "../roles.ts";
+import type { RoleId, RunRecord, UnplannedDelivery } from "../types.ts";
 import { userTurnCounts } from "../report/agents.ts";
 
 /** The most deliveries one run record keeps; the count past it stays in `unplannedCount`. Oldest are dropped first. */
@@ -33,6 +34,38 @@ export function unplannedTotal(run: { readonly unplanned?: RunRecord["unplanned"
 	const kept = Array.isArray(run.unplanned) ? run.unplanned.length : 0;
 	const counted = typeof run.unplannedCount === "number" && Number.isFinite(run.unplannedCount) ? Math.max(0, Math.floor(run.unplannedCount)) : 0;
 	return Math.max(kept, counted);
+}
+
+/** The most result ids or lane names one settlement notice names; the rest stay a count so the line stays one line. */
+const PENDING_SHOWN_MAX = 3;
+/** A result id or lane name is director/plan text, never a new paragraph. */
+const TARGET_SHOWN_MAX = 48;
+
+/**
+ * §7.2: when a delivery that named no result settles while an answer, an isolated artifact or a result-less plan lane
+ * is still open for the same role, the director is told the one way to address it: the exact id or lane name in the
+ * task item's `name`. Never a refusal; absent pending work there is nothing to say.
+ */
+export function activitySettlementNotice(input: {
+	agentId: string;
+	role?: RoleId;
+	pendingResultIds: readonly string[];
+	pendingLaneNames: readonly string[];
+}): string | undefined {
+	const results = input.pendingResultIds.filter(id => id.trim() !== "").slice(0, PENDING_SHOWN_MAX);
+	const lanes = input.pendingLaneNames.filter(name => name.trim() !== "").slice(0, PENDING_SHOWN_MAX);
+	if (results.length === 0 && lanes.length === 0) return undefined;
+	const quoted = (value: string): string => `'${clip(value, TARGET_SHOWN_MAX)}'`;
+	const resultIds = results.map(quoted).join(", ");
+	const laneNames = lanes.map(quoted).join(", ");
+	const target =
+		results.length > 0 && lanes.length > 0
+			? `공식 결과 ${resultIds} 제출이나 계획 레인 ${laneNames} 완료가 목적이면`
+			: results.length > 0
+				? `공식 결과 ${resultIds} 제출이 목적이면`
+				: `계획 레인 ${laneNames} 완료가 목적이면`;
+	const role = input.role === undefined ? "" : `(${roleTitle(input.role)})`;
+	return `[storm:무계획] 워커 ${clip(input.agentId, AGENT_SHOWN_MAX)}${role}: 지명 없는 보조 활동이 정산되었습니다. ${target} task의 name에 그 이름을 정확히 적어 보내세요.`;
 }
 
 /** What the delivery views read: the record may hold any of these parts. */

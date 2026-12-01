@@ -12,7 +12,7 @@ import { PLAN_MODE_START_REFUSAL } from "../src/runtime/controller.ts";
 import { resetAgents } from "../src/runtime/agents.ts";
 import { resetLedger } from "../src/runtime/ledger.ts";
 import { readRun, writeRun } from "../src/runtime/run.ts";
-import { unplannedLine } from "../src/runtime/unplanned.ts";
+import { activitySettlementNotice, unplannedLine } from "../src/runtime/unplanned.ts";
 import { loadProjectState } from "../src/state.ts";
 import type { RunRecord, UnplannedDelivery } from "../src/types.ts";
 import { renderCloseout } from "../src/view/closeout.ts";
@@ -27,6 +27,30 @@ const finished = (over: Partial<RunRecord> = {}): RunRecord =>
 afterEach(() => {
 	resetLedger();
 	resetAgents();
+});
+
+describe("the activity settlement hint", () => {
+	test("names the pending result and lane when an unnamed activity settles, in one line", () => {
+		const text = activitySettlementNotice({ agentId: "worker-1", role: "implementer", pendingResultIds: ["report"], pendingLaneNames: ["docs"] }) as string;
+		expect(text.split("\n")).toHaveLength(1);
+		expect(text).toContain("워커 worker-1(구현)");
+		expect(text).toContain("공식 결과 'report' 제출이나 계획 레인 'docs' 완료가 목적이면 task의 name에 그 이름을 정확히 적어 보내세요.");
+	});
+
+	test("names only the side that is pending, and says nothing when nothing is", () => {
+		expect(activitySettlementNotice({ agentId: "w", pendingResultIds: ["r"], pendingLaneNames: [] })).toContain("공식 결과 'r' 제출이 목적이면");
+		expect(activitySettlementNotice({ agentId: "w", pendingResultIds: [], pendingLaneNames: ["lane"] })).toContain("계획 레인 'lane' 완료가 목적이면");
+		expect(activitySettlementNotice({ agentId: "w", pendingResultIds: [], pendingLaneNames: [] })).toBeUndefined();
+		expect(activitySettlementNotice({ agentId: "w", pendingResultIds: ["  "], pendingLaneNames: [""] })).toBeUndefined();
+	});
+
+	test("bounded: at most three ids per side and no newline from a corrupt host id", () => {
+		const text = activitySettlementNotice({ agentId: "w\n- injected", pendingResultIds: ["a", "b", "c", "d"], pendingLaneNames: [] }) as string;
+		expect(text.split("\n")).toHaveLength(1);
+		expect(text).toContain("'a', 'b', 'c'");
+		expect(text).not.toContain("'d'");
+		expect(text).not.toContain("- injected\n");
+	});
 });
 
 describe("the closeout card", () => {

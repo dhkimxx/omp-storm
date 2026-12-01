@@ -884,6 +884,26 @@ describe("buildRoundMessage", () => {
 	test("the last-round sentence appears only in the last round", () => {
 		expect(message(4, 4).split("\n").length).toBe(message(3, 4).split("\n").length + 1);
 	});
+
+	test("a director edit that left every declared result reviewable sends the reviewer, not a worker rerun", () => {
+		const gate = unverified({ cause: "results", result: "r1", resultState: "reviewable" });
+		const plain = buildRoundMessage({ runId: "run-7", round: 2, maxRounds: 4, gate, reviewer: "storm-reviewer" });
+		const edited = buildRoundMessage({ runId: "run-7", round: 2, maxRounds: 4, gate, reviewer: "storm-reviewer", directorReview: true });
+		expect(edited).toContain("director's own edit");
+		expect(edited).toContain("have an approved reviewer verify the current tree");
+		expect(edited.split("\n").length).toBe(plain.split("\n").length + 1);
+		expect(plain).not.toContain("director's own edit");
+	});
+
+	test("results newly observed outside an attempt are named as such, capped at three, and absent without input", () => {
+		const gate = unverified({ cause: "lanes", lane: "docs" });
+		const base = buildRoundMessage({ runId: "run-7", round: 2, maxRounds: 4, gate, reviewer: "storm-reviewer" });
+		const text = buildRoundMessage({ runId: "run-7", round: 2, maxRounds: 4, gate, reviewer: "storm-reviewer", treeObserved: ["r1", "r2", "r3", "r4"] });
+		for (const id of ["r1", "r2", "r3"]) expect(text).toContain(`Result \`${id}\` changed in the current tree (observed outside any attempt; author unknown).`);
+		expect(text).not.toContain("r4");
+		expect(text).not.toContain("The team changed files");
+		expect(base).not.toContain("observed outside any attempt");
+	});
 });
 
 describe("declared results", () => {
