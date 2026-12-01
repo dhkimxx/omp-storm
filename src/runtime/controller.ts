@@ -5104,17 +5104,36 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	#planLanes(own: OwnRun, agents: readonly AgentEntry[]): CoverageLane[] | undefined {
 		const plan = own.record.plan;
 		if (plan === undefined) return undefined;
+		const rows = own.record.results ?? [];
 		const remaining = new Set(own.lanes.remaining(plan, agents, this.#failedIds(own, agents)));
+		const excludedIds = new Set(rows.filter(row => row.scope === "excluded-by-user").map(row => row.id));
+		// A resultless review lane may be satisfied by the run's own review, not only by a settlement under the lane's
+		// name: the approved reviewer that wrote nothing and delivered a verdict is the review such a lane declares.
+		const reviewer = usableRole(own.config, "reviewer")?.agent;
+		const reviewed = reviewer !== undefined && agents.some(agent =>
+			agent.role === "reviewer" && agent.name === reviewer && (agent.changes ?? 0) === 0 && (agent.review?.reviews ?? 0) > 0);
 		for (const lane of plan.lanes) {
 			if (lane.job !== undefined && own.record.jobs?.some(job => job.name === lane.job && job.lane === lane.name && job.status === "passed" &&
 				(own.restoredLanes.has(lane.name) || job.attemptId?.startsWith(`job:${own.record.runId}:`)))) remaining.delete(lane.name);
 			if (this.#hasKeptLaneResults(own, lane)) remaining.delete(lane.name);
+			const declared = (lane.results ?? []).filter(result => !excludedIds.has(result.id));
+			if (declared.length > 0 && lane.job === undefined) {
+				// A lane that declares results is done by its rows, not by its spawn history: a director edit or a restored
+				// submission makes them reviewable with no worker, and one open row keeps a settled worker's lane pending.
+				const held = declared.every(result => {
+					const row = rows.find(candidate => candidate.id === result.id);
+					return row?.state === "reviewable" || row?.state === "accepted";
+				});
+				if (held) remaining.delete(lane.name);
+				else remaining.add(lane.name);
+			} else if (lane.job === undefined && (lane.results?.length ?? 0) === 0 && (lane.kind === "review" || lane.role === "reviewer") && reviewed) {
+				remaining.delete(lane.name);
+			}
 		}
-		for (const row of own.record.results ?? []) {
+		for (const row of rows) {
 			if (row.scope === "excluded-by-user") continue;
 			if (row.lane !== undefined && (row.state === "pending" || row.state === "unmet")) remaining.add(row.lane);
 		}
-		const excludedIds = new Set((own.record.results ?? []).filter(row => row.scope === "excluded-by-user").map(row => row.id));
 		return plan.lanes
 			.filter(lane => {
 				const results = lane.results ?? [];

@@ -3304,6 +3304,105 @@ describe("declared results", () => {
 		expect(run?.agents?.some(item => item.role === "reviewer")).not.toBe(true);
 	});
 
+	test("a declared lane is done by its rows, not its spawn history, once every row is reviewable", async () => {
+		const h = session({ agents: [] });
+		const runId = await h.start();
+		const target = "director-edited.txt";
+		const plan = planFor(
+			[
+				{
+					name: "write",
+					kind: "code",
+					role: "implementer",
+					files: [target],
+					results: [{ id: "written", kind: "change", criterion: "the file holds the new bytes", path: target }],
+				},
+			],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const settled = async () => (await h.controller.laneReadiness(plan, new Set(["write"]))).get("write")?.settled;
+		expect(await settled()).toBe(false);
+		// No worker is admitted for this lane: the row becomes reviewable from observed bytes alone, as a director edit does.
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey: "storm-implementer", parentId: "main", dispatch: "d1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "edited\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "write",
+			spawnKey: "storm-implementer",
+			parentId: "main",
+			dispatch: "d1",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey: "storm-implementer", attemptId: "task:d1:storm-implementer" }),
+			citations: [],
+		});
+		expect(h.controller.active()?.results?.find(item => item.id === "written")).toMatchObject({ state: "reviewable" });
+		expect(await settled()).toBe(true);
+	});
+
+	test("an approved reviewer verdict alone completes a resultless review lane", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		await h.start();
+		const plan = planFor([{ name: "ReviewGuide", kind: "review", role: "reviewer", goal: "review the change" }], { reviewer: 1 });
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const settled = async () => (await h.controller.laneReadiness(plan, new Set(["ReviewGuide"]))).get("ReviewGuide")?.settled;
+		expect(await settled()).toBe(false);
+		// The reviewer ran as an Activity without the lane's name; its verdict is still this lane's review.
+		agents.push(verdict(T0 + 1, true, F0));
+		expect(await settled()).toBe(true);
+	});
+
+	test("a reviewer verdict does not complete a resultless legacy lane, which still waits for a lane settlement", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		await h.start();
+		const plan = planFor([{ name: "probe", kind: "code", role: "implementer", goal: "legacy work" }], { implementer: 1 });
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const settled = async () => (await h.controller.laneReadiness(plan, new Set(["probe"]))).get("probe")?.settled;
+		expect(await settled()).toBe(false);
+		agents.push(verdict(T0 + 1, true, F0));
+		expect(await settled()).toBe(false);
+		completeLane(h, plan, agents);
+		expect(await settled()).toBe(true);
+	});
+
+	test("a job lane with a reviewer role is not completed by a reviewer verdict alone", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		// A job lane is authority from its run definition, so it is bound as-is rather than through the plan tool's schema.
+		const plan: RunPlan = {
+			lanes: [{ name: "audit-job", kind: "review", role: "reviewer", job: "audit" }],
+			workers: { reviewer: 1 },
+			submittedAt: "2026-11-20T09:00:00.000Z",
+		};
+		const started = await h.controller.startWithPlan(h.ctx, ask("audit"), plan);
+		if (!started.ok) throw new Error(started.reason);
+		expect((await h.controller.laneReadiness(plan, new Set(["audit-job"]))).get("audit-job")?.settled).toBe(false);
+		agents.push(verdict(T0 + 1, true, F0));
+		expect((await h.controller.laneReadiness(plan, new Set(["audit-job"]))).get("audit-job")?.settled).toBe(false);
+		await h.controller.finish("no-changes");
+	});
+
+	test("a review-only audit plan is not closed as no-changes before its reviewer has judged", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		const runId = await h.start();
+		const plan = planFor([{ name: "ReviewGuide", kind: "review", role: "reviewer", goal: "audit the unchanged tree" }], { reviewer: 1 });
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		await h.turn();
+		expect(h.controller.directing()).toBe(true);
+		expect(h.sent).toHaveLength(1);
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "running" });
+
+		agents.push(verdict(T0 + 1, true, F0));
+		await h.turn();
+		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "ended", endReason: "no-changes" });
+	});
+
 	test("a structured config refusal marks the pending result blocked with its own unblock text", async () => {
 		const h = session({ agents: [] });
 		const runId = await h.start({ task: "t", rounds: 1 });
