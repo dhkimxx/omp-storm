@@ -458,7 +458,7 @@ function contentVersionOf(item: Omit<ResultEvidenceItem, "contentVersion">): str
 
 // ── Bounded, contained reads ─────────────────────────────────────────────────────────────────
 
-type FileState =
+export type FileState =
 	| { kind: "absent" }
 	| { kind: "file"; bytes: number; digest: string; truncated: boolean; content: Buffer }
 	| { kind: "directory" }
@@ -466,7 +466,7 @@ type FileState =
 	| { kind: "other"; detail: string }
 	| { kind: "budget" };
 
-interface ReadBudget {
+export interface ReadBudget {
 	remaining: number;
 }
 
@@ -553,7 +553,12 @@ async function readRegularFile(file: string, cap: number, budget: ReadBudget): P
 	}
 }
 
-async function readContained(root: string, relative: string, limits: Readonly<ResultEvidenceLimits>, budget: ReadBudget): Promise<FileState> {
+/**
+ * The one bounded, contained read of a declared path: relative to the owned root, no symlink or non-regular file, at
+ * most `fileBytes` with a prefix digest. Exported so a run-start baseline reuses the same boundary rules instead of
+ * reading the tree again with a second implementation.
+ */
+export async function readContained(root: string, relative: string, limits: Readonly<ResultEvidenceLimits>, budget: ReadBudget): Promise<FileState> {
 	if (budget.remaining <= 0) return { kind: "budget" };
 	const candidate = path.join(root, ...relative.split("/"));
 	if (!(await containedParent(root, candidate))) return { kind: "other", detail: "outside-root" };
