@@ -194,6 +194,8 @@ interface TrackedAttempt {
 	parentId: string;
 	dispatch: string;
 	followUp: boolean;
+	/** When set, only these result ids are bound to this attempt; omitted means every non-excluded lane result. */
+	targetResults?: readonly string[];
 	artifactMode: AttemptArtifactMode;
 	requiresPatch: boolean;
 	startedAt: number;
@@ -244,6 +246,8 @@ export interface AttemptSpawnInput {
 	parentId: string;
 	spawnKey: string;
 	lane: PlanLane;
+	/** When set, only these result ids are bound to this spawn; omitted means every non-excluded lane result. */
+	targetResults?: readonly string[];
 	artifactMode: AttemptArtifactMode;
 	startedAt: number;
 	/** The managed host's exact first-execution dispatch and its carrying native task call. */
@@ -255,6 +259,8 @@ export interface AttemptFollowUpInput {
 	parentId: string;
 	spawnKey: string;
 	lane: PlanLane | undefined;
+	/** When set, only these result ids are bound to this follow-up; omitted means every non-excluded lane result. */
+	targetResults?: readonly string[];
 	artifactMode: AttemptArtifactMode;
 	/** The `write agent://<id>` tool call that dispatched this turn; scopes any native progress to it. */
 	toolCallId?: string;
@@ -967,6 +973,7 @@ export class AttemptCollector {
 			parentId: input.parentId,
 			dispatch,
 			followUp: false,
+			...(input.targetResults === undefined ? {} : { targetResults: input.targetResults }),
 			artifactMode: input.artifactMode,
 			requiresPatch,
 			startedAt: input.startedAt,
@@ -1032,6 +1039,7 @@ export class AttemptCollector {
 			parentId: input.parentId,
 			dispatch,
 			followUp: true,
+			...(input.targetResults === undefined ? {} : { targetResults: input.targetResults }),
 			artifactMode: input.artifactMode,
 			requiresPatch,
 			startedAt: input.startedAt,
@@ -1560,6 +1568,7 @@ export class AttemptCollector {
 				followUp: tracked.followUp,
 				artifactMode: tracked.artifactMode,
 				startedAt: tracked.startedAt,
+				...(tracked.targetResults === undefined ? {} : { targetResults: tracked.targetResults }),
 				...(tracked.admissionPatch === undefined ? {} : { admissionPatch: tracked.admissionPatch }),
 			});
 		} catch {
