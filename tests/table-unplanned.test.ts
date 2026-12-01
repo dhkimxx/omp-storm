@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { LanePolicy } from "../src/policy/capability.ts";
 import { PLACEMENT_CHANGED_REASON, resolveTaskLanes, RunLanes, spawnKeyMismatchReason, UNPLANNED_NOTE_TAG, type HostJobRow } from "../src/runtime/lanes.ts";
-import type { PlanLane, RunPlan } from "../src/types.ts";
+import type { PlanLane, PlanLaneResult, RunPlan } from "../src/types.ts";
 import { agentEntry, teamOf } from "./fixtures.ts";
 
 const team = teamOf({ implementer: "fake/dev", explorer: "fake/look", quick: "fake/q" });
@@ -122,21 +122,44 @@ test("a spawn key of an earlier run is refused in the next run (Q7)", () => {
 	expect(first.admitChecked({ spawnKey: key, agent: "storm-implementer", outcome: "routed" }, undefined, DIRECT)).toMatchObject({ ok: true, placed: true });
 });
 
-test("a name that matches no lane takes its role's only lane; ambiguity is unplanned; a wrong-role or job-lane name gets a note", () => {
-	const p = plan(lane("api"), { name: "look", kind: "explore", role: "explorer" }, { name: "bench", kind: "run", role: "quick", job: "bench" });
-	// Manual direction's own handle: the director's name is no lane, and the role has one usable lane. Binding it is what
-	// placement always did, and what keeps a named task's results on its lane.
+test("an unmatched name is unplanned with no role guess; a result id binds its lane; a wrong-role or job-lane name gets a note", () => {
+	const change = (id: string): PlanLaneResult[] => [{ id, kind: "change", criterion: `${id} observed` }];
+	const p = plan(
+		lane("api", { results: change("api-change") }),
+		{ name: "look", kind: "explore", role: "explorer", results: [{ id: "look-answer", kind: "answer", criterion: "cited" }] },
+		{ name: "bench", kind: "run", role: "quick", job: "bench", results: change("bench-change") },
+	);
+	// No role guess: a handle that is neither a lane name nor a result id is the unplanned record state, even when the
+	// agent's role has exactly one usable lane.
 	const work = new RunLanes("run-r5");
 	const unmatched = work.assign({ agent: "storm-implementer", name: "ghost", task: "G" }, p, team, { agentTools });
 	expect(unmatched.ok).toBe(true);
 	if (unmatched.ok) {
-		expect(unmatched.input.name).toBe("run-r5-lane-1");
-		expect(work.admitChecked({ spawnKey: String(unmatched.input.name), agent: "storm-implementer", outcome: "routed" }, { plan: p, config: team })).toMatchObject({ ok: true, lane: "api" });
+		expect(unmatched.input.name).toMatch(/^storm-implementer-run-.+-\d+$/);
+		expect(work.admitChecked({ spawnKey: String(unmatched.input.name), agent: "storm-implementer", outcome: "routed" }, { plan: p, config: team })).toMatchObject({ ok: true });
 	}
-	// Two usable lanes make the same name ambiguous: the unplanned record state, with no refusal.
-	const ambiguous = new RunLanes("run-r5-amb").assign({ agent: "storm-implementer", name: "ghost", task: "G" }, plan(lane("api"), lane("view")), team, { agentTools });
-	expect(ambiguous.ok).toBe(true);
-	if (ambiguous.ok) expect(ambiguous.input.name).toMatch(/^storm-implementer-run-.+-\d+$/);
+	// A result id binds exactly that result of the lane that owns it.
+	const one = new RunLanes("run-r5-one");
+	const named = one.assign({ agent: "storm-implementer", name: "api-change", task: "A" }, p, team, { agentTools });
+	expect(named.ok).toBe(true);
+	if (named.ok) {
+		expect(named.input.name).toBe("run-r5-one-lane-1");
+		expect(one.admitChecked({ spawnKey: String(named.input.name), agent: "storm-implementer", outcome: "routed" }, { plan: p, config: team })).toMatchObject({ ok: true, lane: "api", targetResults: ["api-change"] });
+	}
+	// A result id of another role's lane is unplanned with a result-specific note, never refused.
+	const wrongRoleResult = new RunLanes("run-r5-role-result").assign({ agent: "storm-explorer", name: "api-change", task: "R" }, p, team, { agentTools });
+	expect(wrongRoleResult.ok).toBe(true);
+	if (wrongRoleResult.ok) {
+		expect(wrongRoleResult.input.name).toMatch(/^storm-explorer-run-.+-\d+$/);
+		expect(wrongRoleResult.notes?.some(note => note.includes(UNPLANNED_NOTE_TAG) && note.includes("'api-change' 결과가 속한 'api' 레인"))).toBe(true);
+	}
+	// The same for a job lane's result id: it never runs the job and never takes the lane.
+	const jobResult = new RunLanes("run-r5-job-result").assign({ agent: "storm-quick", name: "bench-change", task: "B" }, p, team, { agentTools });
+	expect(jobResult.ok).toBe(true);
+	if (jobResult.ok) {
+		expect(jobResult.input.name).toMatch(/^storm-quick-run-.+-\d+$/);
+		expect(jobResult.notes?.some(note => note.includes(UNPLANNED_NOTE_TAG) && note.includes("정형 작업"))).toBe(true);
+	}
 	const wrongRole = new RunLanes("run-r5-role").assign({ agent: "storm-explorer", name: "api", task: "R" }, p, team, { agentTools });
 	expect(wrongRole.ok).toBe(true);
 	if (wrongRole.ok) {
@@ -149,9 +172,11 @@ test("a name that matches no lane takes its role's only lane; ambiguity is unpla
 		expect(job.input.name).toMatch(/^storm-quick-run-.+-\d+$/);
 		expect(job.notes?.some(note => note.includes(UNPLANNED_NOTE_TAG) && note.includes("정형 작업"))).toBe(true);
 	}
-	// The same lane twice in one batch keeps its refusal.
+	// The same lane twice in one batch keeps its refusal, whether it was named by lane or by result.
 	const duplicate = new RunLanes("run-r5-dup").assign({ tasks: [{ agent: "storm-implementer", name: "api", task: "A" }, { agent: "storm-implementer", name: "api", task: "A" }] }, p, team, { agentTools });
 	expect(duplicate).toMatchObject({ ok: false, code: "lane" });
+	const duplicateResult = new RunLanes("run-r5-dup-2").assign({ tasks: [{ agent: "storm-implementer", name: "api", task: "A" }, { agent: "storm-implementer", name: "api-change", task: "A" }] }, p, team, { agentTools });
+	expect(duplicateResult).toMatchObject({ ok: false, code: "lane" });
 	// A lane name of the right role is planned, and the automatic path rewrites its name (R4).
 	const planned = new RunLanes("run-r5").assign({ agent: "storm-implementer", name: "api", task: "A" }, p, team, { agentTools });
 	expect(planned.ok).toBe(true);
@@ -213,19 +238,27 @@ test("an unplanned handle carries its run id, so a resumed session in a new proc
 	expect(first.input.name).not.toBe(second.input.name);
 });
 
-test("the lane resolver keeps only the same-lane refusal and the unique role lane", () => {
-	const p = plan(lane("api"), { name: "look", kind: "explore", role: "explorer" });
+test("the lane resolver binds a lane name before a result id and never guesses a role lane", () => {
+	const results = (id: string): PlanLaneResult[] => [{ id, kind: "change", criterion: `${id} observed` }];
+	const p = plan(lane("api", { results: results("api-change") }), { name: "look", kind: "explore", role: "explorer" });
 	const named = resolveTaskLanes({ agent: "storm-implementer", name: "api", task: "A" }, p, team);
 	expect(named.ok).toBe(true);
-	if (named.ok) expect(named.items[0]?.lane?.name).toBe("api");
-	// A name that matches no lane takes the role's one usable lane, named or not.
-	const unmatched = resolveTaskLanes({ agent: "storm-implementer", name: "ghost", task: "G" }, p, team);
-	if (unmatched.ok) expect(unmatched.items[0]?.lane?.name).toBe("api");
+	if (named.ok) expect(named.items[0]).toMatchObject({ lane: { name: "api" }, targetResults: ["api-change"] });
+	// A result id names exactly that result, never the lane's whole contract.
+	const byResult = resolveTaskLanes({ agent: "storm-implementer", name: "api-change", task: "A" }, p, team);
+	if (byResult.ok) expect(byResult.items[0]).toMatchObject({ lane: { name: "api" }, targetResults: ["api-change"] });
+	// A nameless or unmatched item is unplanned, even when its role has exactly one usable lane.
 	const nameless = resolveTaskLanes({ agent: "storm-explorer", task: "R" }, p, team);
-	if (nameless.ok) expect(nameless.items[0]?.lane?.name).toBe("look");
-	// Two usable lanes for an unmatched or nameless item is ambiguous: unplanned, not guessed.
-	const ambiguous = resolveTaskLanes({ agent: "storm-implementer", task: "A" }, plan(lane("api"), lane("view")), team);
-	if (ambiguous.ok) expect(ambiguous.items[0]?.lane).toBeUndefined();
+	if (nameless.ok) expect(nameless.items[0]?.lane).toBeUndefined();
+	const unmatched = resolveTaskLanes({ agent: "storm-implementer", name: "ghost", task: "G" }, p, team);
+	if (unmatched.ok) expect(unmatched.items[0]?.lane).toBeUndefined();
+	// A lane name wins over another lane's result id that spells the same string: no refusal, no warning here.
+	const cross = plan(lane("shared"), { ...lane("other"), results: results("shared") });
+	const crossed = resolveTaskLanes({ agent: "storm-implementer", name: "shared", task: "S" }, cross, team);
+	if (crossed.ok) expect(crossed.items[0]).toMatchObject({ lane: { name: "shared" }, targetResults: [] });
+	// A resultless named lane is a lane-bound activity: it holds the lane's policy with no result target.
+	const resultless = resolveTaskLanes({ agent: "storm-explorer", name: "look", task: "R" }, p, team);
+	if (resultless.ok) expect(resultless.items[0]).toMatchObject({ lane: { name: "look" }, targetResults: [] });
 	// The plan's absence makes every item unplanned.
 	const none = resolveTaskLanes({ agent: "storm-implementer", name: "api", task: "A" }, undefined, team);
 	if (none.ok) expect(none.items[0]?.lane).toBeUndefined();
@@ -307,12 +340,12 @@ test("the admission returns the reservation key bound to the child (R7)", () => 
 		policy: { kind: "paths", paths: ["api.ts"] },
 	});
 	expect(frozenLanes).toEqual(["api"]);
-	// Without the director-task option the older callers keep their exact shape (no new fields).
+	// Without the director-task option the older callers keep their shape, plus the result ids the lane named.
 	const older = new RunLanes("run-hold-older");
 	const olderPlaced = older.assign({ agent: "storm-implementer", name: "api", task: "A" }, p, team);
 	expect(olderPlaced.ok).toBe(true);
 	const key = olderPlaced.ok ? String(olderPlaced.input.name) : "";
-	expect(older.admitChecked({ spawnKey: key, agent: "storm-implementer", outcome: "routed" })).toEqual({ ok: true, lane: "api" });
+	expect(older.admitChecked({ spawnKey: key, agent: "storm-implementer", outcome: "routed" })).toEqual({ ok: true, lane: "api", targetResults: [] });
 	// The automatic path is the same admission with a generated key: the frozen placement names its lane.
 	const auto = new RunLanes("run-hold-auto");
 	const autoPlaced = auto.assign({ agent: "storm-implementer", name: "api", task: "A" }, p, team);

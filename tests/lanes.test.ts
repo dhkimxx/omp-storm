@@ -1304,7 +1304,7 @@ test("decorate: it learns whether the item is placed in an isolated checkout, an
 	const { seen, decorate } = decorateWith(({ isolated }) => (isolated ? "ISOLATED" : "SHARED"));
 	const placed = new RunLanes("run-iso").place({ agent: "storm-implementer", name: "lab", task: "Try" }, p, isolatedTeam, { host: { enabled: true, apply: false }, decorate });
 	expect(placed.ok && placed.input.task).toBe("Try\n\nISOLATED");
-	expect(seen).toEqual([{ lane: p.lanes[0], isolated: true }]);
+	expect(seen).toEqual([{ lane: p.lanes[0], targetResults: [], isolated: true }]);
 	const shared = new RunLanes("run-shared").place({ agent: "storm-implementer", name: "lab", task: "Try" }, p, team, { decorate });
 	expect(shared.ok && shared.input.task).toBe("Try\n\nSHARED");
 	// A direct task that matches no lane still asks, with no lane, and may answer nothing.
@@ -1312,6 +1312,43 @@ test("decorate: it learns whether the item is placed in an isolated checkout, an
 	const direct = new RunLanes("run-direct").place({ agent: "storm-implementer", task: "Do it" }, undefined, team, { decorate: unplanned.decorate });
 	expect(direct.ok && direct.input.task).toBe("Do it");
 	expect(unplanned.seen).toEqual([{ lane: undefined, isolated: false }]);
+});
+
+test("decorate and admission: a lane name binds every declared result, a result id binds exactly one", () => {
+	const p = plan({
+		name: "api",
+		kind: "code",
+		role: "implementer",
+		files: ["api.ts"],
+		results: [
+			{ id: "api-change", kind: "change", criterion: "api changed" },
+			{ id: "api-note", kind: "answer", criterion: "api noted" },
+		],
+	}, lane("view", "Render output"));
+	const whole = new RunLanes("run-targets-lane");
+	const { seen, decorate } = decorateWith(() => undefined);
+	const placedLane = whole.place({ agent: "storm-implementer", name: "api", task: "A" }, p, team, { decorate });
+	expect(placedLane.ok).toBe(true);
+	expect(seen).toEqual([{ lane: p.lanes[0], targetResults: ["api-change", "api-note"], isolated: false }]);
+	if (placedLane.ok) {
+		expect(whole.admitChecked({ spawnKey: String(placedLane.input.name), agent: "storm-implementer", outcome: "routed" }, { plan: p, config: team })).toMatchObject({
+			ok: true,
+			lane: "api",
+			targetResults: ["api-change", "api-note"],
+		});
+	}
+	const single = new RunLanes("run-targets-result");
+	const { seen: singleSeen, decorate: singleDecorate } = decorateWith(() => undefined);
+	const placedResult = single.place({ agent: "storm-implementer", name: "api-note", task: "N" }, p, team, { decorate: singleDecorate });
+	expect(placedResult.ok).toBe(true);
+	expect(singleSeen).toEqual([{ lane: p.lanes[0], targetResults: ["api-note"], isolated: false }]);
+	if (placedResult.ok) {
+		expect(single.admitChecked({ spawnKey: String(placedResult.input.name), agent: "storm-implementer", outcome: "routed" }, { plan: p, config: team })).toMatchObject({
+			ok: true,
+			lane: "api",
+			targetResults: ["api-note"],
+		});
+	}
 });
 
 test("decorate: a refused call is asked about nothing and none of its items is touched", () => {

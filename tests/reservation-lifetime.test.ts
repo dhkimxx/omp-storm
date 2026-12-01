@@ -109,7 +109,7 @@ test("a bound reservation is not pruned by placement age while the worker has no
 	const p = plan(exclusive("x"), exclusive("y"));
 	const work = new RunLanes("bound-age");
 	const x = idOf(assign(work, p, "x", "storm-implementer", T0));
-	expect(work.admitChecked({ spawnKey: x, agent: "storm-implementer", outcome: "routed" })).toEqual({ ok: true, lane: "x" });
+	expect(work.admitChecked({ spawnKey: x, agent: "storm-implementer", outcome: "routed" })).toEqual({ ok: true, lane: "x", targetResults: [] });
 	// 31 s after placement the child is still starting (session, extensions, isolation): no ledger row yet.
 	const second = assign(work, p, "y", "storm-implementer", LATE);
 	expect(refusedWrite(second)).toBe(true);

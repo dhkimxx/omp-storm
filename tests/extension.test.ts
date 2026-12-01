@@ -776,8 +776,6 @@ describe("a run through the hooks", () => {
 			{ call: "r-busy", input: item("E0", "storm-explorer"), spawns: [["storm-explorer", "r-busy:0"]], code: "lane-busy" },
 			// One bad item refuses the whole batch, the good item with it.
 			{ call: "r-batch", input: { context: "c", tasks: [item("C0"), item("C1"), item("stray")] }, spawns: [["storm-implementer", "C0"], ["storm-implementer", "C1"]], code: "lane-write" },
-			// No handle: omp names the spawn after the call, and a lane of the agent's role is the only candidate.
-			{ call: "r-nameless", input: { agent: "storm-explorer", task: "work" }, spawns: [["storm-explorer", "r-nameless:0"]], code: "lane-busy" },
 		];
 		for (const refusal of refusals) {
 			const answer = await omp.emit("tool_call", { toolName: "task", toolCallId: refusal.call, input: refusal.input }, main);
@@ -793,6 +791,12 @@ describe("a run through the hooks", () => {
 			const settled = (await omp.emit("tool_result", { toolName: "task", toolCallId: refusal.call, isError: true, input: (answer as { input: unknown }).input, content: [], details: {} }, main)) as { content: Array<{ text: string }> };
 			expect(settled.content[0]?.text).toMatch(new RegExp(`^\\[storm:${refusal.code}\\] `));
 		}
+		// No handle and no lane name: omp's spawn is an unplanned Activity, never the role's only lane. Placement passes
+		// and reserves nothing, so a lane that already has a live attempt does not refuse it.
+		const nameless = await omp.emit("tool_call", { toolName: "task", toolCallId: "r-nameless", input: { agent: "storm-explorer", task: "work" } }, main);
+		expect(nameless).not.toHaveProperty("block");
+		expect(verdict(nameless)).toBe("pass");
+		expect(placedName(nameless, "")).toMatch(/^storm-explorer-run-.+-\d+$/);
 		// Nothing of the refused calls reached the run: no spawn row, no worker, no result moved.
 		expect(spawnKeys()).toEqual([e0]);
 		const pending = async () => (await readRun(project.sessionDir, runId))?.results?.every(result => result.state === "pending");
@@ -2693,7 +2697,7 @@ describe("automatic delegation", () => {
 		// The auto task is rewritten to a reserved lane name before the host allocates the spawn.
 		const assigned = (await omp.emit(
 			"tool_call",
-			{ toolName: "task", input: { agent: "storm-implementer", task: "fix" } },
+			{ toolName: "task", input: { agent: "storm-implementer", name: "fix", task: "fix" } },
 			main,
 		)) as { input: { name: string } };
 		expect(assigned.input.name).toContain(`${runId as string}-lane-1`);
@@ -7834,7 +7838,7 @@ describe("phase 2 through the hooks: the director's path edits", () => {
 			expect(verdict(await omp.emit("tool_call", bash("b-1"), main))).toBe("auto");
 			expect(verdict(await omp.emit("tool_call", edit("e-1"), main))).toBe("pass");
 			// It holds the tree: the lane's worker (a shell writer) is refused the place, with the director named.
-			const task = { toolName: "task", toolCallId: "t-1", input: { agent: "storm-implementer", task: "fix" } };
+			const task = { toolName: "task", toolCallId: "t-1", input: { agent: "storm-implementer", name: "fix", task: "fix" } };
 			expect(verdict(await omp.emit("tool_call", task, main))).toBe("lane-write");
 			expect(await reasonOf(omp, main, task)).toContain(DIRECTOR_EDITING);
 			await omp.emit("turn_end", turnEndOf([{ id: "e-1" }]), main);
