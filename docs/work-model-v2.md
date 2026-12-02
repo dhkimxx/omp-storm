@@ -137,6 +137,9 @@ stateDiagram-v2
 5. **쓰기 예약 키와 동시 실행(`lane-busy`) 규칙**:
    - 결과 ID로 단일 결과를 지명했더라도 쓰기 예약 키(`lane:${lane.name}`, `src/runtime/lanes.ts:2058`, `:2887`), 실행 중 중복 차단(`lane-busy`, `:2028-2037`, `:2848-2856`), 예약 해제 시점(`#pruneWrites` / `#reaped`, `:1664-1675`, `:2133-2141`)은 **모두 지금처럼 레인 단위**로 유지한다.
    - 따라서 한 배치 안에서 같은 레인의 두 결과(`r1`, `r2`)를 함께 보내면 기존 배치 중복 검사(`:540`)가 막고, 한 레인의 `r1`이 실행 중인 동안 별도 `task` 호출로 같은 레인의 `r2`(또는 `r1`)를 보내면 기존 `lane-busy`가 막아 `write agent://<id>` 후속 지시나 순차 실행으로 안내한다. 결과 ID 지명은 오직 `targetResults`와 `[storm:계약]` 표시 범위만 좁힌다.
+6. **사용자가 제외한 결과가 있는 레인의 스폰**:
+   - 레인 이름을 지명한 배치는 그 레인의 미제외 결과 전체를 `targetResults`로 묶는다. `prepareAttempt`(`src/runtime/controller.ts:2398-2445`)는 지명된 결과 가운데 원장에서 `scope: "excluded-by-user"`인 행이 하나라도 있으면 그 레인 스폰을 기존처럼 거절하고, "사용자가 범위에서 제외한 결과의 레인"이라는 사유를 남긴다. 제외는 복원된 계획이나 재전송된 계획보다 우선한다.
+   - 제외되지 않은 남은 결과의 ID를 직접 지명하면 그 결과만으로 `Attempt`를 열 수 있다. 레인 이름 지명과 결과 ID 지명의 이 차이는 배치(`resolveTaskLanes`)가 아니라 시도 준비(`prepareAttempt`)의 권한 판정이다.
 
 ### 3.3 후속 지시(`write agent://<id>`) 주소 해석과 묶기 규칙
 
@@ -221,9 +224,14 @@ T01 불변식(`src/runtime/result-evidence.ts:11-17`, `tests/result-evidence.tes
    - **쓰기 중·미포착 파일 건너뛰기(예외 없음)**: 다음 중 하나라도 해당하면 그 행은 평가하지 않고 건너뛴다:
      - 레인 기준선 포착에 오류가 있거나(`runBaseline.laneErrors.has(lane.name)`), 대상 경로 중 아직 `runBaseline.pathStates`에 포착되지 않은 경로가 있거나, 그 `row.id`를 `targetResults`에 포함한 열린 `Attempt`가 `own.attempts`에 있을 때.
      - 평가 대상 경로(`result.path` 또는 `lane.files`)와 겹치는 활성 쓰기 예약(`RunLanes.hasConflictingLiveWrite` — `paths` 겹침 또는 `unknown` 예약; `director-path` 예외 없음)이 살아 있을 때.
+   - **관측 대상에서 제외하는 행**: 트리 관측은 `job` 레인의 결과(영수증 경로가 판정), 격리 레인의 결과(통합 영수증·리뷰 경로가 판정), `answer`(정확한 제출 영수증과 답변 리뷰가 판정), 채택(`adopted`) 산출물(등록된 바이트 범위 리뷰가 판정)을 건너뛴다. 이들은 각자의 영수증·리뷰 경로가 맡고, 트리 관측이 같은 행을 다른 라벨로 덮지 않는다.
    - **비동기 읽기 후 경합 보호(`rowWitness`)**: 디스크 읽기 직전에 `const before = rowWitness(row)`(`src/runtime/controller.ts:986`)를 캡처하고, 읽기가 끝난 뒤 `this.#own !== own || rowWitness(row) !== before`이거나 그 사이 해당 결과를 지명한 열린 `Attempt` 또는 충돌 쓰기 예약이 생겼으면 그 행에 아무것도 쓰지 않고 건너뛴다(`:4010`, `:4028`, `:5911`과 동일 패턴).
    - **선행 입력(`dependsOn`) 결속**: 소속 레인에 `dependsOn`이 선언되어 있으면 `ledgerInputSatisfaction`과 `inputSnapshot`(`src/runtime/requirements.ts:42`, `:74`)을 확인해 선행이 미충족(`missing` 또는 `need` 미달)이면 `unmet`(선행 미충족 사유)으로 두고, 충족 시 `row.consumed`를 결속한다.
+   - **C4로 다시 열린 후행의 같은 바이트**: C4(`#invalidateConsumers`)가 후행을 `unmet`으로 다시 열 때 컨트롤러는 메모리 맵(`own.c4Reopened`)에 그 행의 직전 `contentVersion`을 남긴다. 바이트가 그 버전 그대로인 동안은 트리 관측이 그 행을 재평가하지 않고, 감독이 새로 편집해 바이트가 그 버전에서 벗어나면 관측해 새 선행 버전에 다시 결속한다. 이 맵은 저장하지 않으며, 이어 간 실행에서는 새 기준선 때문에 같은 바이트가 제출로 보이지 않아 빈 맵이 stale 작업을 수용하지 않는다.
    - **`check` 선언 결과의 필수 검사 자동 구동**: 트리 관측 행이 파일 조건은 충족했으나 승인된 `check` 근거가 아직 없어 `item.checkDeferred === true`로 평가되면 행을 `reviewable`(`"승인된 필수 검사 근거를 기다립니다."`)로 두고 `own.treeCheckDeferred` 집합에 등록한다. `#hasDeferredCheck`(`src/runtime/controller.ts:3886`)가 이 집합도 참으로 보고하면 `#roundDecision`(`:5053-5058`)이 `#maybeRunChecks`를 실행하며, **`#maybeRunChecks` 직후 `#refreshTreeResults`를 한 번 더 호출**해 방금 확보된 검사 근거로 해당 행을 즉시 `accepted`(검사 실패 시 `unmet`)로 확정한다.
+   - **지연 검사 행의 두 출처**: 시도(정산)에서 나온 지연 검사 행은 `#refreshCheckedResults`가 검사 보고서가 생긴 뒤 재평가해 확정한다. 트리 관측이 만든 지연 행(`own.treeCheckDeferred`)만 위의 `#maybeRunChecks` 직후 두 번째 관측에서 확정한다. 두 경로는 서로의 행을 대신 확정하지 않는다.
+   - **이미 성립한 행의 같은 바이트**: `accepted`·`reviewable` 행의 현재 바이트가 그 행의 증명(`contentVersion`·`proof`)과 같으면 트리 관측은 그 행을 쓰지 않는다(관측 라벨·사유·`contentVersion`을 새로 적지 않는다). 같은 바이트에서 판정이 바뀌는 경우는 선언된 검사 판정뿐이다(C5, 트리 지연 행의 통과). 이어 간 실행의 새 기준선만으로는 이미 성립한 행을 강등하지 않는다.
+   - **실행 중 성립 행의 기준선 원복**: 실행 중에 성립했던 `accepted`·`reviewable` 행이 현재 바이트에서 `runBaseline`으로 되돌아간 경우는 트리 관측이 아니라 실행 종료·근거 재확인의 `#revokeUnlocatedAccepted`가 `"reverted"` 사유로 처리한다. 트리 관측은 이 강등을 대신하지 않는다.
    - **관측 라벨과 `directorEdit` 보호**: 비시도 트리 관측 행은 `attemptId: "tree:<runId>"`, `origin: "tree"`, `observedAfter: { kind: "director-edit" | "round-check" }`를 기록한다. `own.directorEdit`가 참이면 `reviewGate`(`src/runtime/rounds.ts:564-565`, `:594-595`)는 항상 현재 트리 독립 리뷰를 요구하며, 이어 간 실행에서도 `origin === "tree"` 또는 `observedAfter?.kind === "director-edit"` 복원 행이 있으면 `own.directorEdit = true`로 세운다.
 2. **`git commit` · `git push` 이후 판정**:
    - `evaluateChange`·`locateResult`는 작업 트리의 실제 파일 바이트만 비교하고, `treeAgainst(exec, root, own.base)`(`src/runtime/tree.ts:91-107`)는 시작 커밋 `own.base` 대비 비교하므로 실행 중 커밋·푸시를 수행해도 `contentVersion`, `treeFingerprint`, `reviewTree` 결속이 그대로 유지된다.
@@ -329,8 +337,9 @@ T01 불변식(`src/runtime/result-evidence.ts:11-17`, `tests/result-evidence.tes
 2. **정산·라운드 상태 알림 한 줄 (`src/runtime/lanes.ts:740` `ledgerNotice`, `src/runtime/rounds.ts` `buildRoundMessage`, `src/runtime/unplanned.ts`)**
    - **미충족 결과 안내 (`ledgerNotice`)**: 결과 행이 `unmet`로 남아 있을 때 `ledgerNotice`가 이미 인자로 받는 `input.lane`을 그대로 써서 `새 워커를 띄우지 말고 write agent://<레인 이름>으로 보완 지시를 보내 이어 가세요.`를 덧붙인다(별도 핸들 배선 불필요).
    - **감독 편집·비시도 트리 관측 안내 (`buildRoundMessage` / `#refreshTreeResults`)**:
-     - 감독 직접 편집으로 모든 선언 결과가 `reviewable`에 도달했을 때: `선언 결과가 현재 트리에서 검토 가능 상태입니다(감독 편집 반영). 구현 워커를 따로 띄울 필요 없이 승인된 리뷰어로 현재 트리를 검증하세요.`
-     - `round-check`에서 시도 밖 바이트 변경으로 결과가 새로 `reviewable`/`accepted`로 관측되었을 때: `현재 트리에서 결과 '<id>'의 변경이 관측되었습니다(시도 밖 변경 관측, 작성자 미특정).`
+     - 라운드 메시지(`<storm-run>` 블록)는 기존 줄처럼 영어로 쓴다.
+     - 감독 편집 리뷰 안내(`directorReview`): 사용자 제외가 아닌 선언 결과가 모두 `reviewable`·`accepted`이고, 그중 `reviewable` 행이 하나 이상이며, 그 가운데 하나 이상이 `observedAfter.kind === "director-edit"`이면 `#directorReviewReady`가 참이 된다. 이때 `Every declared result is reviewable in the current tree (from the director's own edit). No implementation worker rerun is needed; have an approved reviewer verify the current tree.`를 덧붙인다.
+     - 시도 밖 변경 관측(`treeObserved`): 이번 라운드의 `round-check` 관측이 새로 `reviewable`·`accepted`로 세운 결과 id(`own.treeObserved`)를 최대 3개까지 결과마다 한 줄씩 적는다. 문구는 ``Result `<id>` changed in the current tree (observed outside any attempt; author unknown).``이다. 그 밖의 id는 적지 않고 라운드 판정에만 쓴다. `director-edit` 관측분은 넣지 않는다.
    - **보조 활동(`Activity`) 정산 시 이름 지정 힌트 (`activitySettlementNotice`)**:
      지명 없는 `Activity`가 정산되었을 때, 같은 역할에 아직 `pending`/`unmet`인 `answer`·격리 `artifact` 결과가 있거나 `pending` 상태인 비리뷰 무결과 계획 레인이 있으면 1줄 안내를 덧붙인다:
      `공식 결과 '<resultId>' 제출이나 계획 레인 '<laneName>' 완료가 목적이면 task의 name에 그 이름을 정확히 적어 보내세요.`
