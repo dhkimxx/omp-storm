@@ -424,7 +424,7 @@ async function narrowMotionOff(background: "dark" | "light", columns = LANE_MIN_
 		check(named("the narrow footer uses the shared mark and an idle state"), idleFooter(idle), idle ?? "no status line");
 		check(named("the narrow footer fits the terminal"), Bun.stringWidth(idle ?? "") <= columns, `${Bun.stringWidth(idle ?? "")} > ${columns}: ${idle}`);
 		const before = files.runIds();
-		const steps: Step[] = [plan("impl", "code"), { task: ["storm-implementer"], as: "Impl", say: `E2E-CHILD-DELAY 6000 ${readProbe}` }, { awaitChild: true }];
+		const steps: Step[] = [plan("impl", "code"), { task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-DELAY 6000 ${readProbe}` }, { awaitChild: true }];
 		const started = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
 		await tui.seen(started, text => (phaseRow(text, "workers") !== undefined ? true : undefined), named("workers phase"), 30_000);
 		const active = await tui.seen(started, text => {
@@ -544,7 +544,7 @@ async function asciiDashboard(): Promise<void> {
 		try {
 			await readyForSubmission(wide);
 			const before = files.runIds();
-			const steps: Step[] = [plan("impl", "code"), { task: ["storm-implementer"], as: "AsciiWide", say: `E2E-CHILD-DELAY 2500 ${readProbe}` }, { awaitChild: true }];
+			const steps: Step[] = [plan("impl", "code"), { task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-DELAY 2500 ${readProbe}` }, { awaitChild: true }];
 			const started = await wide.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
 			const chips = await wide.seen(started, text => {
 				const row = chipsRow(text, "ascii");
@@ -567,7 +567,7 @@ async function asciiDashboard(): Promise<void> {
 	try {
 		await readyForSubmission(tui);
 		const before = files.runIds();
-		const steps: Step[] = [plan("impl", "code"), { task: ["storm-implementer"], as: "Ascii", say: `E2E-CHILD-DELAY 2500 ${readProbe}` }, { awaitChild: true }];
+		const steps: Step[] = [plan("impl", "code"), { task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-DELAY 2500 ${readProbe}` }, { awaitChild: true }];
 		const started = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
 		const displayed = await tui.seen(started, text => {
 			const state = text.split("\n").findLast(line => line.includes("STORM") && line.includes(RUN_APPEARANCE.workers.label));
@@ -815,7 +815,7 @@ async function main(): Promise<void> {
 		async () => {
 			const llm = new LlmCursor(env);
 			await session(async (tui, files) => {
-				const steps: Step[] = [plan("impl", "code"), { task: ["storm-implementer"], as: "Impl", say: readProbe }];
+				const steps: Step[] = [plan("impl", "code"), { task: ["storm-implementer"], names: ["impl"], say: readProbe }];
 				const run = await runOf(tui, files, `/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`, 150_000);
 				check("one side turn routed it", llm.of("route").length === 1, `route=${llm.of("route").length}`);
 				check("one turn, ended with accepted evidence", run.turns === 1 && run.endReason === "verified" && run.status === "done", `turns=${run.turns} ${run.endReason} ${run.status}`);
@@ -845,10 +845,10 @@ async function main(): Promise<void> {
 			};
 			const steps: Step[] = [
 				setPlan(scope),
-				{ task: ["storm-explorer"], as: "scope", say: readProbe },
+				{ task: ["storm-explorer"], names: ["scope"], say: readProbe },
 				setPlan({ ...scope, goal: "Located the first input boundary (완료)" }, compare),
 				setPlan({ ...scope, progress: "Located the first input boundary (완료)" }, compare),
-				{ task: ["storm-implementer"], as: "compare", say: readProbe },
+				{ task: ["storm-implementer"], names: ["compare"], say: readProbe },
 				{ storm: { action: "brief", brief } },
 			];
 			const before = files.runIds();
@@ -932,7 +932,7 @@ async function main(): Promise<void> {
 		// The declared file change is accepted, but the run is still incomplete: no independent review was performed.
 		const steps: Step[] = [
 			{ storm: { action: "plan", plan: { lanes: [{ name: "impl", kind: "code", results: [{ id: "card-change", kind: "change", criterion: `the implementer wrote ${CARD_FILE}`, path: CARD_FILE, contains: "storm child change" }] }] } } },
-			{ task: ["storm-implementer"], as: "Impl", say: `E2E-CHILD-WRITE ${CARD_FILE}` },
+			{ task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-WRITE ${CARD_FILE}` },
 			{ storm: { action: "brief", brief } },
 		];
 		let card: RunRecord | undefined;
@@ -1041,7 +1041,7 @@ async function main(): Promise<void> {
 		};
 		const steps: Step[] = [
 			{ storm: { action: "plan", plan: { lanes: [{ name: "impl", kind: "code", results: [{ id: "goal-change", kind: "change", criterion: `the implementer wrote ${GOAL_FILE}`, path: GOAL_FILE, contains: "storm child change" }] }] } } },
-			{ task: ["storm-implementer"], as: "Impl", say: `E2E-CHILD-WRITE ${GOAL_FILE}` },
+			{ task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-WRITE ${GOAL_FILE}` },
 			{ storm: { action: "brief", brief } },
 		];
 		/** The newest whole card painted since `from`, once `ready` holds for it. */
@@ -1114,7 +1114,7 @@ async function main(): Promise<void> {
 		async () => {
 			const llm = new LlmCursor(env);
 			await session(async (tui, files) => {
-				const steps: Step[] = [plan("scan", "explore"), { ask: ASK_FORM }, { task: ["storm-explorer"], as: "Scan", say: `E2E-CHILD-DELAY 1200 ${readProbe}` }, { awaitChild: true }];
+				const steps: Step[] = [plan("scan", "explore"), { ask: ASK_FORM }, { task: ["storm-explorer"], names: ["scan"], say: `E2E-CHILD-DELAY 1200 ${readProbe}` }, { awaitChild: true }];
 				const before = files.runIds();
 				const started = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
 				await tui.seen(
@@ -1242,8 +1242,8 @@ async function main(): Promise<void> {
 								},
 							},
 						},
-						{ task: ["storm-implementer"], as: "Impl", say: "E2E-CHILD-WRITE e2e-rounded.txt" },
-						{ task: ["storm-reviewer"], as: "Rev", say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
+						{ task: ["storm-implementer"], names: ["impl"], say: "E2E-CHILD-WRITE e2e-rounded.txt" },
+						{ task: ["storm-reviewer"], names: ["review"], say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
 					];
 					const before = files.runIds();
 					const started = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
@@ -1530,7 +1530,7 @@ async function main(): Promise<void> {
 					],
 				},
 				// Held until Storm says answers wait for review; the delay keeps the review on the screen long enough to see.
-				{ task: ["storm-reviewer"], as: "Judge", say: "E2E-CHILD-DELAY 6000 E2E-CHILD-ANSWER-VERDICT-ALL correct", after: "waiting for review" },
+				{ task: ["storm-reviewer"], names: ["review"], say: "E2E-CHILD-DELAY 6000 E2E-CHILD-ANSWER-VERDICT-ALL correct", after: "waiting for review" },
 			];
 			const tui = new Tui(env, { model: "fake/general-b", flags: ["--motion", "full"], resume: owned.id, sessionDir: owned.dir, columns: 120, rows: 36 });
 			try {
@@ -1702,10 +1702,12 @@ async function main(): Promise<void> {
 	await scenario(
 		"shutdown while an ask waits ends the run and leaves it resumable",
 		async () => {
-			if (ownedSession === undefined) throw new Error("the TUI fixture session was not created");
-			const files = new StormFiles(env, ownedSession.id);
+			// Its own session: the suite's shared one would carry every earlier scenario's turns into the router's
+			// ephemeral context, which has a byte ceiling this long transcript reaches.
+			const owner = await seedOwnSession(SESSION_SEED, "on");
+			const files = new StormFiles(env, owner.id);
 			const before = files.runIds();
-			const tui = new Tui(env, { model: "fake/general-b", resume: ownedSession.id, sessionDir: ownedSession.dir });
+			const tui = new Tui(env, { model: "fake/general-b", resume: owner.id, sessionDir: owner.dir });
 			let runId: string | undefined;
 			try {
 				await readyForSubmission(tui);
@@ -1743,7 +1745,7 @@ async function main(): Promise<void> {
 					() => statusLine(next) ?? "no status line",
 					30_000,
 				);
-			});
+			}, "fake/general-b", [], { owner });
 		},
 		180_000,
 	);
@@ -1754,7 +1756,9 @@ async function main(): Promise<void> {
 	await scenario(
 		"a refused task call leaves a transcript omp can keep drawing: expanding it, a second refusal and a resume do not kill omp",
 		async () => {
-			if (ownedSession === undefined) throw new Error("the TUI fixture session was not created");
+			// Its own session: the transcript this scenario keeps drawing must not be the suite's shared one, whose
+			// earlier turns alone put the router's ephemeral context near its byte ceiling.
+			const owner = await seedOwnSession(SESSION_SEED, "on");
 			const llm = new LlmCursor(env);
 			const logDir = join(env.agentDir, "..", "logs");
 			/** What omp's own log holds that a healthy session never writes: a rejected listener or an uncaught exception. */
@@ -1799,9 +1803,9 @@ async function main(): Promise<void> {
 				await Bun.sleep(2_000);
 				check("a second refused call leaves omp running, and so does collapsing the output again", !died(tui) && (await expand(tui, "second")), tui.screenText().slice(-300));
 				check("omp's log holds no rejected listener or uncaught exception after both refusals", hostFaults().length === faultsBefore, hostFaults().slice(faultsBefore).join("\n").slice(0, 600));
-			});
+			}, "fake/general-b", [], { owner });
 			// The refusal is in the session file now: resuming it draws every block again, outside any listener.
-			const reopened = new Tui(env, { model: "fake/general-b", flags: ["--motion", "full"], resume: ownedSession.id, sessionDir: ownedSession.dir });
+			const reopened = new Tui(env, { model: "fake/general-b", flags: ["--motion", "full"], resume: owner.id, sessionDir: owner.dir });
 			try {
 				const opened = await readyForSubmission(reopened).then(() => true, () => false);
 				check("the session file with refused calls opens again", opened && !died(reopened), reopened.screenText().slice(-300));
