@@ -3897,7 +3897,7 @@ describe("declared results", () => {
 		expect(row).toMatchObject({ state: "accepted", lane: "write", attemptId: `job:job-8:${spawnKey}` });
 	});
 
-	test("a discarded follow-up gives the lane's fence back to the newest attempt that settled, even one that failed: the older evidence stays superseded", async () => {
+	test("a failed follow-up leaves the established row alone, and a discarded newer dispatch does not reopen it", async () => {
 		const agents: AgentEntry[] = [];
 		const config: StormConfig = { ...SESSION_TEAM, requiredChecks: [{ name: "unit-result", argv: ["/bin/sh", "-c", "true"] }] };
 		const h = session({ agents, config, tree: () => treeAt() });
@@ -3922,16 +3922,141 @@ describe("declared results", () => {
 		await writeFile(path.join(root, target), "checked\n");
 		await settle("g1", T0, `job:job-g1:${spawnKey}`, "success");
 		expect(rowOf()).toMatchObject({ state: "reviewable" });
+		// A failed follow-up is a dispatch fact, never a downgrade of the bytes D1 already submitted: only a tree
+		// observation decides whether they still stand (5.2 rule 4, C1).
 		expect(await h.controller.prepareAttempt(input("g2", true, T0 + 2))).toEqual({ ok: true });
 		await settle("g2", T0 + 2, `job:job-g2:${spawnKey}`, "failure");
-		expect(rowOf()).toMatchObject({ state: "unmet", attemptId: `job:job-g2:${spawnKey}` });
+		expect(rowOf()).toMatchObject({ state: "reviewable", attemptId: `job:job-g1:${spawnKey}` });
+		// Dropping D3 rolls the lane fence back to D2, and the established row is not reopened by it either.
 		expect(await h.controller.prepareAttempt(input("g3", true, T0 + 4))).toEqual({ ok: true });
 		await h.controller.discardAttempt({ runId, dispatch: "g3" });
-		// The check runs for the tree as it is; D1's evidence is older than D2's failure and must not come back over it.
 		await h.turn();
 		h.timers.fire();
 		await h.turn();
-		expect(rowOf()).toMatchObject({ state: "unmet", attemptId: `job:job-g2:${spawnKey}` });
+		expect(rowOf()).toMatchObject({ state: "reviewable", attemptId: `job:job-g1:${spawnKey}` });
+	});
+
+	test("a multi-result attempt that establishes one result leaves an untouched pending sibling pending", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		const runId = await h.start();
+		const plan = planFor(
+			[{
+				name: "write",
+				kind: "code",
+				role: "implementer",
+				files: ["first.txt", "second.txt"],
+				results: [
+					{ id: "first-change", kind: "change", criterion: "the first file has OK", path: "first.txt", contains: "OK" },
+					{ id: "second-change", kind: "change", criterion: "the second file has OK", path: "second.txt", contains: "OK" },
+				],
+			}],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = admit(h, plan, agents, "write");
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "m1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		// The worker submits for one result and never touches the other result's file.
+		await writeFile(path.join(root, "first.txt"), "OK\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "write",
+			spawnKey,
+			parentId: "main",
+			dispatch: "m1",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey, attemptId: `job:m1:${spawnKey}` }),
+			citations: [],
+		});
+
+		const rows = h.controller.active()?.results ?? [];
+		expect(rows.find(row => row.id === "first-change")).toMatchObject({ state: "accepted", attemptId: `job:m1:${spawnKey}` });
+		// The untouched sibling is not this attempt's miss: it keeps waiting for the submission it still needs.
+		expect(rows.find(row => row.id === "second-change")).toMatchObject({ state: "pending" });
+		expect(rows.find(row => row.id === "second-change")?.attemptId).toBeUndefined();
+	});
+
+	test("an undelivered hub turn that changed nothing closes its dispatch unsettled and keeps an accepted row", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		const runId = await h.start();
+		const target = "kept.txt";
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: [target], results: [{ id: "kept-change", kind: "change", criterion: "the kept content is GOOD", path: target, contains: "GOOD" }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = admit(h, plan, agents, "write");
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "a1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "GOOD\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "write",
+			spawnKey,
+			parentId: "main",
+			dispatch: "a1",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey, attemptId: `job:a1:${spawnKey}` }),
+			citations: [],
+		});
+		expect(h.controller.active()?.results?.find(row => row.id === "kept-change")).toMatchObject({ state: "accepted", attemptId: `job:a1:${spawnKey}` });
+
+		// A hub turn opens on the lane, changes nothing, and delivers nothing. The run ends with every row already
+		// established: the dispatch closes as unsettled (the run closed it, not a delivery) and the rows keep their
+		// verdict.
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "a2", followUp: true, artifactMode: "shared", startedAt: T0 + 2 })).toEqual({ ok: true });
+		h.controller.noteAttemptTurnEnded({ runId, dispatch: "a2" });
+		await h.controller.finish("shutdown");
+
+		const record = await readRun(h.sessionDir, runId);
+		const row = record?.results?.find(candidate => candidate.id === "kept-change");
+		expect(row).toMatchObject({ state: "accepted", attemptId: `job:a1:${spawnKey}` });
+		expect(row?.finalized).toBeUndefined();
+		expect(row?.reason).toBeUndefined();
+		expect(record?.dispatches?.find(entry => entry.dispatchId === "a2")).toMatchObject({ state: "unsettled" });
+	});
+
+	test("a cancelled follow-up keeps a reviewable submission on its first attempt", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		const runId = await h.start();
+		const target = "submitted.txt";
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: [target], results: [{ id: "submitted", kind: "change", criterion: "the reviewer judges the submission", path: target }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = admit(h, plan, agents, "write");
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "c1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "submitted\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "write",
+			spawnKey,
+			parentId: "main",
+			dispatch: "c1",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey, attemptId: `job:c1:${spawnKey}` }),
+			citations: [],
+		});
+		expect(h.controller.active()?.results?.find(row => row.id === "submitted")).toMatchObject({ state: "reviewable", attemptId: `job:c1:${spawnKey}` });
+
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "c2", followUp: true, artifactMode: "shared", startedAt: T0 + 2 })).toEqual({ ok: true });
+		await h.controller.settleAttempt({
+			runId,
+			lane: "write",
+			spawnKey,
+			parentId: "main",
+			dispatch: "c2",
+			startedAt: T0 + 2,
+			observedAt: T0 + 3,
+			report: report({ runId, spawnKey, attemptId: `job:c2:${spawnKey}`, outcome: "cancel" }),
+			citations: [],
+		});
+		expect(h.controller.active()?.results?.find(row => row.id === "submitted")).toMatchObject({ state: "reviewable", attemptId: `job:c1:${spawnKey}` });
 	});
 
 	test("the fence a dropped dispatch leaves is the newest attempt that is real: open, or settled in any outcome", () => {
@@ -4140,7 +4265,7 @@ describe("declared results", () => {
 		expect(invalid?.reason).toContain("구조화");
 	});
 
-	test("a failed follow-up cannot keep an earlier accepted answer as accepted", async () => {
+	test("a failed follow-up keeps an earlier accepted answer: the failure stays a dispatch fact", async () => {
 		const h = session({ agents: [] });
 		const runId = await h.start();
 		const plan = planFor(
@@ -4177,9 +4302,11 @@ describe("declared results", () => {
 			reportText: "The total is 42 (report.json:2).",
 			citations: [{ path: REPORT, line: 2 }],
 		});
+		// C3: a new attempt that fails binds no new submission, so the accepted answer and its content version stand;
+		// the failure is recorded on the dispatch, never as a reopening of bytes this attempt did not judge.
 		const row = h.controller.active()?.results?.find(item => item.id === "answer");
-		expect(row).toMatchObject({ state: "unmet", attemptId: "job:job-a2:SpawnA" });
-		expect(row?.reason).toContain("실패");
+		expect(row).toMatchObject({ state: "accepted", attemptId: "job:job-a:SpawnA" });
+		expect(row?.reason).toBeUndefined();
 	});
 
 	test("a verified close cannot race an attempt whose terminal settlement never arrived", async () => {
@@ -4194,10 +4321,13 @@ describe("declared results", () => {
 		// The terminal async delivery is still in flight when the run tries to close as verified.
 		const final = await h.controller.finish("verified");
 		expect(final).toMatchObject({ status: "stopped", endReason: "no-progress" });
-		const row = (await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "report-change");
+		const record = await readRun(h.sessionDir, runId);
+		const row = record?.results?.find(item => item.id === "report-change");
 		expect(row).toMatchObject({ state: "unmet", finalized: "unsettled" });
 		expect(row?.reason).toContain("확정되기 전에");
 		expect(row?.attemptId).toBeUndefined();
+		// The run closed this dispatch itself: nothing will ever settle it.
+		expect(record?.dispatches?.find(entry => entry.dispatchId === "d15")).toMatchObject({ state: "unsettled" });
 
 		// A late settlement after the record is written changes nothing: the requirement is not resurrected.
 		const late = await h.controller.settleAttempt({

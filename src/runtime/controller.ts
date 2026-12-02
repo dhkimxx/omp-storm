@@ -326,6 +326,12 @@ function appendDispatchRecord(record: RunRecord, entry: DispatchRecord): void {
 	}
 }
 
+/** Ends one open attempt dispatch that the run closed without a host settlement: nothing will ever settle it now. */
+function unsettleDispatch(record: RunRecord, dispatch: string): void {
+	const entry = record.dispatches?.findLast(candidate => candidate.dispatchId === dispatch && candidate.state === "running");
+	if (entry !== undefined) entry.state = "unsettled";
+}
+
 /** Asks the owning session to rewrite the run's record soon (spawns, spend) and to re-check its live phase at once. */
 export function touchRun(runId: string): void {
 	liveWriters.get(runId)?.();
@@ -558,6 +564,33 @@ interface RetryTaken {
 	grant: RetryGrant;
 	reason?: string;
 	entry?: RunAdjustment;
+}
+
+/**
+ * Whether one evaluated item still shows this attempt's own pre-write snapshot: "did this turn change the lane's
+ * files". The judging baseline is the run start and predates earlier attempts, so only `attemptSnapshot` answers it.
+ * A pathless change compares every declared lane file; absent before and after counts as untouched too.
+ */
+function attemptUntouched(prepared: PreparedAttempt, item: ResultEvidenceItem): boolean {
+	const snapshot = prepared.attemptSnapshot;
+	if (snapshot === undefined) return false;
+	const entries = snapshot.entries.filter(entry => entry.resultId === item.id);
+	if (entries.length === 0) return false;
+	if (item.path === undefined) {
+		if (item.observations === undefined) return false;
+		return entries.every(entry => {
+			const observation = item.observations?.find(candidate => candidate.path === entry.path);
+			if (observation === undefined) return false;
+			return entry.state === "absent"
+				? observation.digest === undefined
+				: entry.state === "file" && observation.absent !== true && observation.digest === entry.digest;
+		});
+	}
+	const entry = entries.find(candidate => candidate.path === item.path);
+	if (entry === undefined) return false;
+	return entry.state === "absent"
+		? item.digest === undefined
+		: entry.state === "file" && item.absent !== true && item.digest === entry.digest;
 }
 
 /**
@@ -2581,14 +2614,15 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	/**
 	 * Closes one dispatch whose turn ended and for which the host delivered nothing (the turn was stopped or failed, or
 	 * gave an answer omp does not publish), so the lane stops reading as running and the end of the run finds nothing
-	 * of it to rewrite. The lane's write place is read again and compared with this attempt's own baseline:
+	 * of it to rewrite. The lane's write place is read again and compared with this attempt's own start snapshot:
 	 * - unchanged: the turn changed nothing this lane declares. The dispatch is dropped as `discardAttempt` drops one,
 	 *   and every row keeps the verdict it had.
 	 * - changed, or unreadable (which proves nothing): an earlier verdict is about files that are no longer the ones
-	 *   judged, and nothing was delivered to judge the new ones. The rows are reopened exactly as the end of a run
-	 *   reopens the rows of an attempt that never settled (`#closePendingAttempts`, which is where a director follow-up
-	 *   that never delivers ends too). Here it happens when the turn ends, the reason names the cause, and the director
-	 *   reads the rows on its next request.
+	 *   judged, and nothing was delivered to judge the new ones. The rows are reopened as `#closePendingAttempts`
+	 *   reopens an attempt that never settled at mid-run (its established rows included), and the dispatch ends
+	 *   unsettled. Here it happens when the turn ends, the reason names the cause, and the director reads the rows on
+	 *   its next request; the end-of-run close (`#closePendingAttempts`) instead keeps established rows for the end
+	 *   recheck, because finalization is not a judgment of the new bytes.
 	 * A dispatch a newer attempt of the lane superseded only stops reading as open. Unknown, settled, or another run's: ignored.
 	 */
 	async closeUndeliveredAttempt(input: { runId: string; dispatch: string }): Promise<void> {
@@ -2606,6 +2640,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			return;
 		}
 		own.attempts.delete(input.dispatch);
+		unsettleDispatch(own.record, input.dispatch);
 		own.settledEpoch.set(prepared.lane, Math.max(own.settledEpoch.get(prepared.lane) ?? 0, prepared.epoch));
 		this.#reopenRows(own, prepared, UNDELIVERED_CHANGE_REASON, false);
 		this.#invalidateConsumers(own);
@@ -2614,9 +2649,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		this.#wakeSettlementWaiters();
 	}
 
-	/** Whether the files this attempt's lane declares are what its own pre-write baseline recorded. A failed read is "no". */
+	/** Whether the files this attempt's lane declares are what its own pre-write snapshot recorded. A failed read is "no". */
 	async #writePlaceUnchanged(own: OwnRun, prepared: PreparedAttempt): Promise<boolean> {
-		if (prepared.baseline === undefined) return false;
+		if (prepared.attemptSnapshot === undefined) return false;
 		try {
 			const capture = await captureSharedBaseline({
 				lane: prepared.lane,
@@ -2626,7 +2661,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				...(prepared.laneFiles === undefined ? {} : { laneFiles: prepared.laneFiles }),
 				artifactMode: prepared.artifactMode,
 			});
-			return capture.ok && capture.baseline.digest === prepared.baseline.digest;
+			return capture.ok && capture.baseline.digest === prepared.attemptSnapshot.digest;
 		} catch {
 			return false;
 		}
@@ -3691,17 +3726,16 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			// A late settlement of the previous contract must not overwrite a requirement whose id now means something
 			// else; the replan reset it to pending and this attempt cannot resurrect the old obligation.
 			if (row.identity !== undefined && row.identity !== item.identity) continue;
-			// A follow-up that changed nothing is not a regression of evidence an earlier attempt already proved. A
-			// failing declared check is not a no-op even when the bytes are unchanged, so it always updates the row.
-			// A reviewable submission is evidence too: unrelated edits in the same lane must not turn it back into
-			// "nothing changed" and force the producer to submit again (T05 control).
-			const unchanged =
-				item.state === "unmet" &&
-				item.check === undefined &&
-				item.digest !== undefined &&
-				item.digest === item.previousDigest;
+			// A follow-up that changed nothing is not a regression of evidence an earlier attempt already proved. The
+			// attempt's own start snapshot answers "did this turn change the files"; the run-start judging baseline
+			// predates earlier attempts and would read every held submission as fresh. A failing declared check is not
+			// a no-op even when the bytes are unchanged, so it always updates the row. A reviewable submission is
+			// evidence too: unrelated edits in the same lane must not turn it back into "nothing changed" and force
+			// the producer to submit again (T05 control).
+			const untouched = attemptUntouched(prepared, item);
 			const preserved =
-				unchanged &&
+				untouched &&
+				(item.state !== "unmet" || item.check === undefined) &&
 				(row.state === "accepted" || row.state === "reviewable") &&
 				row.identity === item.identity &&
 				row.contentVersion === item.contentVersion;
@@ -3709,6 +3743,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				// The result is still the same content, but its dependency snapshot is the newer attempt's: keep the
 				// proof and bind it to the versions this attempt really started from.
 				this.#bindConsumed(row, prepared);
+				continue;
+			}
+			// A multi-result attempt may establish one result and never touch a pending sibling: the sibling keeps
+			// waiting for its own submission instead of reading as a judged miss of work this attempt never did.
+			if (untouched && row.state === "pending" && items.some(other => other.id !== item.id && (other.state === "accepted" || other.state === "reviewable"))) {
 				continue;
 			}
 			if (deferred.has(item.id) && item.state !== "accepted") {
@@ -3781,6 +3820,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			if (row === undefined) continue;
 			const identity = resultContractIdentity(result);
 			if (row.identity !== undefined && row.identity !== identity) continue;
+			// An established row is not downgraded by this attempt's failure or cancellation: the bytes it stands on
+			// are judged by the next tree observation (C1), never by a host outcome this attempt did not deliver.
+			if (row.state === "accepted" || row.state === "reviewable") continue;
 			row.state = "unmet";
 			row.reason = reason;
 			row.identity = identity;
@@ -3832,8 +3874,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			if (row === undefined) continue;
 			const identity = resultContractIdentity(result);
 			if (row.identity !== undefined && row.identity !== identity) continue;
-			// An earlier accepted attempt still stands; only a new unresolved attempt replaces an unresolved row.
-			if (row.state === "accepted" && row.identity === identity) continue;
+			// An established row still stands; only a new unresolved attempt replaces an unresolved row.
+			if (row.state === "accepted" || row.state === "reviewable") continue;
 			row.state = "unmet";
 			row.reason = reason;
 			row.identity = identity;
@@ -6213,6 +6255,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (own.attempts.size === 0) return false;
 		let changed = false;
 		for (const prepared of own.attempts.values()) {
+			unsettleDispatch(own.record, prepared.dispatch);
 			if (this.#reopenRows(own, prepared, "결과가 확정되기 전에 실행이 종료되었습니다.", true)) changed = true;
 		}
 		own.attempts.clear();
@@ -6221,10 +6264,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/**
-	 * Reopens the rows of one attempt that ends without a settlement: each becomes unmet with `reason`, bound to no
-	 * attempt id. `atEnd` is the end of the run: finalization, not a judgment, closed the attempt, and the closeout
-	 * tells that apart from a judged miss. During a run the row goes on living, so the evidence fields a later
-	 * attempt would otherwise inherit go too.
+	 * Reopens the rows of one attempt that ends without a settlement: each unresolved row becomes unmet with `reason`,
+	 * bound to no attempt id. `atEnd` is the end of the run: finalization, not a judgment, closed the attempt, and the
+	 * closeout tells that apart from a judged miss. During a run the row goes on living, so the evidence fields a later
+	 * attempt would otherwise inherit go too. At the end of the run an already accepted or reviewable row keeps its
+	 * verdict: this attempt closed without judging it, and the end recheck decides whether those bytes still stand (C1).
 	 */
 	#reopenRows(own: OwnRun, prepared: PreparedAttempt, reason: string, atEnd: boolean): boolean {
 		const rows = own.record.results ?? [];
@@ -6234,6 +6278,10 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			if (row === undefined) continue;
 			const identity = resultContractIdentity(result);
 			if (row.identity !== undefined && row.identity !== identity) continue;
+			// At the end of the run an attempt closes without judging anything, so an established row keeps its verdict
+			// for the end recheck (`#revokeUnlocatedAccepted`) to confirm against the current tree. A mid-run undelivered
+			// turn that changed the bytes reopens it here: its earlier verdict is about files that are no longer there.
+			if (atEnd && (row.state === "accepted" || row.state === "reviewable")) continue;
 			row.state = "unmet";
 			row.reason = compactResultReason(reason);
 			row.identity = identity;
@@ -6256,14 +6304,24 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/**
-	 * Before the end of the run reopens what never settled: a dispatch whose own turn was already over (`turnEnded`)
-	 * and whose lane files are still what its baseline recorded changed nothing, so it is dropped and its rows keep
-	 * their verdict. One whose files changed stays, and is reopened with the rest.
+	 * Before the end of the run drops what never settled and changed nothing: a dispatch whose own turn was already
+	 * over (`turnEnded`), or one whose every declared row already stands, whose lane files are still what its own
+	 * start snapshot recorded. Its rows keep their verdict, and its dispatch ends as unsettled (the run closed it, not
+	 * a delivery). Anything else stays for `#closePendingAttempts`.
 	 */
 	async #dropUnchangedEndedTurns(own: OwnRun): Promise<void> {
+		const rows = own.record.results ?? [];
 		for (const [dispatch, prepared] of [...own.attempts]) {
-			if (prepared.turnEnded !== true || own.attempts.get(dispatch) !== prepared) continue;
-			if (await this.#writePlaceUnchanged(own, prepared)) this.#dropAttempt(own, dispatch);
+			if (own.attempts.get(dispatch) !== prepared) continue;
+			const held =
+				prepared.turnEnded === true ||
+				prepared.results.every(result => {
+					const row = rows.find(candidate => candidate.id === result.id);
+					return row !== undefined && (row.state === "accepted" || row.state === "reviewable");
+				});
+			if (!held || !(await this.#writePlaceUnchanged(own, prepared))) continue;
+			unsettleDispatch(own.record, dispatch);
+			this.#dropAttempt(own, dispatch);
 		}
 	}
 
