@@ -51,14 +51,17 @@ async function write(relative: string, content: string, base = root): Promise<st
 /** One accepted item from the real S1 evaluator: the same shape the controller settles with. */
 async function acceptedItem(
 	result: PlanLaneResult,
-	opts: { artifact?: ArtifactEvidenceSource; answer?: { text: string; line: number }; change?: string } = {},
+	opts: { artifact?: ArtifactEvidenceSource; answer?: { text: string; line: number }; change?: string; sharedArtifact?: true } = {},
 	expected: "accepted" | "reviewable" = "accepted",
 ): Promise<ResultEvidenceItem> {
+	const mode = result.kind === "artifact"
+		? { artifactMode: (opts.sharedArtifact === true ? "shared" : "isolated") as "shared" | "isolated" }
+		: {};
 	const baseline = await captureSharedBaseline({
 		lane: "work",
 		results: [result],
 		root,
-		...(result.kind === "artifact" ? { artifactMode: "isolated" as const } : {}),
+		...mode,
 	});
 	if (!baseline.ok) throw new Error(baseline.reason);
 	if (opts.change !== undefined && result.path !== undefined) await write(result.path, opts.change);
@@ -67,7 +70,7 @@ async function acceptedItem(
 		attemptId: ATTEMPT,
 		results: [result],
 		shared: { root, baseline: baseline.baseline },
-		...(result.kind === "artifact" ? { artifactMode: "isolated" as const } : {}),
+		...mode,
 		...(opts.artifact === undefined ? {} : { artifact: opts.artifact }),
 		...(opts.answer === undefined
 			? {}
@@ -228,6 +231,36 @@ describe("accepted change", () => {
 		expect((await revalidateCheckpointProof({ row, result, root })).ok).toBe(false);
 		expect(await revalidateCheckpointProof({ row, result, root, forReview: true })).toEqual({ ok: true });
 		await write(result.path!, "base\nsomething different\n");
+		expect((await revalidateCheckpointProof({ row, result, root, forReview: true })).ok).toBe(false);
+	});
+});
+
+describe("shared reviewable artifact", () => {
+	const result: PlanLaneResult = { id: "new-artifact", kind: "artifact", criterion: "the artifact is ready", path: "out/new.txt" };
+
+	test("captures a reviewable shared artifact proof and re-proves its current bytes only for a fresh review", async () => {
+		await write(result.path!, "base\n");
+		const item = await acceptedItem(result, { change: "artifact bytes\n", sharedArtifact: true }, "reviewable");
+		expect(item).toMatchObject({ kind: "artifact", state: "reviewable", path: result.path });
+		expect(item.artifact).toBeUndefined();
+		const proof = captureCheckpointProof(item);
+		expect(proof).toMatchObject({ item: expect.objectContaining({ kind: "artifact", state: "reviewable", path: result.path }) });
+		expect(proof?.artifact).toBeUndefined();
+		const row = { ...storedRow(result, item), state: "reviewable" as const };
+		// A live submission is usable only for the review that checks these bytes, never as an old verdict.
+		expect((await revalidateCheckpointProof({ row, result, root })).ok).toBe(false);
+		expect(await revalidateCheckpointProof({ row, result, root, forReview: true })).toEqual({ ok: true });
+		await write(result.path!, "artifact bytes changed\n");
+		expect((await revalidateCheckpointProof({ row, result, root, forReview: true })).ok).toBe(false);
+	});
+
+	test("a reviewable retained artifact keeps its host-bound source rule", async () => {
+		await write(result.path!, "base\n");
+		const item = await acceptedItem(result, { change: "artifact bytes\n", sharedArtifact: true }, "reviewable");
+		// The retained form is the marked one: no parent-tree proof may stand in for its source.
+		const retained: ResultEvidenceItem = { ...item, artifact: "file" };
+		expect(captureCheckpointProof(retained)).toBeUndefined();
+		const row = forgedRow(result, { item: retained }, { state: "reviewable" });
 		expect((await revalidateCheckpointProof({ row, result, root, forReview: true })).ok).toBe(false);
 	});
 });
