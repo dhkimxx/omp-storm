@@ -122,7 +122,13 @@ function normalizeItem(value: unknown, bounds: Readonly<ResultEvidenceLimits>): 
 			value.absent !== undefined || value.citation !== undefined || value.checkDeferred !== undefined) {
 			return undefined;
 		}
-	} else if (value.state !== "accepted" && !(value.state === "reviewable" && value.kind === "change")) {
+	} else if (
+		value.state !== "accepted" &&
+		// A reviewable submission is re-read on a fresh review: a shared change, or a shared (parent-tree) artifact,
+		// which is the artifact form with no retained source bound to it. An isolated retained artifact is not one.
+		!(value.state === "reviewable" &&
+			(value.kind === "change" || (value.kind === "artifact" && value.artifact === undefined)))
+	) {
 		return undefined;
 	}
 	if (typeof value.id !== "string" || !RESULT_ID_RE.test(value.id)) return undefined;
@@ -361,7 +367,10 @@ export async function revalidateCheckpointProof(input: CheckpointProofInput): Pr
 	if (!isRecord(proof)) return fail("저장된 결과 근거가 없습니다.");
 	const item = normalizeItem(proof.item, bounds);
 	if (item === undefined) return fail("저장된 결과 근거의 형식이 올바르지 않습니다.");
-	const reviewing = input.forReview === true && (result.kind === "change" || item.adoptedAt !== undefined);
+	// A shared artifact was judged as integrated content, so its recorded bytes can be re-proved for a fresh review;
+	// a retained (isolated) artifact keeps its own source rule and is refused below.
+	const sharedArtifact = item.kind === "artifact" && item.artifact === undefined && item.adoptedAt === undefined;
+	const reviewing = input.forReview === true && (result.kind === "change" || sharedArtifact || item.adoptedAt !== undefined);
 	if (row.state !== "accepted" && !(reviewing && row.state === "reviewable")) return fail("저장된 결과 근거가 수용 상태가 아닙니다.");
 	// Only a review verdict needs a fresh judgment: a tree observation row (`origin: "tree"`) is content evidence like
 	// an attempt row, and `observedAfter` stays row metadata this module neither reads nor rewrites.

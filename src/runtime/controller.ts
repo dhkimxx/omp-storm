@@ -3170,7 +3170,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				const identical = old != null && old.lane === lane.name && old.identity === row.identity;
 				const consumed = identical ? previousInputs(old) : false;
 				const adopted = adoptedArtifactOf(old);
-				const forReview = adopted !== undefined || (result.kind === "change" && (old?.state === "reviewable" || old?.origin === "review"));
+				// A shared (parent-tree) artifact carries no retained source and is restored for a fresh judgment just
+				// like a reviewable change. An isolated artifact keeps its retained-source rule.
+				const sharedArtifact = result.kind === "artifact" && old?.proof?.item?.kind === "artifact" && old.proof.item.artifact === undefined;
+				const forReview = adopted !== undefined ||
+					((result.kind === "change" || sharedArtifact) && (old?.state === "reviewable" || old?.origin === "review"));
 				// A reviewable or review-accepted answer cannot be rebound here: its verdict scoped a receipt of the previous
 				// run, and the verbatim answer a new review would need was never persisted. It reopens to its producer
 				// (the lane stays outside `restoredLanes` and reruns) instead of waiting on a review nobody can bind.
@@ -4076,7 +4080,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		for (const item of items) {
 			const row = own.record.results?.find(candidate => candidate.id === item.id);
 			if (row?.attemptId !== settled.attemptId) continue;
-			const proof = (item.state === "accepted" || (item.kind === "change" && item.state === "reviewable")) && row.state === item.state
+			// A reviewable non-isolated shared artifact is content evidence like a reviewable shared change: its bytes
+			// are re-read when the run ends, so its proof is stored here. An isolated (retained) artifact keeps its
+			// source in `settled.artifact` and only an accepted row binds that source.
+			const reviewableShared = item.state === "reviewable" &&
+				(item.kind === "change" ||
+					(item.kind === "artifact" && item.artifact === undefined && item.adoptedAt === undefined));
+			const proof = (item.state === "accepted" || reviewableShared) && row.state === item.state
 				? captureCheckpointProof(item, item.kind === "artifact" ? settled.artifact : undefined)
 				: undefined;
 			if (proof !== undefined) row.proof = proof;
@@ -4187,29 +4197,33 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			// A reviewer on the current tree is not proof that a result built from replaced inputs is still correct.
 			if (hasStaleInputs(row, rows)) continue;
 			const planned = this.#plannedResult(own, row.id);
+			const kind = (planned ?? row.contract)?.kind;
 			// An answer is never bound to, settled by or reopened from a tree: its verdict scopes its exact submission
 			// (`#refreshAnswerReviews`) and its cited bytes are re-read by `#revokeUnlocatedAccepted`.
-			if ((planned ?? row.contract)?.kind === "answer") continue;
+			if (kind === "answer") continue;
 			if (adoptedArtifactOf(row) !== undefined) continue; // Its verdict scopes bytes, not the Git tree.
 			// Row 2: an isolated change never becomes review-accepted on parent-tree bytes. Once its exact write has a
 			// current receipt it is in the parent for the reviewer, and `#acceptedLocation` rechecks that receipt.
-			if ((planned ?? row.contract)?.kind === "change" && this.#rowIsolated(own, row) &&
-				own.integration?.receipts.get(row.id) === undefined) continue;
+			if (kind === "change" && this.#rowIsolated(own, row) && own.integration?.receipts.get(row.id) === undefined) continue;
 			// A review state was bound to an older tree: the submission itself is still there, so reopen it for judgement.
 			if (row.origin === "review" && row.reviewTree !== treeNow) {
 				row.state = "reviewable";
-				row.origin = "attempt";
+				// Restore what the submission was observed from, not a review the moved tree no longer backs: a `v1`
+				// row without `observedAfter` returns to `"attempt"`.
+				row.origin = row.observedAfter?.kind === "director-edit" || row.observedAfter?.kind === "round-check" ? "tree" : "attempt";
 				row.reason = compactResultReason("리뷰 이후 트리가 바뀌어 새 판단이 필요합니다.");
 				delete row.remedy;
-			delete row.retryRoute;
+				delete row.retryRoute;
 				delete row.unblock;
 				delete row.reviewTree;
 				changed = true;
 			}
 			if (treeNow === undefined) continue;
-			// A tree verdict judges only what the reviewer can actually see in the integrated tree. An isolated
-			// artifact's content is not in it, so that row never borrows it here.
-			if (planned?.kind !== "change") continue;
+			// A tree verdict judges only what the reviewer can actually see in the integrated tree. A non-isolated shared
+			// artifact is integrated content like a shared change; an isolated artifact's retained content is not in it,
+			// so that row never borrows the tree verdict here.
+			const sharedArtifact = kind === "artifact" && !this.#rowIsolated(own, row);
+			if (kind !== "change" && !sharedArtifact) continue;
 			if (proof.state === "current") {
 				if (row.state !== "accepted" || row.origin !== "review" || row.reviewTree !== treeNow) {
 					row.state = "accepted";
@@ -6171,6 +6185,43 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			treeNow = now === undefined || now.state.incomplete ? undefined : treeFingerprint(now.state);
 			return treeNow;
 		};
+		/**
+		 * Re-reads one reviewable row's recorded submission. A change is re-proved from its checkpoint proof; a
+		 * non-isolated shared artifact was judged as integrated content, so the same accepted projection locates its
+		 * current parent bytes. An isolated artifact keeps its own acceptance rules and is never demoted here.
+		 */
+		const recheckReviewable = async (row: RunResult, planned: PlanLaneResult): Promise<AcceptedLocation> => {
+			const item = row.proof?.item;
+			const attemptId = row.attemptId;
+			if (item === undefined || attemptId === undefined || row.identity === undefined || row.contentVersion === undefined ||
+				item.id !== row.id || item.identity !== row.identity || item.attemptId !== attemptId ||
+				item.contentVersion !== row.contentVersion) {
+				return { ok: false, reason: "제출된 결과의 근거가 현재 계약과 다릅니다." };
+			}
+			if (hasStaleInputs(row, own.record.results ?? [])) {
+				return { ok: false, reason: "선행 결과가 바뀌어 이전 근거를 다시 확인해야 합니다." };
+			}
+			if (planned.kind === "change") {
+				const current = await revalidateCheckpointProof({ row, result: planned, root: own.root, forReview: true });
+				return current.ok ? { ok: true, integrated: true } : current;
+			}
+			if (this.#rowIsolated(own, row)) return { ok: true, integrated: false };
+			const projection = projectAcceptedResult({
+				row: { id: row.id, state: "accepted", attemptId, identity: row.identity, contentVersion: row.contentVersion },
+				result: planned,
+				item: item.state === "accepted" ? item : { ...item, state: "accepted" },
+			});
+			if (!projection.ok) return { ok: false, reason: "수용된 결과의 근거가 현재 계약과 다릅니다." };
+			const current = await locateResult({
+				mode: "integrated",
+				parentRoot: own.root,
+				accepted: projection.accepted,
+				expectedAttemptId: attemptId,
+			});
+			return current.ok
+				? { ok: true, integrated: true }
+				: { ok: false, reason: `현재 트리에서 수용된 결과를 확인하지 못했습니다(${current.code}).` };
+		};
 		for (const row of own.record.results ?? []) {
 			if (row.state !== "accepted" && row.state !== "reviewable") continue;
 			const planned = this.#plannedResult(own, row.id) ?? row.contract;
@@ -6178,8 +6229,12 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			// bytes, and a source edited or deleted after acceptance must reopen it and what consumed its version.
 			const answer = planned?.kind === "answer";
 			const adopted = adoptedArtifactOf(row) !== undefined;
+			// At the end of the run a live reviewable submission is re-read too: bytes reverted or damaged since the
+			// judgment cannot keep the row reviewable.
+			const proofReviewable = !restoredOnly && row.state === "reviewable" && row.proof !== undefined;
 			if (restoredOnly && row.restoredFrom === undefined && !answer && !adopted) continue;
-			if (row.state !== "accepted" && !(row.state === "reviewable" && (row.restoredFrom !== undefined || answer || adopted))) continue;
+			if (row.state !== "accepted" &&
+				!(row.state === "reviewable" && (row.restoredFrom !== undefined || answer || adopted || proofReviewable))) continue;
 			// A legacy row that never recorded its contract is not reconstructed from plan text; there is no safe
 			// historical source to re-locate it against and no new evidence is invented here.
 			if (planned === undefined) continue;
@@ -6196,7 +6251,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				const moved = tree !== undefined && row.reviewTree !== tree;
 				if (moved) {
 					row.state = "reviewable";
-					row.origin = "attempt";
+					// Restore what the submission was observed from, not a review the moved tree no longer backs: a `v1`
+					// row without `observedAfter` returns to `"attempt"`.
+					row.origin = row.observedAfter?.kind === "director-edit" || row.observedAfter?.kind === "round-check" ? "tree" : "attempt";
 					row.reason = compactResultReason("리뷰 이후 트리가 바뀌어 새 판단이 필요합니다.");
 					delete row.reviewTree;
 					delete row.remedy;
@@ -6204,7 +6261,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 					delete row.unblock;
 					changed = true;
 				}
-				if (!moved || row.restoredFrom === undefined) continue;
+				if (!moved) continue;
+				if (row.restoredFrom === undefined && row.proof === undefined) continue;
 			}
 			let location: AcceptedLocation;
 			const located = rowWitness(row);
@@ -6214,6 +6272,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				if (this.#answerReceipt(own, row) === undefined) continue;
 				const problem = await this.#answerReceiptProblem(own, row);
 				location = problem === undefined ? { ok: true, integrated: false } : { ok: false, reason: problem };
+			} else if (row.state === "reviewable" && row.proof !== undefined && !adopted &&
+				(row.restoredFrom === undefined || planned.kind !== "change")) {
+				// A live or just-demoted reviewable row, or a restored shared artifact: re-read the exact recorded
+				// submission, not a review verdict. A restored change keeps its receipt-aware re-location below.
+				location = await recheckReviewable(row, planned);
 			} else {
 				const lane = own.record.plan?.lanes.find(candidate => candidate.results?.some(result => result.id === row.id));
 				const isolated = lane === undefined ? undefined : lane.isolationReason !== undefined || own.config.isolation === "isolated";

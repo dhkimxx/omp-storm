@@ -3820,6 +3820,220 @@ describe("declared results", () => {
 		expect(row).toMatchObject({ lane: "write", attemptId: `job:job-6:${spawnKey}` });
 	});
 
+	test("a reviewable shared artifact is accepted by a current-tree verdict and reopens when that tree moves", async () => {
+		const agents: AgentEntry[] = [];
+		let tree = TREE0;
+		const h = session({ agents, tree: () => treeAt(tree) });
+		const runId = await h.start({ task: "t" });
+		const target = "shared-artifact.txt";
+		const plan = planFor(
+			[
+				{
+					name: "build",
+					kind: "code",
+					role: "implementer",
+					files: [target],
+					goal: "Produce a shared artifact",
+					results: [{ id: "shared-artifact", kind: "artifact", criterion: "the artifact is ready", path: target }],
+				},
+				{ name: "review", kind: "review", role: "reviewer", goal: "Independent verdict" },
+				{
+					name: "later",
+					kind: "code",
+					role: "implementer",
+					files: ["later.txt"],
+					results: [{ id: "later-change", kind: "change", criterion: "later work", path: "later.txt" }],
+				},
+			],
+			{ implementer: 1, reviewer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = admit(h, plan, agents, "build");
+		admit(h, plan, agents, "review");
+		const writer = agents.find(item => item.id === spawnKey);
+		if (writer === undefined) throw new Error("the lane was not admitted");
+		writer.changes = 1;
+		writer.lastChangeAt = T0;
+		expect(await h.controller.prepareAttempt({ runId, lane: "build", spawnKey, parentId: "main", dispatch: "fa1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "artifact bytes\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "build",
+			spawnKey,
+			parentId: "main",
+			dispatch: "fa1",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey, attemptId: `job:fa1:${spawnKey}` }),
+			citations: [],
+		});
+		// A shared artifact without `contains`/`check` is a submission, not an accepted result, and keeps the proof the
+		// end-of-run byte recheck reads.
+		const submitted = h.controller.active()?.results?.find(item => item.id === "shared-artifact");
+		expect(submitted).toMatchObject({ state: "reviewable" });
+		expect(submitted?.proof?.item).toMatchObject({ kind: "artifact", state: "reviewable" });
+
+		agents.push(verdict(T0 + 2, true, F0));
+		await h.turn();
+		expect(h.controller.active()?.results?.find(item => item.id === "shared-artifact")).toMatchObject({
+			state: "accepted",
+			origin: "review",
+			reviewTree: F0,
+			attemptId: `job:fa1:${spawnKey}`,
+		});
+
+		// The tree the verdict was bound to moves: the accepted artifact reopens with the origin it was observed from.
+		const accepted = h.controller.active()?.results?.find(item => item.id === "shared-artifact");
+		if (accepted === undefined) throw new Error("the accepted row disappeared");
+		accepted.observedAfter = { kind: "round-check" };
+		tree = treeOf("a1", "f0");
+		await h.turn();
+		const demoted = h.controller.active()?.results?.find(item => item.id === "shared-artifact");
+		expect(demoted).toMatchObject({ state: "reviewable", origin: "tree" });
+		expect(demoted?.reviewTree).toBeUndefined();
+
+		// Bytes damaged after the judgment cannot keep the submission when the run ends.
+		await writeFile(path.join(root, target), "damaged after judgment\n");
+		await h.controller.finish("shutdown");
+		const final = (await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "shared-artifact");
+		expect(final).toMatchObject({ state: "unmet" });
+		expect(final?.reason).toContain("현재 트리에서");
+	});
+
+	test("a review-accepted shared change restores tree or attempt origin after the reviewed tree moves", async () => {
+		const agents: AgentEntry[] = [];
+		let tree = TREE0;
+		const h = session({ agents, tree: () => treeAt(tree) });
+		const runId = await h.start({ task: "t" });
+		const plan = planFor(
+			[
+				{
+					name: "write",
+					kind: "code",
+					role: "implementer",
+					files: ["one.txt", "two.txt"],
+					results: [
+						{ id: "one-change", kind: "change", criterion: "one is ready", path: "one.txt" },
+						{ id: "two-change", kind: "change", criterion: "two is ready", path: "two.txt" },
+					],
+				},
+				{ name: "review", kind: "review", role: "reviewer", goal: "Independent verdict" },
+				{
+					name: "later",
+					kind: "code",
+					role: "implementer",
+					files: ["later.txt"],
+					results: [{ id: "later-change", kind: "change", criterion: "later work", path: "later.txt" }],
+				},
+			],
+			{ implementer: 1, reviewer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = admit(h, plan, agents, "write");
+		admit(h, plan, agents, "review");
+		const writer = agents.find(item => item.id === spawnKey);
+		if (writer === undefined) throw new Error("the lane was not admitted");
+		writer.changes = 1;
+		writer.lastChangeAt = T0;
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "fc1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		await writeFile(path.join(root, "one.txt"), "one\n");
+		await writeFile(path.join(root, "two.txt"), "two\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "write",
+			spawnKey,
+			parentId: "main",
+			dispatch: "fc1",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey, attemptId: `job:fc1:${spawnKey}` }),
+			citations: [],
+		});
+		agents.push(verdict(T0 + 2, true, F0));
+		await h.turn();
+		const accepted = h.controller.active()?.results ?? [];
+		expect(accepted.find(item => item.id === "one-change")).toMatchObject({ state: "accepted", origin: "review" });
+		expect(accepted.find(item => item.id === "two-change")).toMatchObject({ state: "accepted", origin: "review" });
+
+		// One row came from a director edit, the other has no observation source (a `v1` record): a moved tree restores
+		// each to the origin it can honestly claim.
+		const live = h.controller.active()?.results ?? [];
+		const edited = live.find(item => item.id === "one-change");
+		const legacy = live.find(item => item.id === "two-change");
+		if (edited === undefined || legacy === undefined) throw new Error("the accepted rows disappeared");
+		edited.observedAfter = { kind: "director-edit" };
+		delete legacy.observedAfter;
+		tree = treeOf("c1", "f0");
+		await h.turn();
+		const demoted = h.controller.active()?.results ?? [];
+		expect(demoted.find(item => item.id === "one-change")).toMatchObject({ state: "reviewable", origin: "tree" });
+		expect(demoted.find(item => item.id === "two-change")).toMatchObject({ state: "reviewable", origin: "attempt" });
+	});
+
+	test("a reviewable submission whose bytes change after the judgment is unmet when the run ends", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		const runId = await h.start();
+		const target = "end-reviewable.txt";
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: [target], results: [{ id: "end-reviewable", kind: "change", criterion: "the reviewer judges the bytes", path: target }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = admit(h, plan, agents, "write");
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "er1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "submitted\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "write",
+			spawnKey,
+			parentId: "main",
+			dispatch: "er1",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey, attemptId: `job:er1:${spawnKey}` }),
+			citations: [],
+		});
+		expect(h.controller.active()?.results?.find(item => item.id === "end-reviewable")).toMatchObject({ state: "reviewable" });
+
+		await writeFile(path.join(root, target), "rewritten after judgment\n");
+		await h.controller.finish("shutdown");
+		const row = (await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "end-reviewable");
+		expect(row).toMatchObject({ state: "unmet", finalized: "revoked" });
+		expect(row?.reason).toContain("현재 트리에서");
+		expect(row?.proof).toBeUndefined();
+	});
+
+	test("an intact reviewable submission stays reviewable when the run ends", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		const runId = await h.start();
+		const target = "end-intact.txt";
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: [target], results: [{ id: "end-intact", kind: "change", criterion: "the reviewer judges the bytes", path: target }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = admit(h, plan, agents, "write");
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "ei1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "submitted\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "write",
+			spawnKey,
+			parentId: "main",
+			dispatch: "ei1",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey, attemptId: `job:ei1:${spawnKey}` }),
+			citations: [],
+		});
+		await h.controller.finish("shutdown");
+		const row = (await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "end-intact");
+		expect(row).toMatchObject({ state: "reviewable" });
+		expect(row?.proof?.item).toMatchObject({ state: "reviewable" });
+	});
+
 	test("a replan cannot change or silently drop a required result", async () => {
 		const h = session({ agents: [] });
 		await h.start();
