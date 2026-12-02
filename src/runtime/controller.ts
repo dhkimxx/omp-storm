@@ -947,6 +947,8 @@ const RESULT_FALLBACK_REASON: Record<"unmet" | "reviewable", string> = {
 	unmet: "요구 결과가 충족되지 않았습니다.",
 	reviewable: "제출물이 있어 자연어 판단이 필요합니다.",
 };
+/** A tree-observed submission whose own conditions passed but the approved check has no evidence for this tree yet. */
+const TREE_DEFERRED_REASON = "승인된 필수 검사 근거를 기다립니다.";
 const PROOF_DIGEST = /^[a-f0-9]{64}$/u;
 
 function jobDigest(job: NonNullable<StormConfig["jobs"]>[number]): string {
@@ -1022,6 +1024,9 @@ function configRefusalReason(text: string): string {
 
 /** A decision to send another round, as `decideRound` hands it over. */
 type RoundContinue = Extract<RoundDecision, { action: "continue" }>;
+
+/** Which round event made a tree observation: the director's turn end, or a round decision's own check. */
+type TreeObservationKind = "director-edit" | "round-check";
 
 /**
  * Producer result ids that some requirement declared below `integrated` in `previous` and at `integrated` in `next`:
@@ -1230,8 +1235,13 @@ interface OwnRun {
 	settledResultEpoch: Map<string, number>;
 	/** Tree-observed rows whose declared check found no approved evidence yet, so the round runs the checks once. */
 	treeCheckDeferred: Set<string>;
+	/** Result id → content version a consumer held just before C4 reopened it (memory only). A tree observation may
+	 * re-establish that row only once its bytes differ from this version. */
+	c4Reopened: Map<string, string>;
 	/** The one tree observation in flight: a later observation waits for it so both rows keep one order. */
-	treeRefresh?: Promise<void>;
+	treeRefresh?: Promise<string[]>;
+	/** Result ids the last round decision newly observed in the current tree; the next round message names them. */
+	treeObserved?: string[];
 	/** Results whose replacement worker was already told about once; a later spawn does not repeat the notice. */
 	replacementNoticed: Set<string>;
 	/** The final record is being built; no new settlement, capture update or selection may mutate the run. */
@@ -1856,6 +1866,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				resultEpoch: new Map(),
 				settledResultEpoch: new Map(),
 				treeCheckDeferred: new Set(),
+				c4Reopened: new Map(),
 				replacementNoticed: new Set(),
 				notices: [],
 				noticed: new Set(),
@@ -2612,6 +2623,32 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/**
+	 * Judges the current tree with no attempt behind it: the director's own edit after its turn ended, or a round
+	 * check. An observation already in flight is awaited first, so two round events never judge the same row at once
+	 * and a row's `observedAfter` keeps the order the events happened in. The caller shows a warning on a rejection.
+	 */
+	async refreshDirectorTree(runId?: string): Promise<void> {
+		const own = this.#own;
+		if (own === undefined || (runId !== undefined && own.record.runId !== runId)) return;
+		await this.#serializedTreeRefresh(own, "director-edit");
+	}
+
+	/** One tree observation at a time per run: a later event waits for the one still reading before it starts. */
+	#serializedTreeRefresh(own: OwnRun, kind: TreeObservationKind): Promise<string[]> {
+		const previous = own.treeRefresh;
+		const run = (async (): Promise<string[]> => {
+			if (previous !== undefined) await previous.catch(() => []);
+			if (this.#own !== own || own.finalizing === true) return [];
+			return this.#refreshTreeResults(own, kind);
+		})();
+		const tracked = run.finally(() => {
+			if (own.treeRefresh === tracked) delete own.treeRefresh;
+		});
+		own.treeRefresh = tracked;
+		return tracked;
+	}
+
+	/**
 	 * Closes one dispatch whose turn ended and for which the host delivered nothing (the turn was stopped or failed, or
 	 * gave an answer omp does not publish), so the lane stops reading as running and the end of the run finds nothing
 	 * of it to rewrite. The lane's write place is read again and compared with this attempt's own start snapshot:
@@ -2648,7 +2685,16 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			own.settledResultEpoch.set(result.id, Math.max(own.settledResultEpoch.get(result.id) ?? 0, prepared.epoch));
 		}
 		const judged = current.length === prepared.results.length ? prepared : { ...prepared, results: current };
-		this.#reopenRows(own, judged, UNDELIVERED_CHANGE_REASON, false);
+		// A changed turn with no delivery reopens only unresolved rows. An accepted or reviewable row stands on its own
+		// evidence; the next tree observation judges those bytes (C1) instead of this host fact guessing about them.
+		const rows = own.record.results ?? [];
+		const unresolved = judged.results.filter(result => {
+			const row = rows.find(candidate => candidate.id === result.id);
+			return row !== undefined && (row.state === "pending" || row.state === "unmet");
+		});
+		if (unresolved.length > 0) {
+			this.#reopenRows(own, unresolved.length === judged.results.length ? judged : { ...judged, results: unresolved }, UNDELIVERED_CHANGE_REASON, false);
+		}
 		this.#invalidateConsumers(own);
 		this.#scheduleFlush(own);
 		await this.#noteLedgerChange(own, prepared, input.dispatch).catch(() => undefined);
@@ -3701,6 +3747,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				continue;
 			}
 			if (row.state !== "accepted" && row.state !== "reviewable") continue;
+			if (row.contentVersion !== undefined) own.c4Reopened.set(row.id, row.contentVersion);
 			row.state = "unmet";
 			row.origin = "plan";
 			row.reason = compactResultReason(replanned.has(row.id)
@@ -4135,10 +4182,254 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/**
-	 * Whether any settled dispatch is still waiting for approved check evidence it declared. This is synchronous, so
-	 * only row state answers a strengthened level; a level made `integrated` stays unconfirmed here and fails closed.
+	 * Reads the current tree for declared results with no attempt behind them. A row is judged only when its lane was
+	 * captured without error, every target path has a start state, no open attempt names it and no live write order
+	 * overlaps its paths; the bytes are compared before and after the read (`rowWitness`), so a settlement or a write
+	 * that lands meanwhile leaves the row alone. A changed submission takes the tree observation's own labels
+	 * (`tree:<runId>`, `origin: "tree"`, `observedAfter`) and reopens the rows that consumed its old version (C4).
+	 */
+	async #refreshTreeResults(own: OwnRun, kind: TreeObservationKind): Promise<string[]> {
+		const snapshot = own.runBaseline;
+		if (snapshot === undefined || own.ending !== undefined || own.abort.signal.aborted || own.finalizing === true) return [];
+		if (own.baselineCapture !== undefined) {
+			await own.baselineCapture;
+			if (this.#own !== own || own.ending !== undefined || own.abort.signal.aborted || own.finalizing === true) return [];
+		}
+		const plan = own.record.plan;
+		const rows = own.record.results;
+		if (plan === undefined || rows === undefined || rows.length === 0) return [];
+		// A row established elsewhere no longer waits on a check this observation registered, and neither does one
+		// whose lane left the plan. A row still reviewable keeps the registration for the round's check runner.
+		for (const id of [...own.treeCheckDeferred]) {
+			const row = rows.find(candidate => candidate.id === id);
+			if (row === undefined || row.state !== "reviewable") own.treeCheckDeferred.delete(id);
+		}
+		const attemptId = `tree:${own.record.runId}`;
+		const lanes = new Map(plan.lanes.map(lane => [lane.name, lane]));
+		const observed: string[] = [];
+		let changed = false;
+		for (const row of [...rows]) {
+			if (row.scope === "excluded-by-user") {
+				own.treeCheckDeferred.delete(row.id);
+				continue;
+			}
+			const lane = plan.lanes.find(candidate => (candidate.results ?? []).some(result => result.id === row.id));
+			const planned = lane?.results?.find(result => result.id === row.id);
+			if (lane === undefined || planned === undefined) {
+				own.treeCheckDeferred.delete(row.id);
+				continue;
+			}
+			// A job's result is proved from its stdout receipt; an isolated lane's bytes never reach the parent tree.
+			// An adopted artifact's verdict scopes its exact registered bytes, so its recheck stays with
+			// `#revokeUnlocatedAccepted` and the byte-scoped review path.
+			if (lane.job !== undefined || this.#rowIsolated(own, row) || planned.kind === "answer" || adoptedArtifactOf(row) !== undefined) {
+				own.treeCheckDeferred.delete(row.id);
+				continue;
+			}
+			// A row an adopted registration or a plan change reopened has no host attempt behind its current bytes:
+			// only a real attempt's own observations can turn those same bytes into a tree submission again.
+			if (row.state === "unmet" && row.attemptId !== undefined && !/^(?:task|job|tree):/u.test(row.attemptId)) {
+				own.treeCheckDeferred.delete(row.id);
+				continue;
+			}
+			if (snapshot.laneErrors.has(lane.name)) continue;
+			if (planned.path === undefined) {
+				if (planned.kind !== "change" || (lane.files?.length ?? 0) === 0) continue;
+				if (lane.files!.some(file => !snapshot.pathStates.has(file))) continue;
+			} else if (!snapshot.pathStates.has(planned.path)) continue;
+			const paths = planned.path !== undefined ? [planned.path] : lane.files;
+			if (row.identity !== undefined && row.identity !== resultContractIdentity(planned)) continue;
+			// A settlement already reading this lane owns its rows: its evidence, not this read, is the newer judgment.
+			if (row.lane !== undefined && own.settling.has(row.lane)) continue;
+			if ([...own.attempts.values()].some(attempt => attempt.results.some(result => result.id === row.id)) ||
+				own.lanes.hasConflictingLiveWrite(paths)) continue;
+			const before = rowWitness(row);
+			const artifactMode: AttemptArtifactMode = "shared";
+			const assembled = ensureBaselineForLane(snapshot, { lane, results: [planned], artifactMode, config: own.config });
+			if (!assembled.ok) continue;
+			const checks = planned.check === undefined ? undefined : await this.#approvedCheckEvidence(own);
+			const evaluation = await evaluateSettledResults({
+				lane: lane.name,
+				attemptId,
+				results: [planned],
+				shared: { root: own.root, baseline: assembled.baseline },
+				artifactMode,
+				config: own.config,
+				...(lane.files === undefined ? {} : { laneFiles: lane.files }),
+				...(checks === undefined ? {} : { checks }),
+			});
+			if (this.#own !== own) return observed;
+			if (!evaluation.ok) continue;
+			const item = evaluation.report.results.find(candidate => candidate.id === row.id);
+			if (item === undefined) continue;
+			// A prerequisite is read from the ledger after the bytes: `integrated` needs the producer's current tree
+			// location, every weaker level is the row state.
+			let consumed: RunResult["consumed"];
+			let unmetInput: string | undefined;
+			if ((lane.dependsOn ?? []).length > 0) {
+				const integrated = new Set<string>();
+				for (const edge of lane.dependsOn ?? []) {
+					if (edge.need !== "integrated") continue;
+					const producerLane = lanes.get(edge.lane);
+					const isolated = own.config.isolation === "isolated" || producerLane?.isolationReason !== undefined;
+					for (const result of producerLane?.results ?? []) {
+						const producer = rows.find(candidate => candidate.id === result.id);
+						if (producer?.state !== "accepted") continue;
+						const location = await this.#acceptedLocation(own, result, isolated, producer);
+						if (location.ok && location.integrated) integrated.add(result.id);
+					}
+				}
+				const satisfied = ledgerInputSatisfaction(rows, id => integrated.has(id));
+				const shortfall = declaredInputs(plan, lane).find(input => !satisfied(input.id, input.need));
+				if (shortfall === undefined) consumed = inputSnapshot(plan, lane, rows);
+				else unmetInput = `선행 결과 '${shortfall.id}'의 ${shortfall.need} 조건이 아직 충족되지 않았습니다.`;
+			}
+			// A settlement or a live write that appeared during these reads owns the row now; this observation writes
+			// nothing, in particular not the stale reason it was about to record.
+			if (this.#own !== own || rowWitness(row) !== before) continue;
+			if (row.lane !== undefined && own.settling.has(row.lane)) continue;
+			if ([...own.attempts.values()].some(attempt => attempt.results.some(result => result.id === row.id)) ||
+				own.lanes.hasConflictingLiveWrite(paths)) continue;
+			if (own.record.plan?.lanes.find(candidate => candidate.name === lane.name) !== lane) continue;
+			const established = row.state === "accepted" || row.state === "reviewable";
+			// A reopened consumer whose bytes were already judged against older producer versions is not a new
+			// submission: re-observing the same bytes with the newer producers would silently accept stale work (C4).
+			// Only a row C4 recorded may pass this guard, and only once its bytes moved away from the recorded version.
+			// A continuation has no map: unchanged bytes are "no change" against its new baseline and are never
+			// observed, so an empty map cannot accept stale work there.
+			// A row whose recorded inputs still match the current snapshot was not reopened by C4 and is judged as usual.
+			if (!established && (lane.dependsOn ?? []).length > 0 && (row.consumed ?? []).length > 0 &&
+				(consumed === undefined || JSON.stringify(row.consumed) !== JSON.stringify(consumed))) {
+				const reopened = own.c4Reopened.get(row.id);
+				if (reopened === undefined || (item.contentVersion !== undefined && item.contentVersion === reopened)) continue;
+			}
+			const sameContent = row.contentVersion !== undefined && item.contentVersion !== undefined && item.contentVersion === row.contentVersion;
+			// The evaluator reports the current bytes against the run baseline: an unchanged file or a still-absent
+			// one is not a submission and must never turn a pending row (or its reason) into a judged miss.
+			const contentChanged =
+				item.absent === true ||
+				(item.observations?.some(observation => observation.changed) ?? false) ||
+				(item.digest !== undefined && item.digest !== item.previousDigest);
+			const proofItem = row.proof?.item;
+			// C1 starts from the bytes the row recorded, not from the run baseline: a continuation's baseline is the
+			// resumed tree. Identical bytes need no write at all, whatever the new baseline says about them.
+			const bytesMatchProof = established && (
+				(item.contentVersion !== undefined && row.contentVersion === item.contentVersion) ||
+				(proofItem !== undefined && (
+					item.absent === true
+						? proofItem.absent === true
+						: item.observations !== undefined
+							? JSON.stringify(item.observations.map(observation => [observation.path, observation.absent === true ? "absent" : observation.digest ?? null])) ===
+								JSON.stringify((proofItem.observations ?? []).map(observation => [observation.path, observation.absent === true ? "absent" : observation.digest ?? null]))
+							: item.digest !== undefined && proofItem.digest === item.digest
+				))
+			);
+			// The bytes are already this row's evidence: no write, except a declared check's verdict on them. A tree
+			// submission whose deferred check passed becomes accepted; a check that now fails is C5. An unmet that is
+			// not a check verdict (in particular "nothing changed since this run's baseline") is no verdict at all.
+			const settlingCheck =
+				(item.state === "accepted" && row.state === "reviewable" && row.origin === "tree") ||
+				(item.state === "unmet" && contentChanged && planned.check !== undefined && checks !== undefined && item.checkDeferred !== true);
+			if (bytesMatchProof && !settlingCheck) {
+				// A reviewable row still waiting for its declared check keeps the registration: the round must run it.
+				if (item.checkDeferred === true && row.state === "reviewable") own.treeCheckDeferred.add(row.id);
+				else own.treeCheckDeferred.delete(row.id);
+				continue;
+			}
+			// A live established row back at the run baseline is a revert; finalization's own recheck owns that
+			// downgrade (its reason and its record write), not this observation. A restored row has no such history.
+			if (established && !contentChanged && row.restoredFrom === undefined) {
+				own.treeCheckDeferred.delete(row.id);
+				continue;
+			}
+			let next: { state: RunResult["state"]; reason?: string; deferred: boolean } | undefined;
+			if (item.checkDeferred === true) {
+				// An already established content is judged by its own dispatch; only the tree's own rows wait here.
+				if (!established && contentChanged) next = { state: "reviewable", reason: TREE_DEFERRED_REASON, deferred: true };
+				else if (established && !sameContent) next = { state: "reviewable", reason: TREE_DEFERRED_REASON, deferred: true };
+				else if (row.state === "reviewable" && row.origin === "tree") next = { state: "reviewable", reason: TREE_DEFERRED_REASON, deferred: true };
+			} else if (established) {
+				if (sameContent) {
+					if (item.state === "unmet") next = { state: "unmet", ...(item.reason === undefined ? {} : { reason: item.reason }), deferred: false };
+					else if (item.state === "accepted" && row.state === "reviewable" && row.origin === "tree") next = { state: "accepted", deferred: false };
+				} else {
+					next = { state: item.state, ...(item.reason === undefined ? {} : { reason: item.reason }), deferred: false };
+				}
+			} else if (contentChanged) {
+				next = { state: item.state, ...(item.reason === undefined ? {} : { reason: item.reason }), deferred: false };
+			}
+			if (unmetInput !== undefined && (next !== undefined || established)) next = { state: "unmet", reason: unmetInput, deferred: false };
+			if (next === undefined) {
+				own.treeCheckDeferred.delete(row.id);
+				continue;
+			}
+			if (next.deferred) own.treeCheckDeferred.add(row.id);
+			else own.treeCheckDeferred.delete(row.id);
+			const proof = next.state === "accepted" || next.state === "reviewable" ? captureCheckpointProof(item) : undefined;
+			// A submission this version cannot bound is not evidence; leave the row to the attempt or the next round.
+			if ((next.state === "accepted" || next.state === "reviewable") && proof === undefined && !next.deferred) continue;
+			const reason = next.state === "accepted"
+				? undefined
+				: compactResultReason(next.reason ?? item.reason ??
+					(next.state === "unmet" ? RESULT_FALLBACK_REASON.unmet : RESULT_FALLBACK_REASON.reviewable));
+			// An unresolved row already saying this is not rewritten: its attempt id, retry remedy and route stay.
+			if (!established && next.state === "unmet" && row.state === "unmet" && row.reason === reason) {
+				own.treeCheckDeferred.delete(row.id);
+				continue;
+			}
+			row.state = next.state;
+			row.origin = "tree";
+			row.attemptId = attemptId;
+			row.identity = item.identity;
+			row.observedAfter = { kind };
+			delete row.reviewTree;
+			delete row.restoredFrom;
+			// A downgrade clears stale review/retry state; an unresolved failed attempt keeps its retry remedy.
+			if (next.state !== "unmet" || established) {
+				delete row.remedy;
+				delete row.retryRoute;
+				delete row.unblock;
+			}
+			if (item.contentVersion === undefined) delete row.contentVersion;
+			else row.contentVersion = item.contentVersion;
+			if (next.state === "accepted") {
+				if (proof === undefined) delete row.proof;
+				else row.proof = proof;
+				delete row.reason;
+			} else if (next.state === "reviewable") {
+				row.reason = reason ?? RESULT_FALLBACK_REASON.reviewable;
+				if (proof === undefined) delete row.proof;
+				else row.proof = proof;
+			} else {
+				row.reason = reason ?? RESULT_FALLBACK_REASON.unmet;
+				delete row.proof;
+				delete row.contentVersion;
+			}
+			// Only the content this observation judged is bound to the inputs it read. Keeping an established row's
+			// older snapshot is what lets C4 reopen it when a producer's version changed.
+			if (!established || !sameContent) {
+				if ((lane.dependsOn ?? []).length === 0) delete row.consumed;
+				else if (consumed !== undefined) row.consumed = consumed;
+			}
+			// Only a submission clears the C4 record: an unmet write keeps it so a later edit can still be observed.
+			if (next.state !== "unmet") own.c4Reopened.delete(row.id);
+			// A row that left pending/unmet, or whose recorded content moved, is newly observed in this tree.
+			if (next.state !== "unmet" && (!established || !sameContent)) observed.push(row.id);
+			changed = true;
+		}
+		if (!changed) return observed;
+		this.#invalidateConsumers(own);
+		this.#scheduleFlush(own);
+		return observed;
+	}
+
+	/**
+	 * Whether any settled dispatch or tree-observed row is still waiting for approved check evidence it declared. This is
+	 * synchronous, so only row state answers a strengthened level; a level made `integrated` stays unconfirmed here and
+	 * fails closed.
 	 */
 	#hasDeferredCheck(own: OwnRun): boolean {
+		if ([...own.treeCheckDeferred].some(id => own.record.results?.some(row => row.id === id && row.state === "reviewable"))) return true;
 		const satisfied = ledgerInputSatisfaction(own.record.results, () => false);
 		return [...own.settled.values()].some(
 			settled =>
@@ -5312,6 +5603,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	/** The round's decision from the tree now and the gate as the ledger has it after that. */
 	async #roundDecision(own: OwnRun, aborted: boolean, allowChecks: boolean): Promise<{ decision: RoundDecision; tree: TreeReading | undefined }> {
 		await this.#revokeUnlocatedAccepted(own, true);
+		// A director edit's `turn_end` observation may still be reading: this one waits for it, then judges the same
+		// rows once more under the round's own label before the gate reads them.
+		const treeObserved = new Set<string>(await this.#serializedTreeRefresh(own, "round-check"));
 		let now = await this.#treeAt(own.root, own.base);
 		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
 		const planLanes = this.#planLanes(own, agents);
@@ -5331,7 +5625,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#hasDeferredCheck(own) && baseGate.state === "unverified" && baseGate.cause !== "lanes"
 				? ({ ...baseGate, cause: "coverage" } as Gate)
 				: baseGate;
-		if (allowChecks && !aborted) now = await this.#maybeRunChecks(own, checkable, now, planLanes);
+		if (allowChecks && !aborted) {
+			now = await this.#maybeRunChecks(own, checkable, now, planLanes);
+			// The check just ran: a tree-observed row that was waiting for its evidence is settled now, not next round.
+			for (const id of await this.#serializedTreeRefresh(own, "round-check")) treeObserved.add(id);
+		}
+		// The next round message names exactly what this decision's own round-check observations newly saw.
+		own.treeObserved = [...treeObserved];
 		// Bind any check evidence that arrived after settlement, then the reviewer's current-tree proof, before the gate
 		// reads rows: a reviewable submission becomes accepted here, never by the round rules guessing.
 		await this.#refreshCheckedResults(own);
@@ -5876,6 +6176,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			reservedWorkers(own.record.runId).some(slot => slot.role === "reviewer");
 		if (!reviewing) delete own.answerHandout;
 		const load = this.#answerReviewLoad(own);
+		const treeObserved = own.treeObserved;
+		delete own.treeObserved;
 		const base = buildRoundMessage({
 			runId: own.record.runId,
 			round,
@@ -5884,6 +6186,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			...(reviewer !== undefined ? { reviewer } : {}),
 			stalled,
 			...(reviewer !== undefined && load.answers > 0 ? { answerReviews: { ...load, slots: this.#reviewerSlots(own) } } : {}),
+			...(treeObserved === undefined || treeObserved.length === 0 ? {} : { treeObserved }),
+			...(this.#directorReviewReady(own) ? { directorReview: true as const } : {}),
 		});
 		const extra = [...notes, ...(retryNote === undefined ? [] : [retryNote])].join("\n\n");
 		this.deps.pi.sendUserMessage(extra === "" ? base : `${base}\n\n${extra}`).catch((error: unknown) => {
@@ -5897,6 +6201,28 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			ui.notify(`라운드 메시지를 보내지 못했습니다: ${errorText(error)}`, "warning");
 			this.#stopSoon(own, "no-progress", ctx);
 		});
+	}
+
+	/**
+	 * A round may ask for an approved reviewer instead of another worker only when every declared result already
+	 * stands in this tree and at least one reviewable submission came from the director's own edit.
+	 */
+	#directorReviewReady(own: OwnRun): boolean {
+		const rows = own.record.results ?? [];
+		const declared = (own.record.plan?.lanes ?? []).flatMap(lane => lane.results ?? []);
+		let reviewable = false;
+		let directorObserved = false;
+		let active = 0;
+		for (const result of declared) {
+			const row = rows.find(candidate => candidate.id === result.id);
+			if (row?.scope === "excluded-by-user") continue;
+			active += 1;
+			if (row === undefined || (row.state !== "reviewable" && row.state !== "accepted")) return false;
+			if (row.state !== "reviewable") continue;
+			reviewable = true;
+			if (row.observedAfter?.kind === "director-edit") directorObserved = true;
+		}
+		return active > 0 && reviewable && directorObserved;
 	}
 
 	/**

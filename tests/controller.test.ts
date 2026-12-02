@@ -4273,6 +4273,42 @@ describe("declared results", () => {
 		expect(record?.dispatches?.find(entry => entry.dispatchId === "a2")).toMatchObject({ state: "unsettled" });
 	});
 
+	test("an undelivered hub turn that changed the files leaves established rows to the next tree observation", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		const runId = await h.start();
+		const target = "kept-then-edited.txt";
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: [target], results: [{ id: "kept-change", kind: "change", criterion: "the kept content is GOOD", path: target, contains: "GOOD" }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = admit(h, plan, agents, "write");
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "b1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "GOOD\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "write",
+			spawnKey,
+			parentId: "main",
+			dispatch: "b1",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey, attemptId: `job:b1:${spawnKey}` }),
+			citations: [],
+		});
+		expect(h.controller.active()?.results?.find(row => row.id === "kept-change")).toMatchObject({ state: "accepted", attemptId: `job:b1:${spawnKey}` });
+
+		// A published hub turn opens on the lane, rewrites the file, and delivers nothing. The accepted row keeps its
+		// verdict: only the next tree observation judges those bytes (5.2 rule 4), not this host fact.
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "b2", followUp: true, artifactMode: "shared", startedAt: T0 + 2 })).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "EDITED\n");
+		await h.controller.closeUndeliveredAttempt({ runId, dispatch: "b2" });
+		const row = h.controller.active()?.results?.find(candidate => candidate.id === "kept-change");
+		expect(row).toMatchObject({ state: "accepted", attemptId: `job:b1:${spawnKey}` });
+		expect(h.controller.active()?.dispatches?.find(entry => entry.dispatchId === "b2")).toMatchObject({ state: "unsettled" });
+	});
+
 	test("a cancelled follow-up keeps a reviewable submission on its first attempt", async () => {
 		const agents: AgentEntry[] = [];
 		const h = session({ agents });
@@ -4312,6 +4348,87 @@ describe("declared results", () => {
 			citations: [],
 		});
 		expect(h.controller.active()?.results?.find(row => row.id === "submitted")).toMatchObject({ state: "reviewable", attemptId: `job:c1:${spawnKey}` });
+	});
+
+	test("a resumed accepted shared change stays accepted after a tree observation with an unchanged file", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents, tree: () => treeAt() });
+		const runId = await h.start({ task: "t" });
+		const target = "resume-shared.txt";
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: [target], results: [{ id: "resume-change", kind: "change", criterion: "the resumed content is GOOD", path: target, contains: "GOOD" }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = admit(h, plan, agents, "write");
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "rs1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "GOOD\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "write",
+			spawnKey,
+			parentId: "main",
+			dispatch: "rs1",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey, attemptId: `job:rs1:${spawnKey}` }),
+			citations: [],
+		});
+		expect(h.controller.active()?.results?.find(row => row.id === "resume-change")).toMatchObject({ state: "accepted" });
+		await h.controller.finish("interrupted");
+
+		// The continuation's baseline is the resumed tree: the unchanged file is not a fresh "no change" judgment.
+		const next = await h.start({ task: "continue", resumeOf: runId });
+		expect(h.controller.active()?.results?.find(row => row.id === "resume-change")).toMatchObject({ state: "accepted", restoredFrom: runId });
+		await h.controller.refreshDirectorTree(next);
+		const resumed = h.controller.active()?.results?.find(row => row.id === "resume-change");
+		expect(resumed).toMatchObject({ state: "accepted", restoredFrom: runId });
+		expect(resumed?.reason).toBeUndefined();
+		expect(resumed?.observedAfter?.kind).not.toBe("round-check");
+		await h.controller.finish("shutdown");
+	});
+
+	test("a round message names a result first observed in the current tree outside any attempt", async () => {
+		const h = session();
+		await h.start();
+		const target = "out-of-attempt.txt";
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: [target], results: [{ id: "tree-observed", kind: "change", criterion: "someone wrote the file", path: target }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		// Nothing has an attempt; the next round's own check observes the file another writer left.
+		await h.turn();
+		await writeFile(path.join(root, target), "changed outside an attempt\n");
+		h.timers.fire();
+		await until(() => h.sent.length >= 2);
+		const round = h.sent[1] ?? "";
+		expect(round).toContain("tree-observed");
+		expect(round).toContain("changed in the current tree (observed outside any attempt");
+		await h.controller.finish("interrupted");
+	});
+
+	test("a round message asks for the reviewer when a director edit leaves every declared result reviewable", async () => {
+		const h = session();
+		const runId = await h.start();
+		const target = "directed-review.txt";
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: [target], results: [{ id: "directed-change", kind: "change", criterion: "the director wrote the file", path: target }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "written by the director\n");
+		await h.controller.refreshDirectorTree(runId);
+		expect(h.controller.active()?.results?.find(row => row.id === "directed-change")).toMatchObject({
+			state: "reviewable",
+			observedAfter: { kind: "director-edit" },
+		});
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length >= 2);
+		const round = h.sent[1] ?? "";
+		expect(round).toContain("Every declared result is reviewable in the current tree");
+		await h.controller.finish("interrupted");
 	});
 
 	test("the fence a dropped dispatch leaves is the newest attempt that is real: open, or settled in any outcome", () => {
@@ -4600,7 +4717,7 @@ describe("declared results", () => {
 		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "report-change")).toMatchObject({ state: "unmet" });
 	});
 
-	test("a later correct independent review cannot promote a failed attempt", async () => {
+	test("a failed attempt's bytes are judged by the next tree observation and a current review accepts them", async () => {
 		const agents: AgentEntry[] = [];
 		const h = session({ agents, tree: () => treeAt() });
 		const runId = await h.start({ task: "t" });
@@ -4614,7 +4731,7 @@ describe("declared results", () => {
 		);
 		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
 		const spawnKey = admit(h, plan, agents, "write");
-		admit(h, plan, agents, "review");
+		const reviewerKey = admit(h, plan, agents, "review");
 		const writer = agents.find(item => item.id === spawnKey);
 		if (writer === undefined) throw new Error("the lane was not admitted");
 		writer.changes = 1;
@@ -4634,11 +4751,61 @@ describe("declared results", () => {
 		});
 		expect(h.controller.active()?.results?.find(item => item.id === "failed-change")).toMatchObject({ state: "unmet" });
 
+		// The turn's write orders are over; the bytes the failed attempt left are judged as the current tree (5.2 rule 5).
+		h.controller.runLanes()?.releaseAgent(spawnKey);
+		h.controller.runLanes()?.releaseAgent(reviewerKey);
+		await h.controller.refreshDirectorTree(runId);
+		expect(h.controller.active()?.results?.find(item => item.id === "failed-change")).toMatchObject({
+			state: "reviewable",
+			origin: "tree",
+			attemptId: `tree:${runId}`,
+			observedAfter: { kind: "director-edit" },
+		});
+
 		agents.push(verdict(T0 + 2, true, F0));
 		await h.turn();
-		const row = h.controller.active()?.results?.find(item => item.id === "failed-change");
-		expect(row).toMatchObject({ state: "unmet", origin: "attempt", attemptId: `job:job-16:${spawnKey}` });
-		expect(row?.reason).toContain("실패");
+		// The current-tree review accepts the submission and the run closes verified.
+		const row = (await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "failed-change");
+		expect(row).toMatchObject({ state: "accepted", origin: "review" });
+		expect((await readRun(h.sessionDir, runId))?.endReason).toBe("verified");
+	});
+
+	test("a tree observation keeps an exhausted retry's remedy and route on unchanged failing bytes", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		const runId = await h.start();
+		const target = "retry-bytes.txt";
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: [target], results: [{ id: "retry-change", kind: "change", criterion: "the retried content is GOOD", path: target, contains: "GOOD" }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = admit(h, plan, agents, "write");
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "rt1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "BAD\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "write",
+			spawnKey,
+			parentId: "main",
+			dispatch: "rt1",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey, attemptId: `job:rt1:${spawnKey}`, outcome: "failure", retry: { attempt: 1 } }),
+			citations: [],
+		});
+		const failed = h.controller.active()?.results?.find(row => row.id === "retry-change");
+		expect(failed).toMatchObject({ state: "unmet", remedy: "retry" });
+		const route = failed?.retryRoute;
+		expect(route).toBeTruthy();
+		h.controller.runLanes()?.releaseAgent(spawnKey);
+		await h.controller.refreshDirectorTree(runId);
+		const observed = h.controller.active()?.results?.find(row => row.id === "retry-change");
+		expect(observed).toMatchObject({ state: "unmet", remedy: "retry", retryRoute: route });
+		expect(observed?.reason).toContain("요구 문자열");
+		// The same bytes and the same reason are not rewritten on every round.
+		await h.controller.refreshDirectorTree(runId);
+		expect(h.controller.active()?.results?.find(row => row.id === "retry-change")).toMatchObject({ remedy: "retry", retryRoute: route });
 	});
 
 	test("a missing host report keeps the requirement unmet without inventing an attempt id", async () => {
@@ -4938,5 +5105,255 @@ describe("the director's path edit and the run", () => {
 		agents[0]!.state = "idle";
 		h.timers.fire();
 		await until(() => h.leases.released.length === 1);
+	});
+
+	test("a director edit observed with no attempt becomes reviewable under the tree labels, and a live write order skips it", async () => {
+		const h = session();
+		const runId = await h.start({ task: "edit the guide" });
+		const target = "guide.md";
+		const plan: RunPlan = {
+			submittedAt: new Date(T0).toISOString(),
+			workers: { implementer: 1 },
+			lanes: [{
+				name: "write",
+				kind: "code",
+				role: "implementer",
+				files: [target],
+				results: [{ id: "guide-update", kind: "change", criterion: "the director wrote the guide", path: target }],
+			}],
+		};
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "# guide\n");
+		// A write order still names these paths: the tree is not quiet, so nothing is observed yet.
+		expect(editOf(h, "e1", [target])).toEqual({ ok: true });
+		await h.controller.refreshDirectorTree(runId);
+		const skipped = h.controller.active()?.results?.find(item => item.id === "guide-update");
+		expect(skipped).toMatchObject({ state: "pending" });
+		expect(skipped?.attemptId).toBeUndefined();
+		h.controller.runLanes()!.releaseDirectorCalls(["e1"]);
+		await h.controller.refreshDirectorTree(runId);
+		const row = h.controller.active()?.results?.find(item => item.id === "guide-update");
+		expect(row).toMatchObject({ state: "reviewable", origin: "tree", attemptId: `tree:${runId}`, observedAfter: { kind: "director-edit" } });
+		expect(row?.reason).toBeTruthy();
+		expect(row?.proof?.item).toMatchObject({ state: "reviewable" });
+	});
+
+	test("a row that changes while the tree is read is not overwritten", async () => {
+		const config: StormConfig = { ...SESSION_TEAM, requiredChecks: [{ name: "unit-race", argv: ["/bin/sh", "-c", "true"] }] };
+		let raced = false;
+		let h!: FakeSession;
+		h = session({
+			config,
+			tree: () => {
+				const row = h.controller.active()?.results?.find(item => item.id === "race-change");
+				if (!raced && row !== undefined) {
+					raced = true;
+					row.attemptId = "job:concurrent";
+					row.origin = "attempt";
+				}
+				return treeAt();
+			},
+		});
+		const runId = await h.start();
+		const target = "race.txt";
+		const plan: RunPlan = {
+			submittedAt: new Date(T0).toISOString(),
+			workers: { implementer: 1 },
+			lanes: [{
+				name: "write",
+				kind: "code",
+				role: "implementer",
+				files: [target],
+				results: [{ id: "race-change", kind: "change", criterion: "the checked content is present", path: target, check: "unit-race" }],
+			}],
+		};
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "raced\n");
+		await h.controller.refreshDirectorTree(runId);
+		// The row's witness moved during the read: the observation writes nothing at all.
+		expect(h.controller.active()?.results?.find(item => item.id === "race-change")).toMatchObject({
+			state: "pending",
+			origin: "attempt",
+			attemptId: "job:concurrent",
+		});
+		expect(h.controller.active()?.results?.find(item => item.id === "race-change")?.reason).toBeUndefined();
+	});
+
+	test("a tree-observed submission declared with a check waits for it and the round's own check accepts it", async () => {
+		const config: StormConfig = { ...SESSION_TEAM, requiredChecks: [{ name: "unit-tree", argv: ["/bin/sh", "-c", "echo ran >> tree-check-count"] }] };
+		const h = session({ config, tree: () => treeAt() });
+		const runId = await h.start();
+		const target = "tree-checked.txt";
+		const plan: RunPlan = {
+			submittedAt: new Date(T0).toISOString(),
+			workers: { implementer: 1 },
+			lanes: [{
+				name: "write",
+				kind: "code",
+				role: "implementer",
+				files: [target],
+				results: [{ id: "tree-checked", kind: "change", criterion: "the checked content is present", path: target, check: "unit-tree" }],
+			}],
+		};
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "checked by tree\n");
+		await h.controller.refreshDirectorTree(runId);
+		expect(h.controller.active()?.results?.find(item => item.id === "tree-checked")).toMatchObject({
+			state: "reviewable",
+			origin: "tree",
+			reason: "승인된 필수 검사 근거를 기다립니다.",
+		});
+		await h.turn();
+		h.timers.fire();
+		await until(async () => (await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "tree-checked")?.state === "accepted");
+		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "tree-checked")).toMatchObject({ state: "accepted", origin: "tree" });
+		expect(await Bun.file(path.join(root, "tree-check-count")).text()).toContain("ran");
+	});
+
+	test("a tree observation leaves a consumer unmet while its declared input is missing, binds it when the input stands, and C4 reopens it", async () => {
+		const h = session();
+		const runId = await h.start();
+		const base = "base.txt";
+		const dep = "dep.txt";
+		const plan: RunPlan = {
+			submittedAt: new Date(T0).toISOString(),
+			workers: { implementer: 2 },
+			lanes: [
+				{
+					name: "producer",
+					kind: "code",
+					role: "implementer",
+					files: [base],
+					results: [{ id: "base-change", kind: "change", criterion: "the base content is present", path: base, contains: "BASE" }],
+				},
+				{
+					name: "consumer",
+					kind: "code",
+					role: "implementer",
+					files: [dep],
+					dependsOn: [{ lane: "producer", need: "result" }],
+					results: [{ id: "dep-change", kind: "change", criterion: "the dependent content is present", path: dep }],
+				},
+			],
+		};
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		await writeFile(path.join(root, dep), "DEP\n");
+		await h.controller.refreshDirectorTree(runId);
+		const waiting = h.controller.active()?.results?.find(item => item.id === "dep-change");
+		expect(waiting).toMatchObject({ state: "unmet" });
+		expect(waiting?.reason).toContain("선행 결과");
+
+		await writeFile(path.join(root, base), "BASE\n");
+		await h.controller.refreshDirectorTree(runId);
+		const producer = h.controller.active()?.results?.find(item => item.id === "base-change");
+		const bound = h.controller.active()?.results?.find(item => item.id === "dep-change");
+		const firstVersion = producer?.contentVersion;
+		if (firstVersion === undefined) throw new Error("the producer has no content version");
+		expect(producer).toMatchObject({ state: "accepted", origin: "tree" });
+		expect(bound).toMatchObject({ state: "reviewable", origin: "tree" });
+		expect(bound?.consumed).toEqual([{ id: "base-change", version: firstVersion }]);
+
+		// The producer's bytes (and version) move while the consumer's do not: C4 reopens the consumer.
+		await writeFile(path.join(root, base), "BASE2\n");
+		await h.controller.refreshDirectorTree(runId);
+		const moved = h.controller.active()?.results?.find(item => item.id === "base-change");
+		const reopened = h.controller.active()?.results?.find(item => item.id === "dep-change");
+		expect(moved).toMatchObject({ state: "accepted", origin: "tree" });
+		expect(moved?.contentVersion).not.toBe(firstVersion);
+		expect(reopened).toMatchObject({ state: "unmet" });
+		expect(reopened?.reason).toContain("선행 결과가 바뀌어");
+	});
+
+	test("a C4-reopened consumer is re-observed only after its bytes change, then binds the current input", async () => {
+		const h = session();
+		const runId = await h.start();
+		const base = "c4-base.txt";
+		const dep = "c4-dep.txt";
+		const plan: RunPlan = {
+			submittedAt: new Date(T0).toISOString(),
+			workers: { implementer: 2 },
+			lanes: [
+				{
+					name: "producer",
+					kind: "code",
+					role: "implementer",
+					files: [base],
+					results: [{ id: "base-change", kind: "change", criterion: "the base content is present", path: base, contains: "BASE" }],
+				},
+				{
+					name: "consumer",
+					kind: "code",
+					role: "implementer",
+					files: [dep],
+					dependsOn: [{ lane: "producer", need: "result" }],
+					results: [{ id: "dep-change", kind: "change", criterion: "the dependent content is present", path: dep, contains: "DEP" }],
+				},
+			],
+		};
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const row = (id: string) => h.controller.active()?.results?.find(item => item.id === id);
+		await writeFile(path.join(root, base), "BASE\n");
+		await writeFile(path.join(root, dep), "DEP\n");
+		await h.controller.refreshDirectorTree(runId);
+		const firstVersion = row("base-change")?.contentVersion;
+		if (firstVersion === undefined) throw new Error("the first producer has no content version");
+		expect(row("base-change")).toMatchObject({ state: "accepted" });
+		expect(row("dep-change")).toMatchObject({ state: "accepted" });
+		expect(row("dep-change")?.consumed).toEqual([{ id: "base-change", version: firstVersion }]);
+
+		// The producer moves: the accepted consumer reopens (C4) with its old evidence recorded in memory.
+		await writeFile(path.join(root, base), "BASE2\n");
+		await h.controller.refreshDirectorTree(runId);
+		const secondVersion = row("base-change")?.contentVersion;
+		if (secondVersion === undefined) throw new Error("the second producer has no content version");
+		expect(secondVersion).not.toBe(firstVersion);
+		expect(row("dep-change")).toMatchObject({ state: "unmet" });
+		expect(row("dep-change")?.reason).toContain("선행 결과가 바뀌어");
+		// The same bytes do not re-establish it: that would accept work made from the old producer version.
+		await h.controller.refreshDirectorTree(runId);
+		expect(row("dep-change")).toMatchObject({ state: "unmet" });
+		expect(row("dep-change")?.consumed).toEqual([{ id: "base-change", version: firstVersion }]);
+
+		// A director edit of the consumer's bytes is a new submission: judged in this tree and bound to the new input.
+		await writeFile(path.join(root, dep), "DEP EDITED\n");
+		await h.controller.refreshDirectorTree(runId);
+		expect(row("dep-change")).toMatchObject({ state: "accepted", origin: "tree" });
+		expect(row("dep-change")?.reason).toBeUndefined();
+		expect(row("dep-change")?.consumed).toEqual([{ id: "base-change", version: secondVersion }]);
+	});
+
+	test("two tree observations never read the tree at the same time", async () => {
+		const config: StormConfig = { ...SESSION_TEAM, requiredChecks: [{ name: "unit-serial", argv: ["/bin/sh", "-c", "true"] }] };
+		let depth = 0;
+		let highest = 0;
+		const h = session({
+			config,
+			tree: async () => {
+				depth += 1;
+				highest = Math.max(highest, depth);
+				// Yield one microtask: a second observation that is not serialized enters this read before it resolves.
+				await Promise.resolve();
+				depth -= 1;
+				return treeAt();
+			},
+		});
+		const runId = await h.start();
+		const target = "serial.txt";
+		const plan: RunPlan = {
+			submittedAt: new Date(T0).toISOString(),
+			workers: { implementer: 1 },
+			lanes: [{
+				name: "write",
+				kind: "code",
+				role: "implementer",
+				files: [target],
+				results: [{ id: "serial-change", kind: "change", criterion: "the checked content is present", path: target, check: "unit-serial" }],
+			}],
+		};
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "serial\n");
+		await Promise.all([h.controller.refreshDirectorTree(runId), h.controller.refreshDirectorTree(runId)]);
+		expect(highest).toBe(1);
+		expect(h.controller.active()?.results?.find(item => item.id === "serial-change")).toMatchObject({ state: "reviewable" });
 	});
 });
