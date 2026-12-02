@@ -311,7 +311,7 @@ T01 불변식(`src/runtime/result-evidence.ts:11-17`, `tests/result-evidence.tes
 - 대신 `prepareAttempt`가 다음 두 가지를 남긴다.
   1. **장부 기록**: 새 `DispatchRecord`에 `replacedAgentId: prevAgentId`를 적고, `RunRecord.replacements` 카운터를 1 올린다.
   2. **감독 알림 한 줄(`own.notices`, `own.replacementNoticed`로 결과당 1회)**:
-     `결과 '<resultId>'에 기존 워커(agent://<prevId>) 대신 새 워커(agent://<newId>)를 배정했습니다. 이어 가는 보완은 write agent://<id>가 맥락과 비용을 아낍니다.`
+     `[storm:결과] 결과 '<resultId>'에 기존 워커(agent://<prevId>) 대신 새 워커(agent://<newId>)를 배정했습니다. 이어 가는 보완은 write agent://<id>가 맥락과 비용을 아낍니다.`
 
 ---
 

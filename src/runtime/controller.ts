@@ -100,7 +100,7 @@ import {
 	revalidateCheckpointProof,
 } from "./checkpoint-import.ts";
 import { hostJobRows } from "./host-jobs.ts";
-import { dependencyBlock, forgetRunLanes, laneRouteFingerprint, ledgerNotice, type LedgerNoticeRow, replanConflict, RunLanes, writerFreedNotice, type LaneReadiness, type LaneReadinessView, type LaneResultReadiness } from "./lanes.ts";
+import { dependencyBlock, forgetRunLanes, laneRouteFingerprint, LEDGER_NOTICE_TAG, ledgerNotice, type LedgerNoticeRow, replanConflict, RunLanes, writerFreedNotice, type LaneReadiness, type LaneReadinessView, type LaneResultReadiness } from "./lanes.ts";
 import { reviewLane, type LanePolicy } from "../policy/capability.ts";
 import {
 	attemptInputsCurrent,
@@ -2519,7 +2519,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				const resultId = results.find(result => prior.targetResults.includes(result.id))?.id ?? results[0]!.id;
 				if (!own.replacementNoticed.has(resultId)) {
 					own.replacementNoticed.add(resultId);
-					own.notices.push(`결과 '${resultId}'에 기존 워커(agent://${prior.agentId}) 대신 새 워커(agent://${input.spawnKey})를 배정했습니다. 이어 가는 보완은 write agent://<id>가 맥락과 비용을 아낍니다.`);
+					own.notices.push(`${LEDGER_NOTICE_TAG} 결과 '${resultId}'에 기존 워커(agent://${prior.agentId}) 대신 새 워커(agent://${input.spawnKey})를 배정했습니다. 이어 가는 보완은 write agent://<id>가 맥락과 비용을 아낍니다.`);
 				}
 			}
 		}
