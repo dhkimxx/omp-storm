@@ -3511,7 +3511,7 @@ describe("native attempt evidence through the extension hooks", () => {
 	}, 15_000);
 
 	for (const helperWrite of [false, true]) {
-		test(`a lane's own worker answers while a leftover helper of the same role is written to (${helperWrite ? "write to the helper" : "control: no write"}): the lane's cited answer is its result`, async () => {
+		test(`a lane's own worker answers while a leftover helper of the same role is written to (${helperWrite ? "the helper's write is refused" : "control: no write"}): the lane's cited answer is its result`, async () => {
 			await approve(TEAM);
 			await writeFile(path.join(project.root, "notes.md"), "total: 42\n");
 			const omp = fakeOmp(project);
@@ -3540,9 +3540,8 @@ describe("native attempt evidence through the extension hooks", () => {
 			const own = child.ctx(sub(again, "storm-explorer"));
 			await child.emit("before_agent_start", { systemPrompt: [] }, own);
 			if (helperWrite) {
-				// The only explorer lane binds the helper by role; omp wakes it.
-				expect(verdict(await omp.emit("tool_call", { toolName: "write", toolCallId: "write_old", input: { path: "agent://old", content: "help out" } }, main))).toBe("pass");
-				await omp.emit("tool_result", { toolName: "write", toolCallId: "write_old", isError: false, input: { path: "agent://old", content: "help out" }, content: [] }, main);
+				// No role guess: a leftover explorer this run never placed is not adopted into the only explorer lane.
+				expect(verdict(await omp.emit("tool_call", { toolName: "write", toolCallId: "write_old", input: { path: "agent://old", content: "help out" } }, main))).toBe("lane");
 			}
 			await omp.emit("message_end", {
 				message: { customType: "async-result", content: "The total is 42 (notes.md:1)", details: { jobs: [{ jobId: "again", agentId: "again", status: "completed" }] } },
@@ -3684,9 +3683,9 @@ describe("native attempt evidence through the extension hooks", () => {
 		// The conversation is re-opened (the host's session switch): run A ends, the collector forgets its dispatches.
 		await omp.emit("session_switch", { reason: "resume" }, parent);
 
-		// Run B, same session: its director writes to the idle worker of run A, which the plan's one explorer lane covers.
+		// Run B, same session: its director writes to the idle worker of run A, whose recorded lane name the plan keeps.
 		await omp.command("read the total again", parent);
-		const second = await plan([lane("look-again", "total-again")]);
+		const second = await plan([lane("look", "total-again")]);
 		expect(second).not.toBe(first);
 		expect(verdict(await omp.emit("tool_call", { toolName: "write", toolCallId: "write_b", input: { path: `agent://${worker.agent.id}`, content: "cite notes.md:1 again" } }, parent))).toBe("pass");
 		const woken = Date.now() + 50;
@@ -3702,6 +3701,39 @@ describe("native attempt evidence through the extension hooks", () => {
 		expect(row).toMatchObject({ origin: "attempt" });
 		expect(row?.attemptId).toMatch(/^job:look/);
 		await omp.emit("session_shutdown", {}, parent);
+	}, 20_000);
+
+	test("a worker of the earlier run whose recorded lane the current plan no longer declares is refused, never bound by role", async () => {
+		await approve(TEAM);
+		await writeFile(path.join(project.root, "notes.md"), "total: 42\n");
+		const omp = fakeOmp(project);
+		const child = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		const lane = (name: string, result: string) => ({ name, kind: "explore", role: "explorer", files: ["notes.md"], results: [{ id: result, kind: "answer", criterion: "what the note holds", path: "notes.md", contains: "42" }] });
+		const plan = async (lanes: object[]): Promise<string> => {
+			expect(await omp.tool({ action: "plan", plan: { lanes, workers: { explorer: 1 } } }, main)).toBe("ok");
+			const id = activeLedgerRun((await loadProjectState(project.env)).sessionDir)?.runId;
+			if (id === undefined) throw new Error("no active run");
+			return id;
+		};
+		// Run A places and ends the lane's worker.
+		await omp.command("read the total", main);
+		await plan([lane("look", "total")]);
+		const placedLook = await omp.emit("tool_call", { toolName: "task", toolCallId: "call_a", input: { agent: "storm-explorer", name: "look", task: "Read notes.md" } }, main);
+		expect(verdict(placedLook)).toBe("pass");
+		const handle = placedName(placedLook, "look");
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-explorer", handle), main))).toMatch(/^route:/);
+		const worker = child.ctx(sub(handle, "storm-explorer"));
+		await child.emit("before_agent_start", { systemPrompt: [] }, worker);
+		await child.emit("agent_end", {}, worker);
+		await omp.emit("session_switch", { reason: "resume" }, main);
+		// Run B has one explorer lane too, but under another name: the worker's recorded lane is gone and no role guess applies.
+		await omp.command("read the total again", main);
+		await plan([lane("look-again", "total-again")]);
+		const refused = (await omp.emit("tool_call", { toolName: "write", toolCallId: "write_b", input: { path: `agent://${worker.agent.id}`, content: "again" } }, main)) as { block?: boolean; reason?: string };
+		expect(verdict(refused)).toBe("lane");
+		expect(refused.reason).toContain("구체적인 레인");
+		await omp.emit("session_shutdown", {}, main);
 	}, 20_000);
 
 	test("a reviewable answer reaches only the approved reviewer's task as its scoped packet", async () => {
@@ -6374,7 +6406,8 @@ describe("hardening through the hooks: approved models and cost (G2, G3)", () =>
 		const explorer = (models: string[]) => ({ ...TEAM, roles: { ...TEAM.roles, explorer: { ...TEAM.roles.explorer, models } } });
 		await approve(explorer(["a/run-start"]));
 		setSystemTime(new Date(Date.now() + 3_000));
-		const secondRun = await openRun(omp, main, { lanes: [{ name: "New", kind: "explore", role: "explorer", goal: "Read more", results: answerFor("new-answer") }], workers: { explorer: 1 } });
+		// The plan keeps the lane name the worker's own admission recorded: a regenerated name is not recovered by role.
+		const secondRun = await openRun(omp, main, { lanes: [{ name: "look", kind: "explore", role: "explorer", goal: "Read more", results: answerFor("new-answer") }], workers: { explorer: 1 } });
 		await approve(explorer(["a/now-approved"]));
 		setSystemTime(new Date(Date.now() + 3_000));
 		expect(verdict(await omp.emit("tool_call", { toolName: "write", toolCallId: "follow-look", input: { path: `agent://${worker.agent.id}`, content: "read more" } }, main))).toBe("pass");
@@ -6397,7 +6430,7 @@ describe("hardening through the hooks: approved models and cost (G2, G3)", () =>
 		await omp.emit("tool_execution_end", { toolName: "task", toolCallId: "call-look", isError: false }, main);
 		await omp.emit("session_switch", { reason: "resume" }, main);
 		expect(getLedgerRun(firstRun)).toBeUndefined();
-		const secondRun = await openRun(omp, main, { lanes: [{ name: "New", kind: "explore", role: "explorer", goal: "Read more", results: answerFor("new-answer") }], workers: { explorer: 1 } });
+		const secondRun = await openRun(omp, main, { lanes: [{ name: "look", kind: "explore", role: "explorer", goal: "Read more", results: answerFor("new-answer") }], workers: { explorer: 1 } });
 		expect(verdict(await omp.emit("tool_call", { toolName: "write", toolCallId: "follow-look", input: { path: `agent://${worker.agent.id}`, content: "read more" } }, main))).toBe("pass");
 		expect(runSpawns(secondRun).some(spawn => spawn.spawnKey === worker.agent.id)).toBe(false);
 		const admitted = await readWorkerAdmission({ agentDir: project.env.agentDir, artifactRoot: project.root, parentId: "Main", childId: worker.agent.id });
@@ -7932,6 +7965,85 @@ describe("phase 2 through the hooks: the director's path edits", () => {
 			await omp.emit("session_shutdown", {}, main);
 		}, 20_000);
 
+		test("a follow-up addressed by a result id reaches the worker bound to it, keeps that result's contract, and its receipt counts for that worker", async () => {
+			await approve(TEAM);
+			const omp = fakeOmp(project);
+			const child = fakeOmp(project);
+			const main = omp.ctx(MAIN);
+			const lane = resultLane("A", {
+				results: [
+					{ id: "A-one", kind: "change" as const, criterion: "A.txt holds the first text", contains: "first text" },
+					{ id: "A-two", kind: "change" as const, criterion: "A.txt holds the second text", contains: "second text" },
+				],
+			});
+			const runId = await openRun(omp, main, { lanes: [lane], workers: { implementer: 1 } });
+			const placed = (await omp.emit("tool_call", taskCall("A-two", "a-1"), main)) as { input: { name: string } };
+			const handle = placedName(placed, "A-two");
+			expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", handle), main))).toMatch(/^route:/);
+			const worker = child.ctx(sub(handle, "storm-implementer"));
+			await child.emit("before_agent_start", { systemPrompt: [] }, worker);
+			await child.emit("agent_end", {}, worker);
+
+			// The address is the result id, not the host handle: the send resolves it and rewrites the path for omp.
+			const prepared = spyOn(RunController.prototype, "prepareAttempt");
+			try {
+				const write = { toolName: "write", toolCallId: "w-1", input: { path: "agent://A-two", content: "finish A-two" } };
+				const sent = (await omp.emit("tool_call", write, main)) as { input: { path: string } };
+				expect(sent.input.path).toBe(`agent://${worker.agent.id}`);
+				// The new attempt keeps this worker's one bound result, not the lane's other one or the whole lane.
+				const follow = prepared.mock.calls.map(call => call[0]).find(input => input.followUp === true);
+				expect(follow).toMatchObject({ lane: "A", targetResults: ["A-two"] });
+				// The receipt keeps the address the director typed and still resolves to the same worker.
+				await omp.emit("tool_result", { ...write, isError: false, content: [] }, main);
+				expect(listAgents({ scope: project.sessionDir, runId }).find(agent => agent.id === worker.agent.id)?.followUps).toBe(1);
+			} finally {
+				prepared.mockRestore();
+			}
+			await omp.emit("session_shutdown", {}, main);
+		}, 20_000);
+
+		test("a result id is resolved case-insensitively only when the plan spells it once; an ambiguous, worker-less or reserved address is left to omp", async () => {
+			await approve(TEAM);
+			const omp = fakeOmp(project);
+			const child = fakeOmp(project);
+			const main = omp.ctx(MAIN);
+			const first = resultLane("A", {
+				results: [
+					{ id: "A-one", kind: "change" as const, criterion: "A.txt holds the first text", contains: "first text" },
+					{ id: "A-two", kind: "change" as const, criterion: "A.txt holds the second text", contains: "second text" },
+				],
+			});
+			const second = resultLane("B", {
+				results: [
+					{ id: "Fix", kind: "change" as const, criterion: "B.txt holds the upper text", contains: "upper" },
+					{ id: "fix", kind: "change" as const, criterion: "B.txt holds the lower text", contains: "lower" },
+				],
+			});
+			const runId = await openRun(omp, main, { lanes: [first, second], workers: { implementer: 2 } });
+			const placed = (await omp.emit("tool_call", taskCall("A-two", "a-1"), main)) as { input: { name: string } };
+			const handle = placedName(placed, "A-two");
+			expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", handle), main))).toMatch(/^route:/);
+			const worker = child.ctx(sub(handle, "storm-implementer"));
+			await child.emit("before_agent_start", { systemPrompt: [] }, worker);
+			await child.emit("agent_end", {}, worker);
+
+			// One spelling in the plan: the case-insensitive address resolves to the worker bound to that result.
+			const write = { toolName: "write", toolCallId: "w-1", input: { path: "agent://a-TWO", content: "case" } };
+			const sent = (await omp.emit("tool_call", write, main)) as { input: { path: string } };
+			expect(sent.input.path).toBe(`agent://${worker.agent.id}`);
+			await omp.emit("tool_result", { ...write, isError: false, content: [] }, main);
+			expect(listAgents({ scope: project.sessionDir, runId }).find(agent => agent.id === worker.agent.id)?.followUps).toBe(1);
+			// The plan's other result has no worker bound to it: the address goes through exactly as typed.
+			expect(await omp.emit("tool_call", { toolName: "write", toolCallId: "w-2", input: { path: "agent://A-one", content: "x" } }, main)).toBeUndefined();
+			// Two spellings of one id are ambiguous, and a host-reserved address is never a lane or a result.
+			expect(await omp.emit("tool_call", { toolName: "write", toolCallId: "w-3", input: { path: "agent://FIX", content: "x" } }, main)).toBeUndefined();
+			expect(await omp.emit("tool_call", { toolName: "write", toolCallId: "w-4", input: { path: "agent://parent", content: "x" } }, main)).toBeUndefined();
+			// A reserved receipt resolves to no worker at all.
+			await omp.emit("tool_result", { toolName: "write", toolCallId: "w-4", isError: false, input: { path: "agent://parent", content: "x" }, content: [] }, main);
+			expect(listAgents({ scope: project.sessionDir, runId }).find(agent => agent.id === worker.agent.id)?.followUps).toBe(1);
+			await omp.emit("session_shutdown", {}, main);
+		}, 20_000);
+
 		test("an item with steps carries the block on its first step, where omp sends it to the worker, and no task text is invented", async () => {
 			await approve(TEAM);
 			const omp = fakeOmp(project);
@@ -7977,7 +8089,7 @@ describe("phase 2 through the hooks: the director's path edits", () => {
 			await omp.emit("session_shutdown", {}, main);
 		}, 20_000);
 
-		test("a work follow-up carries the block again only when the worker has not been sent the current one", async () => {
+		test("a replan that gives a resultless lane its first results does not make them the follow-up worker's work", async () => {
 			await approve(TEAM);
 			const omp = fakeOmp(project);
 			const child = fakeOmp(project);
@@ -8008,14 +8120,42 @@ describe("phase 2 through the hooks: the director's path edits", () => {
 			expect(await omp.tool({ action: "plan", plan: { lanes: [{ ...lane, results: answerFor("r0-answer") }], workers: { reviewer: 1 } } }, main)).toBe("ok");
 			// A quiet progress note is no work: it carries nothing.
 			expect(await followUp("f-quiet", { progress: true })).toBe("more work");
-			// The first work follow-up after it carries the block; a delivery that failed does not count as sent.
-			const carried = await followUp("f-2", { isError: true });
-			expect(carried.startsWith("more work\n\n")).toBe(true);
-			expect(carried).toContain(CONTRACT_TAG);
-			expect(carried).toContain("r0-answer");
-			expect(await followUp("f-3")).toContain(CONTRACT_TAG);
+			// The worker's spawn was bound to no result, and a replan never widens an attempt that already ran: the lane's
+			// new results are not this worker's work, so no block is sent.
+			expect(await followUp("f-2", { isError: true })).toBe("more work");
+			expect(await followUp("f-3")).toBe("more work");
+			await omp.emit("session_shutdown", {}, main);
+		}, 30_000);
+
+		test("a work follow-up carries the block again only when the worker has not been sent the current one", async () => {
+			await approve(TEAM);
+			const omp = fakeOmp(project);
+			const child = fakeOmp(project);
+			const main = omp.ctx(MAIN);
+			const lane = { name: "look", kind: "explore" as const, role: "explorer", goal: "Read the tree", results: answerFor("look-answer") };
+			await openRun(omp, main, { lanes: [lane], workers: { explorer: 1 } });
+			const worker = await startWorker(omp, child, main, "look", "call-look", "storm-explorer");
+			await child.emit("agent_end", {}, worker);
+			await ended(omp, main, "task", "call-look");
+			await omp.emit("session_switch", { reason: "resume" }, main);
+			// Run B keeps the lane's name: its first follow-up takes the earlier run's worker over with the whole lane.
+			await openRun(omp, main, { lanes: [lane], workers: { explorer: 1 } });
+			const followUp = async (callId: string, isError: boolean): Promise<string> => {
+				const call = { toolName: "write", toolCallId: callId, input: { path: `agent://${worker.agent.id}`, content: "more work" } };
+				const answer = (await omp.emit("tool_call", call, main)) as { input?: { content?: string }; block?: boolean; reason?: string } | undefined;
+				expect(answer?.block, answer?.reason).not.toBe(true);
+				const content = answer?.input?.content ?? "more work";
+				await omp.emit("tool_result", { ...call, input: { ...call.input, content }, isError, content: [] }, main);
+				return content;
+			};
+			// This run's first work message carries the lane's block, since no delivery of it is known yet.
+			const first = await followUp("f-1", true);
+			expect(first).toContain(CONTRACT_TAG);
+			expect(first).toContain("look-answer");
+			// A failed delivery sent nothing: the next one carries the block again.
+			expect(await followUp("f-2", false)).toContain(CONTRACT_TAG);
 			// Delivered: the next one repeats nothing.
-			expect(await followUp("f-4")).toBe("more work");
+			expect(await followUp("f-3", false)).toBe("more work");
 			await omp.emit("session_shutdown", {}, main);
 		}, 30_000);
 	});
@@ -8863,6 +9003,21 @@ describe("direct user intervention through the hooks (I2, I4)", () => {
 		expect(await directorReads(omp, main)).not.toContain("직접 지시함");
 		// The approved worker is untouched by another worker's turn.
 		expect(verdict(await write(child, impl, "allowed.txt"))).toBe("authority");
+	});
+
+	test("the user's hub turn carries the results the worker's spawn was bound to into its new attempt", async () => {
+		const { omp, child, main, impl } = await settledFix();
+		const prepared = spyOn(RunController.prototype, "prepareAttempt");
+		try {
+			await child.emit("agent_start", {}, impl);
+			await child.emit("context", { messages: [answered, typed("please continue")] }, impl);
+			const follow = prepared.mock.calls.map(call => call[0]).find(input => input.followUp === true);
+			expect(follow).toMatchObject({ lane: "fix", targetResults: ["fix-change"] });
+			await child.emit("agent_end", {}, impl);
+		} finally {
+			prepared.mockRestore();
+		}
+		await omp.emit("session_shutdown", {}, main);
 	});
 
 	test("a hub stop of a running worker is recorded as the user's and told to the director; a host abort is not", async () => {
