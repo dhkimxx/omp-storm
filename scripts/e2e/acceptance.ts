@@ -119,11 +119,20 @@ const runRequest = (steps: Step[], rounds?: number): string =>
  * by its base name, which is what the plan's author wrote.
  */
 let planSerial = 0;
+/** The exact lane names the last `planFor` wrote, keyed by the base name its author used. */
+let planLaneNames = new Map<string, string>();
 const planFor = (lanes: readonly ContractLane[], workers?: Record<string, number>): Step => {
 	planSerial += 1;
-	const renamed = lanes.map(lane => ({ ...lane, name: `${lane.name}-${planSerial}` }));
+	planLaneNames = new Map(lanes.map(lane => [lane.name, `${lane.name}-${planSerial}`]));
+	const renamed = lanes.map(lane => ({ ...lane, name: planLaneNames.get(lane.name) ?? `${lane.name}-${planSerial}` }));
 	return contractPlan(renamed, { contract: CONTRACT, ...(workers !== undefined ? { workers } : {}) });
 };
+/** The exact lane name the last plan wrote for a base name: a worker item must name it, never the base. */
+function plannedLane(base: string): string {
+	const name = planLaneNames.get(base);
+	if (name === undefined) throw new Error(`the last plan has no lane named ${base}`);
+	return name;
+}
 /** Whether a persisted lane is the plan's lane written under its base name (see `planFor`). */
 const laneIs = (actual: string | undefined, base: string): boolean => actual === base || (actual !== undefined && actual.startsWith(`${base}-`));
 
@@ -333,7 +342,7 @@ async function main(): Promise<void> {
 					},
 				]),
 				// No E2E-CHILD-WRITE / E2E-CHILD-BASH: the worker only ends.
-				{ task: ["storm-implementer"], as: "Reporter" },
+				{ task: ["storm-implementer"], names: [plannedLane("report")] },
 			];
 			const run = await runOf(rpc, files, runRequest(steps));
 			const after = readFileSync(reportPath);
@@ -422,7 +431,7 @@ async function main(): Promise<void> {
 						results: [requiredResult("report-answer", "answer", "the answer states report.json's total and cites report.json", { path: REPORT, contains: '"total": 42' })],
 					},
 				]),
-				{ task: ["storm-explorer"], as: "Reader", say: `E2E-CHILD-READ ${REPORT} E2E-CHILD-CLAIM The total is 42 (report.json:2)` },
+				{ task: ["storm-explorer"], names: [plannedLane("read-report")], say: `E2E-CHILD-READ ${REPORT} E2E-CHILD-CLAIM The total is 42 (report.json:2)` },
 			];
 			const run = await runOf(rpc, files, runRequest(steps));
 			const after = readFileSync(reportPath);
@@ -528,7 +537,7 @@ async function main(): Promise<void> {
 				},
 				{ name: "review", kind: "review", goal: "Judge the cited answer against its current source" },
 			]);
-		const explainer: Step = { task: ["storm-explorer"], as: "Explainer", say: `E2E-CHILD-READ ${REPORT} E2E-CHILD-CLAIM ${answerText}` };
+		const explainer = (): Step => ({ task: ["storm-explorer"], names: [plannedLane(answerLane)], say: `E2E-CHILD-READ ${REPORT} E2E-CHILD-CLAIM ${answerText}` });
 
 		await suite.step("T01c: a generic tree-only reviewer verdict does not accept a cited prose answer", async () => {
 			const before = readFileSync(reportPath);
@@ -536,8 +545,8 @@ async function main(): Promise<void> {
 			await session(cancelAll, async (rpc, files) => {
 				const steps: Step[] = [
 					answerPlan(),
-					explainer,
-					{ task: ["storm-reviewer"], as: "Generic", say: "E2E-CHILD-VERDICT correct", afterResult: 'agent="storm-explorer" status="completed"' },
+					explainer(),
+					{ task: ["storm-reviewer"], names: [plannedLane("review")], say: "E2E-CHILD-VERDICT correct", afterResult: 'agent="storm-explorer" status="completed"' },
 				];
 				const run = await runOf(rpc, files, runRequest(steps, 1));
 				const reviewer = run.agents?.find(agent => agent.role === "reviewer");
@@ -597,9 +606,9 @@ async function main(): Promise<void> {
 			await session(cancelAll, async (rpc, files) => {
 				const steps: Step[] = [
 					answerPlan(),
-					explainer,
+					explainer(),
 					// A plain review task, held until Storm's round says an answer waits; Storm appends the packet itself.
-					{ task: ["storm-reviewer"], as: "Scoped", say: "E2E-CHILD-ANSWER-VERDICT correct", after: REVIEW_BATCH_CUE },
+					{ task: ["storm-reviewer"], names: [plannedLane("review")], say: "E2E-CHILD-ANSWER-VERDICT correct", after: REVIEW_BATCH_CUE },
 				];
 				const run = await runOf(rpc, files, runRequest(steps));
 				const reviewer = run.agents?.find(agent => agent.role === "reviewer");
@@ -705,8 +714,8 @@ async function main(): Promise<void> {
 						},
 						reviewLane,
 					]),
-					{ task: ["storm-explorer"], as: "Nine", say: `E2E-CHILD-READ ${REPORT} E2E-CHILD-CLAIM ${text}` },
-					{ task: ["storm-reviewer"], as: "Batch", say: "E2E-CHILD-ANSWER-VERDICT-ALL correct", after: REVIEW_BATCH_CUE },
+					{ task: ["storm-explorer"], names: [plannedLane("nine-angles")], say: `E2E-CHILD-READ ${REPORT} E2E-CHILD-CLAIM ${text}` },
+					{ task: ["storm-reviewer"], names: [plannedLane("review")], say: "E2E-CHILD-ANSWER-VERDICT-ALL correct", after: REVIEW_BATCH_CUE },
 				];
 				const run = await runOf(rpc, files, runRequest(steps, 30));
 				const reviewer = run.agents?.find(agent => agent.role === "reviewer");
@@ -744,8 +753,8 @@ async function main(): Promise<void> {
 						reviewLane,
 					]),
 					// 14,000 characters of digit-free preamble put the claim and its only citation past omp's async preview.
-					{ task: ["storm-explorer"], as: "Long", say: `E2E-CHILD-READ ${REPORT} E2E-CHILD-PAD 14000 E2E-CHILD-CLAIM ${claim}` },
-					{ task: ["storm-reviewer"], as: "Whole", say: "E2E-CHILD-ANSWER-VERDICT correct", after: REVIEW_BATCH_CUE },
+					{ task: ["storm-explorer"], names: [plannedLane("long-read")], say: `E2E-CHILD-READ ${REPORT} E2E-CHILD-PAD 14000 E2E-CHILD-CLAIM ${claim}` },
+					{ task: ["storm-reviewer"], names: [plannedLane("review")], say: "E2E-CHILD-ANSWER-VERDICT correct", after: REVIEW_BATCH_CUE },
 				];
 				const run = await runOf(rpc, files, runRequest(steps));
 				const delivered = rpc.frames.filter(frame => customMessage(frame) === "async-result").map(frame => JSON.stringify(frame)).join("\n");
@@ -779,8 +788,8 @@ async function main(): Promise<void> {
 						},
 						reviewLane,
 					]),
-					{ task: ["storm-explorer"], as: "Prose", say: `E2E-CHILD-READ ${REPORT} E2E-CHILD-CLAIM ${text}` },
-					{ task: ["storm-reviewer"], as: "Judge", say: "E2E-CHILD-ANSWER-VERDICT correct", after: REVIEW_BATCH_CUE },
+					{ task: ["storm-explorer"], names: [plannedLane("total-read")], say: `E2E-CHILD-READ ${REPORT} E2E-CHILD-CLAIM ${text}` },
+					{ task: ["storm-reviewer"], names: [plannedLane("review")], say: "E2E-CHILD-ANSWER-VERDICT correct", after: REVIEW_BATCH_CUE },
 				];
 				const run = await runOf(rpc, files, runRequest(steps));
 				const packet = llm.of("child").flatMap(entry => (entry.reviewPacket === undefined ? [] : [entry.reviewPacket])).at(-1);
@@ -818,7 +827,7 @@ async function main(): Promise<void> {
 			await session(cancelAll, async (rpc, files) => {
 				const steps: Step[] = [
 					planFor([contractLane("Cx", "cx-answer")], { explorer: 1 }),
-					{ tasks: [{ name: "Cx", agent: "storm-explorer", task: "Report from source (T07-TASK)", say: CITED_ANSWER }] },
+					{ tasks: [{ name: plannedLane("Cx"), agent: "storm-explorer", task: "Report from source (T07-TASK)", say: CITED_ANSWER }] },
 					{ wait: true },
 				];
 				const run = await runOf(rpc, files, stepsRoute(steps));
@@ -840,7 +849,7 @@ async function main(): Promise<void> {
 					await session(cancelAll, async (rpc, files) => {
 						const steps: Step[] = [
 							planFor([contractLane(shape.lane, shape.id)], { explorer: 1 }),
-							{ tasks: [{ name: shape.lane, agent: "storm-explorer", steps: shape.steps, say: CITED_ANSWER }] },
+							{ tasks: [{ name: plannedLane(shape.lane), agent: "storm-explorer", steps: shape.steps, say: CITED_ANSWER }] },
 							{ wait: true },
 						];
 						const run = await runOf(rpc, files, stepsRoute(steps));
@@ -879,7 +888,7 @@ async function main(): Promise<void> {
 						},
 						{ name: "review", kind: "review", goal: "Give the independent qualitative verdict" },
 					]),
-					{ task: ["storm-implementer"], as: "Submitter", say: `E2E-CHILD-SH ${qualitativeWrite}` },
+					{ task: ["storm-implementer"], names: [plannedLane("submit")], say: `E2E-CHILD-SH ${qualitativeWrite}` },
 				];
 				const run = await runOf(rpc, files, runRequest(steps, 1));
 				const writerKey = run.spawns.find(entry => laneIs(entry.lane, "submit") && entry.outcome !== "blocked")?.spawnKey;
@@ -963,8 +972,8 @@ async function main(): Promise<void> {
 						},
 						{ name: "review", kind: "review", goal: "Give an independent verdict" },
 					]),
-					{ task: ["storm-implementer"], as: "Writer", say: `E2E-CHILD-WRITE ${target}` },
-					{ task: ["storm-reviewer"], as: "Reviewer", afterResult: 'agent="storm-implementer" status="completed"' },
+					{ task: ["storm-implementer"], names: [plannedLane("write")], say: `E2E-CHILD-WRITE ${target}` },
+					{ task: ["storm-reviewer"], names: [plannedLane("review")], afterResult: 'agent="storm-implementer" status="completed"' },
 				];
 				const run = await runOf(rpc, files, runRequest(steps, 1));
 				const reviewer = run.agents?.find(agent => agent.role === "reviewer");
@@ -1036,10 +1045,10 @@ async function main(): Promise<void> {
 						},
 						{ name: "review", kind: "review", goal: "Review the latest tree" },
 					]),
-					{ task: ["storm-implementer"], as: "Writer", say: `E2E-CHILD-BASH ${target}` },
-					{ task: ["storm-reviewer"], as: "Reviewer", say: "E2E-CHILD-VERDICT correct", afterResult: 'agent="storm-implementer" status="completed"' },
+					{ task: ["storm-implementer"], names: [plannedLane("write")], say: `E2E-CHILD-BASH ${target}` },
+					{ task: ["storm-reviewer"], names: [plannedLane("review")], say: "E2E-CHILD-VERDICT correct", afterResult: 'agent="storm-implementer" status="completed"' },
 					// The second write lands after the verdict; maxRounds 1 leaves no review round to rescue it.
-					{ task: ["storm-implementer"], as: "Late", say: `E2E-CHILD-BASH ${target}`, afterResult: 'agent="storm-reviewer" status="completed"' },
+					{ task: ["storm-implementer"], names: [plannedLane("write")], say: `E2E-CHILD-BASH ${target}`, afterResult: 'agent="storm-reviewer" status="completed"' },
 				];
 				const run = await runOf(rpc, files, runRequest(steps, 1));
 				const reviewer = run.agents?.find(agent => agent.role === "reviewer");
@@ -1136,8 +1145,8 @@ async function main(): Promise<void> {
 						},
 						{ name: "review", kind: "review", goal: "Give an independent current-tree verdict" },
 					]),
-					{ task: ["storm-implementer"], as: "Submitter", say: `E2E-CHILD-SH ${qualitativeWrite}` },
-					{ task: ["storm-reviewer"], as: "Reviewer", say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
+					{ task: ["storm-implementer"], names: [plannedLane("submit")], say: `E2E-CHILD-SH ${qualitativeWrite}` },
+					{ task: ["storm-reviewer"], names: [plannedLane("review")], say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
 				];
 				const run = await runOf(rpc, files, runRequest(steps));
 				const writerKey = run.spawns.find(entry => laneIs(entry.lane, "submit") && entry.outcome !== "blocked")?.spawnKey;
@@ -1222,8 +1231,8 @@ async function main(): Promise<void> {
 						},
 						{ name: "review", kind: "review", goal: "Review the checked change" },
 					]),
-					{ task: ["storm-implementer"], as: "Writer", say: `E2E-CHILD-WRITE ${target}` },
-					{ task: ["storm-reviewer"], as: "Reviewer", say: "E2E-CHILD-VERDICT correct", afterResult: 'agent="storm-implementer" status="completed"' },
+					{ task: ["storm-implementer"], names: [plannedLane("write")], say: `E2E-CHILD-WRITE ${target}` },
+					{ task: ["storm-reviewer"], names: [plannedLane("review")], say: "E2E-CHILD-VERDICT correct", afterResult: 'agent="storm-implementer" status="completed"' },
 				];
 				const run = await runOf(rpc, files, runRequest(steps, 1));
 				const reviewer = run.agents?.find(agent => agent.role === "reviewer");
