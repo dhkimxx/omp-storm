@@ -180,6 +180,7 @@ import { createStateCache, isApproved, liveDiscovery, loadProjectState, type Pro
 import type { RunRequestResult, StormToolHost } from "./tool/host.ts";
 import { createStormTool } from "./tool/storm-tool.ts";
 import type {
+	AgentEntry,
 	Effort,
 	ExplicitSettings,
 	Exec,
@@ -394,6 +395,44 @@ const STORM_MESSAGE_TAGS = ["<storm-run ", "<storm-adjust "] as const;
 /** OMP agent ids are unique inside one artifact tree, not across profiles or sessions. */
 function authorityKey(artifacts: string | undefined, agentId: string): string {
 	return `${artifacts ?? ""}\0${agentId}`;
+}
+
+/** Addresses omp reserves for the host itself: a follow-up never resolves them to a lane or a result. */
+const RESERVED_AGENT_ADDRESSES: Readonly<Record<string, true>> = { all: true, parent: true, peers: true };
+
+/**
+ * The worker one follow-up address names (3.3), read the same way when the write is sent and when its receipt arrives:
+ * the active agent id (exact, then any case), this run's latest worker for a lane of that name, a result id exactly as
+ * a worker was bound to it, and only then a result id whose case-insensitive spelling the current plan declares exactly
+ * once. A host-reserved address never resolves to a lane or a result, so omp answers an unknown recipient itself.
+ */
+function followUpWorker(agents: readonly AgentEntry[], runId: string, target: string, plan: RunPlan | undefined): AgentEntry | undefined {
+	const direct = followUpAgent(agents, target);
+	if (direct !== undefined) return direct;
+	const lower = target.toLowerCase();
+	if (RESERVED_AGENT_ADDRESSES[lower] === true) return undefined;
+	const spawns = runSpawns(runId).filter(spawn => spawn.outcome !== "blocked" && spawn.spawnKey !== undefined);
+	let spawn = spawns.findLast(item => item.lane?.toLowerCase() === lower);
+	if (spawn === undefined) spawn = spawns.findLast(item => item.targetResults?.includes(target) === true);
+	if (spawn === undefined) {
+		// Result ids are unique case-sensitively, so a spelling the plan declares twice is ambiguous and never guessed.
+		const spelled = new Set(
+			(plan?.lanes ?? []).flatMap(lane => (lane.results ?? []).map(result => result.id)).filter(id => id.toLowerCase() === lower),
+		);
+		const [only] = spelled;
+		if (only !== undefined && spelled.size === 1) spawn = spawns.findLast(item => item.targetResults?.includes(only) === true);
+	}
+	return spawn?.spawnKey === undefined ? undefined : followUpAgent(agents, spawn.spawnKey);
+}
+
+/**
+ * What a same-process follow-up inherits from the worker's own spawn row: only the results it was bound to that its
+ * lane still declares. A whole-lane spawn (no targets) and a process restart (no row) keep the whole lane.
+ */
+function inheritedTargetResults(spawn: SpawnRecord | undefined, lane: PlanLane): string[] | undefined {
+	if (spawn?.targetResults === undefined) return undefined;
+	const declared = new Set((lane.results ?? []).map(result => result.id));
+	return spawn.targetResults.filter(id => declared.has(id));
 }
 
 /**
@@ -4627,14 +4666,11 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				};
 			}
 		}
-		const followAgentsNow = listAgents({ scope: runScope });
-		const byId = followTarget === undefined ? undefined : followUpAgent(followAgentsNow, followTarget);
-		// The lane's name is the table and ledger key and what the director reads (A1-5): `agent://<lane>` names the
-		// latest worker this run admitted for that lane. The spawn record is the exact binding, never a name guess.
-		const laneSpawn = byId === undefined && followTarget !== undefined
-			? runSpawns(runId).findLast(spawn => spawn.outcome !== "blocked" && spawn.lane?.toLowerCase() === followTarget.toLowerCase() && spawn.spawnKey !== undefined)
-			: undefined;
-		const followAgent = byId ?? (laneSpawn?.spawnKey === undefined ? undefined : followUpAgent(followAgentsNow, laneSpawn.spawnKey));
+		// The lane's name is the table and ledger key and what the director reads (A1-5), and a result id names the worker
+		// bound to it (3.3): both resolve to the spawn record's exact worker, never to a name guess.
+		const followAgent = followTarget === undefined
+			? undefined
+			: followUpWorker(listAgents({ scope: runScope }), runId, followTarget, getLedgerRun(runId)?.plan);
 		const managedFollow = followAgent === undefined ? undefined : managedGrants.get(runId)?.get(followAgent.id);
 		if (managedFollow && (progress || !managedFollow.endedToken || !managedFollow.live().ok)) {
 			return { block: true, reason: "[storm:authority] 관리 워커는 현재 물리 체크아웃에서 종료가 확인된 뒤 정확한 작업 메시지로만 다시 시작할 수 있습니다." };
@@ -4656,6 +4692,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		const followLanes = runs.runLanes();
 		let followToken: string | undefined;
 		let followLane: PlanLane | undefined;
+		/** The results a same-process worker's follow-up stays bound to; absent keeps the whole lane. */
+		let followTargetResults: readonly string[] | undefined;
 		let openManagedWake: WakeProposal["open"] | undefined;
 		if (followAgent !== undefined && followLanes !== undefined) {
 			// A job batch starts only with no live workers; do not admit a message that can wake one into it.
@@ -4673,12 +4711,12 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			const workerKey = authorityKey(artifactsOf(ctx), followAgent.id);
 			// The worker's own frozen state, not a role guess: a spawn row of this run, or an earlier admission on disk.
 			// A worker this run placed without a lane is never adopted into a lane of its role (R7).
-			const spawn = runSpawns(runId).find(item => item.spawnKey === followAgent.id && item.outcome !== "blocked");
+			const spawn = runSpawns(runId).findLast(item => item.spawnKey === followAgent.id && item.outcome !== "blocked");
 			let laneName = spawn?.lane;
 			let unplanned = spawn !== undefined && spawn.lane === undefined;
 			let authority: AgentAuthority | undefined = agentAuthorities.get(workerKey);
 			// Only this run's frozen lane may name this run's lane; an earlier run's record may still tell us the worker
-			// is lane-bound (for the one-lane role fallback) or unplanned (which is never adopted by role).
+			// is lane-bound, or unplanned (which is never adopted by role).
 			let frozenLane = authority?.lane;
 			let frozenThisRun = authority !== undefined && authority.runId === runId;
 			if (authority === undefined || !frozenThisRun) {
@@ -4699,22 +4737,16 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 					// An unreadable previous admission proves no lane and no scope; the gates below fail closed.
 				}
 			}
-			if (laneName === undefined && frozenThisRun) {
-				if (frozenLane !== undefined) laneName = frozenLane;
-				else unplanned = true;
-			}
-			// An earlier run's unplanned worker is never adopted into a lane of its role by guess (R7).
-			if (laneName === undefined && !frozenThisRun && frozenLane === undefined && authority !== undefined) unplanned = true;
-			// A reused live agent has no spawn row in this run; it may still be bound to the plan only when exactly one
-			// lane of its role is authorized. Ambiguous same-role lanes never guess.
-			const byRole = plan?.lanes.filter(candidate => candidate.job === undefined && candidate.role === followAgent.role) ?? [];
+			// The worker's own recorded lane names the lane it is bound to, this run or an earlier one. A worker this run
+			// placed without a lane is unplanned; an earlier run's unplanned worker is never adopted by role (R7).
+			if (laneName === undefined && frozenLane !== undefined) laneName = frozenLane;
+			else if (laneName === undefined && frozenThisRun) unplanned = true;
+			if (laneName === undefined && !frozenThisRun && authority !== undefined) unplanned = true;
+			// A worker that survived an earlier run is bound only by the lane name its admission recorded: the current plan
+			// must still declare that non-job lane for the same role. There is no role guess, one lane or several (3.4).
 			const lane = laneName !== undefined
-				? plan?.lanes.find(candidate => candidate.name === laneName)
-				: unplanned
-					? undefined
-					: byRole.length === 1
-						? byRole[0]
-						: undefined;
+				? plan?.lanes.find(candidate => candidate.name === laneName && (frozenThisRun || (candidate.job === undefined && candidate.role === followAgent.role)))
+				: undefined;
 			// An unplanned worker needs its frozen authority to send more work; a worker this run never placed and
 			// whose authority cannot be established is refused. A read-only reviewer in a plan-less run can still
 			// deliver a verdict: it gets no write admission, and its tools are read-only.
@@ -4727,6 +4759,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				return { block: true, reason: `[storm:lane] ${PRIOR_RUN_UNPLANNED}` };
 			}
 			followLane = lane;
+			followTargetResults = lane === undefined ? undefined : inheritedTargetResults(spawn, lane);
 			if (lane !== undefined) {
 				// A reused agent must keep the enforced capability of the lane it is entering now; an authority frozen
 				// for an earlier run is never reused as this run's lane policy.
@@ -4867,6 +4900,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				parentId: ctx.agent.id,
 				spawnKey: followAgent.id,
 				lane: followLane,
+				...(followTargetResults === undefined ? {} : { targetResults: followTargetResults }),
 				artifactMode,
 				toolCallId: event.toolCallId,
 				startedAt: Date.now(),
@@ -4904,7 +4938,10 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		// sent the current one (a replan gave the lane results, or Storm restarted and no longer knows what it sent). A progress note
 		// is a quiet note and carries nothing.
 		if (content !== undefined && !progress && followAgent !== undefined && followLane !== undefined) {
-			const contract = laneContract(followLane, { isolated: followLane.isolationReason !== undefined || config.isolation === "isolated" });
+			const contract = laneContract(followLane, {
+				isolated: followLane.isolationReason !== undefined || config.isolation === "isolated",
+				...(followTargetResults === undefined ? {} : { targetResults: followTargetResults }),
+			});
 			const sentKey = `${runId}\0${followAgent.id}`;
 			if (contract !== undefined && contractDigests.sent.get(sentKey) !== contract.digest) {
 				content = `${content.trimEnd()}\n\n${contract.text}`;
@@ -5224,8 +5261,15 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 					refusal = forfeited();
 					if (refusal !== undefined) return refusal;
 				}
+				// The user's turn stays bound to the results this worker's spawn was bound to, exactly as a director
+				// follow-up is; a process restart with no spawn row keeps the whole lane.
+				const bound = inheritedTargetResults(
+					runSpawns(runId).findLast(item => item.spawnKey === request.childId && item.outcome !== "blocked"),
+					lane,
+				);
 				const prepared = await attempts.admitFollowUp({
 					runId, parentId: ctx.agent.id, spawnKey: request.childId, lane,
+					...(bound === undefined ? {} : { targetResults: bound }),
 					artifactMode: lane.isolationReason !== undefined || config.isolation === "isolated" ? "isolated" : "shared",
 					startedAt: Date.now(),
 				});
@@ -5579,12 +5623,10 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			: deliveredFollowUp(event.toolName, event.input, event.isError);
 		const targetRun = getLedgerRun(runId);
 		const agentsNow = targetRun === undefined ? [] : listAgents({ scope: targetRun.sessionDir });
-		const direct = target === undefined ? undefined : followUpAgent(agentsNow, target);
-		// The director may address the lane (A1-5): the spawn record names its current worker exactly.
-		const laneKey = direct === undefined && target !== undefined && targetRun !== undefined
-			? runSpawns(runId).findLast(spawn => spawn.outcome !== "blocked" && spawn.lane?.toLowerCase() === target.toLowerCase() && spawn.spawnKey !== undefined)?.spawnKey
-			: undefined;
-		const agent = direct ?? (laneKey === undefined ? undefined : followUpAgent(agentsNow, laneKey));
+		// The same address reading as the send (A1-5, 3.3): an agent id, a lane name, or a result id names its worker.
+		const agent = target === undefined || targetRun === undefined
+			? undefined
+			: followUpWorker(agentsNow, runId, target, targetRun.plan);
 		if (!agent || targetRun === undefined) return undefined;
 		bindLedgerChild(runId, agent.id, agent.parentId ?? ctx.agent.id, artifactsOf(ctx));
 		if (progress) return undefined;
