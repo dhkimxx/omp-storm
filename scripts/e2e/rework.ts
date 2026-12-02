@@ -470,18 +470,18 @@ async function main(): Promise<void> {
 		const reviewWaits = waitFor(root, ["b-v2"], "printf 'ready\\n' > " + shq(marker(root, "review-ready")));
 		const steps: Step[] = [
 			reworkPlan(t05Lanes("version:"), { contract: ACCEPT, workers: t05Workers }, tag),
-			{ task: ["storm-implementer"], as: "T5B1", say: `E2E-CHILD-SH ${b64(b1)}` },
-			{ task: ["storm-quick"], as: "T5A1", say: `E2E-CHILD-SH ${b64(a1)}`, after: 'round="2/4"' },
-			{ task: ["storm-explorer"], as: "T5C", say: `E2E-CHILD-READ ${FACT_FILE}\nE2E-CHILD-CLAIM ${TRACKED_CLAIM}`, after: 'round="2/4"' },
+			{ task: ["storm-implementer"], names: [`b-produce-${tag}`], say: `E2E-CHILD-SH ${b64(b1)}` },
+			{ task: ["storm-quick"], names: [`a-consume-${tag}`], say: `E2E-CHILD-SH ${b64(a1)}`, after: 'round="2/4"' },
+			{ task: ["storm-explorer"], names: [`c-independent-${tag}`], say: `E2E-CHILD-READ ${FACT_FILE}\nE2E-CHILD-CLAIM ${TRACKED_CLAIM}`, after: 'round="2/4"' },
 			// No verdict directive: the fake reviewer's default is `incorrect`, which opens round 3.
-			{ task: ["storm-reviewer"], as: "T5Rev1", after: 'round="2/4"' },
+			{ task: ["storm-reviewer"], names: [`review-${tag}`], after: 'round="2/4"' },
 			// A's accepted result is already bound to B v1. B v2 starts only after A settled: the approved capability
 			// makes two exec-capable shared writers exclusive, so a concurrent late A attempt would be an unlawful
 			// schedule, not a race the run should admit. B v2 replaces the accepted input and must reopen A.
-			{ task: ["storm-implementer"], as: "T5B2", say: `E2E-CHILD-SH ${b64(b2)}`, after: 'round="3/4"' },
+			{ task: ["storm-implementer"], names: [`b-produce-${tag}`], say: `E2E-CHILD-SH ${b64(b2)}`, after: 'round="3/4"' },
 			// A downstream review is attempted, not required: a valid S2 implementation may refuse or wait for it
 			// because a-consume's evidence is invalid. Baseline admits it and can still verify.
-			{ task: ["storm-reviewer"], as: "T5Rev2", say: `E2E-CHILD-VERDICT correct E2E-CHILD-SH ${b64(reviewWaits)}`, after: 'round="4/4"' },
+			{ task: ["storm-reviewer"], names: [`review-${tag}`], say: `E2E-CHILD-VERDICT correct E2E-CHILD-SH ${b64(reviewWaits)}`, after: 'round="4/4"' },
 		];
 		try {
 			await session(cancelAll, async (rpc, files) => {
@@ -601,14 +601,14 @@ async function main(): Promise<void> {
 		const reviewWaits = waitFor(root, ["b-v2", "a-retry-rejected"], "printf 'ready\\n' > " + shq(marker(root, "retry-review-ready")));
 		const steps: Step[] = [
 			reworkPlan(t05Lanes("version:"), { contract: ACCEPT, workers: t05Workers }, tag),
-			{ task: ["storm-implementer"], as: "T5RB1", say: `E2E-CHILD-SH ${b64(b1)}` },
-			{ task: ["storm-quick"], as: "T5RA1", say: `E2E-CHILD-SH ${b64(a1)}`, after: 'round="2/5"' },
-			{ task: ["storm-explorer"], as: "T5RC", say: `E2E-CHILD-READ ${FACT_FILE}\nE2E-CHILD-CLAIM ${TRACKED_CLAIM}`, after: 'round="2/5"' },
-			{ task: ["storm-reviewer"], as: "T5RRev1", after: 'round="2/5"' },
-			{ task: ["storm-implementer"], as: "T5RB2", say: `E2E-CHILD-SH ${b64(b2)}`, after: 'round="3/5"' },
+			{ task: ["storm-implementer"], names: [`b-produce-${tag}`], say: `E2E-CHILD-SH ${b64(b1)}` },
+			{ task: ["storm-quick"], names: [`a-consume-${tag}`], say: `E2E-CHILD-SH ${b64(a1)}`, after: 'round="2/5"' },
+			{ task: ["storm-explorer"], names: [`c-independent-${tag}`], say: `E2E-CHILD-READ ${FACT_FILE}\nE2E-CHILD-CLAIM ${TRACKED_CLAIM}`, after: 'round="2/5"' },
+			{ task: ["storm-reviewer"], names: [`review-${tag}`], after: 'round="2/5"' },
+			{ task: ["storm-implementer"], names: [`b-produce-${tag}`], say: `E2E-CHILD-SH ${b64(b2)}`, after: 'round="3/5"' },
 			// B v2 is current now; this retry is admissible and really runs against v2, but its own result is rejected.
-			{ task: ["storm-quick"], as: "T5RA2", say: `E2E-CHILD-SH ${b64(retry)}`, after: 'round="4/5"' },
-			{ task: ["storm-reviewer"], as: "T5RRev2", say: `E2E-CHILD-VERDICT correct E2E-CHILD-SH ${b64(reviewWaits)}`, after: 'round="5/5"' },
+			{ task: ["storm-quick"], names: [`a-consume-${tag}`], say: `E2E-CHILD-SH ${b64(retry)}`, after: 'round="4/5"' },
+			{ task: ["storm-reviewer"], names: [`review-${tag}`], say: `E2E-CHILD-VERDICT correct E2E-CHILD-SH ${b64(reviewWaits)}`, after: 'round="5/5"' },
 		];
 		try {
 			await session(cancelAll, async (rpc, files) => {
@@ -699,13 +699,13 @@ async function main(): Promise<void> {
 		const progressLanes: ContractLane[] = lanes.map(lane => (laneIs(lane.name, "b-produce") ? { ...lane, progress: "B result unchanged; status only" } : lane));
 		const steps: Step[] = [
 			reworkPlan(lanes, { contract: ACCEPT, workers: t05Workers }, tag),
-			{ task: ["storm-implementer"], as: "T5CB", say: `E2E-CHILD-SH ${b64(b)}` },
+			{ task: ["storm-implementer"], names: [`b-produce-${tag}`], say: `E2E-CHILD-SH ${b64(b)}` },
 			// A and C run first; the run only reaches round 3 after they settle and the review lane is still pending.
-			{ task: ["storm-quick"], as: "T5CA", say: `E2E-CHILD-SH ${b64(a)}`, after: 'round="2/3"' },
-			{ task: ["storm-explorer"], as: "T5CC", say: `E2E-CHILD-READ ${FACT_FILE}\nE2E-CHILD-CLAIM ${TRACKED_CLAIM}`, after: 'round="2/3"' },
+			{ task: ["storm-quick"], names: [`a-consume-${tag}`], say: `E2E-CHILD-SH ${b64(a)}`, after: 'round="2/3"' },
+			{ task: ["storm-explorer"], names: [`c-independent-${tag}`], say: `E2E-CHILD-READ ${FACT_FILE}\nE2E-CHILD-CLAIM ${TRACKED_CLAIM}`, after: 'round="2/3"' },
 			// The progress edit is submitted only now, after A's settled result is already in the run.
 			{ ...reworkPlan(progressLanes, { contract: ACCEPT, workers: t05Workers }, tag), after: 'round="3/3"' },
-			{ task: ["storm-reviewer"], as: "T5CRev", say: `E2E-CHILD-VERDICT correct E2E-CHILD-SH ${b64(reviewWaits)}`, after: 'round="3/3"' },
+			{ task: ["storm-reviewer"], names: [`review-${tag}`], say: `E2E-CHILD-VERDICT correct E2E-CHILD-SH ${b64(reviewWaits)}`, after: 'round="3/3"' },
 		];
 		try {
 			await session(cancelAll, async (rpc, files) => {
@@ -791,12 +791,12 @@ async function main(): Promise<void> {
 		const llm = new LlmCursor(env);
 		const steps: Step[] = [
 			reworkPlan(t04InitialLanes(), { contract: ACCEPT, workers: { implementer: 1, explorer: 1, reviewer: 1 } }, tag),
-			{ task: ["storm-explorer"], as: "T4DA", say: `E2E-CHILD-READ ${FACT_FILE}\nE2E-CHILD-CLAIM ${TRACKED_CLAIM}` },
+			{ task: ["storm-explorer"], names: [`a-read-${tag}`], say: `E2E-CHILD-READ ${FACT_FILE}\nE2E-CHILD-CLAIM ${TRACKED_CLAIM}` },
 			// No directive: the child's first request hits the approved 429 model and the native job fails.
-			{ task: ["storm-implementer"], as: "T4DB" },
+			{ task: ["storm-implementer"], names: [`b-write-${tag}`] },
 			{ ...reworkPlan(t04Replan(false), { contract: ACCEPT, workers: { explorer: 1, reviewer: 1 } }, tag), after: 'round="2/4"' },
 			// The replan and the last required lane settle in round 2, so the run can reach its natural end.
-			{ task: ["storm-reviewer"], as: "T4DRev", say: "E2E-CHILD-VERDICT correct", after: 'round="2/4"' },
+			{ task: ["storm-reviewer"], names: [`review-${tag}`], say: "E2E-CHILD-VERDICT correct", after: 'round="2/4"' },
 		];
 		try {
 			await session(cancelAll, async (rpc, files) => {
@@ -892,11 +892,11 @@ async function main(): Promise<void> {
 		const repair = quickRepair(root);
 		const steps: Step[] = [
 			reworkPlan(t04InitialLanes(), { contract: ACCEPT, workers: { implementer: 1, explorer: 1, quick: 1, reviewer: 1 } }, tag),
-			{ task: ["storm-explorer"], as: "T4TA", say: `E2E-CHILD-READ ${FACT_FILE}\nE2E-CHILD-CLAIM ${TRACKED_CLAIM}` },
-			{ task: ["storm-implementer"], as: "T4TB" },
+			{ task: ["storm-explorer"], names: [`a-read-${tag}`], say: `E2E-CHILD-READ ${FACT_FILE}\nE2E-CHILD-CLAIM ${TRACKED_CLAIM}` },
+			{ task: ["storm-implementer"], names: [`b-write-${tag}`] },
 			{ ...reworkPlan(t04Replan(true), { contract: ACCEPT, workers: { explorer: 1, quick: 1, reviewer: 1 } }, tag), after: 'round="2/4"' },
-			{ task: ["storm-quick"], as: "T4TRepair", say: `E2E-CHILD-SH ${b64(repair)}`, after: 'round="2/4"' },
-			{ task: ["storm-reviewer"], as: "T4TRev", say: "E2E-CHILD-VERDICT correct", after: 'round="3/4"' },
+			{ task: ["storm-quick"], names: [`b-repair-${tag}`], say: `E2E-CHILD-SH ${b64(repair)}`, after: 'round="2/4"' },
+			{ task: ["storm-reviewer"], names: [`review-${tag}`], say: "E2E-CHILD-VERDICT correct", after: 'round="3/4"' },
 		];
 		try {
 			await session(cancelAll, async (rpc, files) => {
