@@ -17,7 +17,7 @@ import { clearRunReads, openRunReads } from "../policy/reads.ts";
 import { ompModeBlock } from "../policy/omp-mode.ts";
 import { clearWorkerSlots, formatUsd, reservedWorkers, shadowBlock, teamGate, usableRole } from "../policy/spawn.ts";
 import { tokens, userTurnCounts } from "../report/agents.ts";
-import { MID_RUN_WINDOW_SHARE, RUN_START_WINDOW_SHARE, roleTitle, windowThreshold, workerRange } from "../roles.ts";
+import { MID_RUN_WINDOW_SHARE, ROLES, RUN_START_WINDOW_SHARE, roleTitle, windowThreshold, workerRange } from "../roles.ts";
 import { isApproved, type ProjectState } from "../state.ts";
 import { assertSessionStoreSafe } from "../session-scope.ts";
 import type { ContinuedRun, RunRequestResult } from "../tool/host.ts";
@@ -25,11 +25,13 @@ import type {
 	AgentEntry,
 	BudgetConfig,
 	CloseoutFacts,
+	DispatchRecord,
 	LiveCheck,
 	PlanLane,
 	PlanLaneResult,
 	RanModel,
 	ResultInputVersion,
+	RoleId,
 	RunCheckpoint,
 	RunCheckEvidence,
 	RunJob,
@@ -120,7 +122,7 @@ import { PLANLESS_DEADLINE, PLANLESS_NO_TURN_TIME, PLANLESS_SAME_TURN, planlessO
 import { activeLedgerRun, attachPaidAccounting, endLedgerRun, getLedgerRun, type LedgerPaidAccounting, type LedgerRun, noteRetiredPaidAttemptIds, recordPaidCost, retiredPaidAttemptIds, setLedgerPlan, spendNote, startLedgerRun, updatePaidAccounting } from "./ledger.ts";
 import { bindPaidAttemptAdapter, PAID_ATTEMPT_REFUSAL_TAG, PAID_ATTEMPT_UNKNOWN_MODEL, type PaidAttemptAdapter, type PaidAttemptBindOptions, type PaidAttemptBindResult, type PaidAttemptDelta, type PaidAttemptMetadata } from "./paid-attempt-adapter.ts";
 import type { AttemptUnplannedDelivery } from "./attempt-collector.ts";
-import { UNPLANNED_MAX, unplannedNotice } from "./unplanned.ts";
+import { activitySettlementNotice, UNPLANNED_MAX, unplannedNotice } from "./unplanned.ts";
 import { reviewLine } from "./review.ts";
 import {
 	buildRoundMessage,
@@ -163,7 +165,7 @@ import type {
 	IntegrationAttemptPort, IntegrationControllerPort, IntegrationSelectionReply, QueueReadiness, QueueWrite,
 } from "./integration-controller-port.ts";
 import { buildHandoff, discardStartRecord, newRunId, pruneRuns, publishRun, readRun, REQUEST_LIMIT, resumableRun, RUN_KEEP, writeRun } from "./run.ts";
-import { captureDeclaredPaths, captureRunBaseline, type RunBaselineSnapshot } from "./run-baseline.ts";
+import { captureDeclaredPaths, captureRunBaseline, ensureBaselineForLane, type RunBaselineSnapshot } from "./run-baseline.ts";
 import { carryGoal } from "./goal.ts";
 import { appendRunIndex, summarizeForIndex } from "./run-index.ts";
 import { discardStartPointer, findResumeCandidate, handoffSpec, noteResumePointer, protectedResumeRunIds, resumeSpec, trustedResume, type ResumeTarget } from "./resume.ts";
@@ -302,6 +304,26 @@ export const PLAN_MODE_START_REFUSAL = "omp 계획 모드가 켜져 있어 시�
  */
 export function fenceAfterDiscard(settledEpoch: number | undefined, openEpochs: readonly number[]): number {
 	return Math.max(0, settledEpoch ?? 0, ...openEpochs);
+}
+
+/** The record keeps this many attempt dispatches; beyond it the oldest terminal ones go first. */
+const DISPATCH_MAX = 256;
+
+/** Appends one attempt dispatch, dropping the oldest terminal entries past the bound and counting the drop. */
+function appendDispatchRecord(record: RunRecord, entry: DispatchRecord): void {
+	const list = record.dispatches ?? (record.dispatches = []);
+	list.push(entry);
+	let excess = list.length - DISPATCH_MAX;
+	if (excess <= 0) return;
+	for (let index = 0; index < list.length && excess > 0; ) {
+		if (list[index]?.state === "running") {
+			index += 1;
+			continue;
+		}
+		list.splice(index, 1);
+		excess -= 1;
+		record.dispatchesOmitted = (record.dispatchesOmitted ?? 0) + 1;
+	}
 }
 
 /** Asks the owning session to rewrite the run's record soon (spawns, spend) and to re-check its live phase at once. */
@@ -517,6 +539,11 @@ interface PreparedAttempt {
 	declaredInputs: readonly DeclaredInput[];
 	/** Captured immediately before the attempt; absent for a legacy lane with no declared results. */
 	baseline?: ResultBaseline;
+	/**
+	 * The live bytes right before this attempt started, separate from the run-start `baseline`: only "did this attempt
+	 * change anything" reads it. Acceptance never uses it (the fixed run baseline does).
+	 */
+	attemptSnapshot?: ResultBaseline;
 	/** The user's one-shot retry this attempt consumed, so an attempt that never ran can give it back. */
 	retryTaken?: RetryTaken;
 	/**
@@ -2333,6 +2360,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			if (!upgraded.ok) return { ok: false, reason: upgraded.reason };
 			if (this.#own !== own) return { ok: false, reason: "실행이 바뀌어 작업을 시작하지 않았습니다." };
 		}
+		// A plan's declaration-time capture must finish before an attempt reads the fixed path cache. The capture itself
+		// never rejects; a failed read leaves a lane error or a missing path that the baseline assembly below refuses.
+		if (own.baselineCapture !== undefined) {
+			await own.baselineCapture;
+			if (this.#own !== own || own.ending !== undefined || own.abort.signal.aborted) {
+				return { ok: false, reason: "기준선을 만드는 동안 실행이 바뀌어 작업을 시작하지 않았습니다." };
+			}
+		}
 		this.#syncResults(own);
 		const lane = own.record.plan?.lanes.find(candidate => candidate.name === input.lane);
 		// A lane removed by a user exclusion (or any replan) is no longer authority for a prepared dispatch. A caller
@@ -2340,14 +2375,18 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (own.record.plan !== undefined && lane === undefined) {
 			return { ok: false, reason: "이 레인은 현재 계획에 없습니다(사용자 제외 포함). 다시 계획하거나 스폰하지 말고 남은 계획을 진행하세요." };
 		}
-		// A stale plan that still names a user-excluded result must not spawn its lane. The exclusion is authoritative in
-		// the ledger even when a restored or replayed plan disagrees.
-		if (lane?.results?.some(result => own.record.results?.some(row => row.id === result.id && row.scope === "excluded-by-user"))) {
+		// A named subset binds only those results; a lane-name placement binds every non-excluded lane result.
+		const targetIds = input.targetResults === undefined ? undefined : new Set(input.targetResults);
+		const named = lane?.results === undefined ? [] : targetIds === undefined ? lane.results : lane.results.filter(result => targetIds.has(result.id));
+		// A stale plan that still names a user-excluded result must not spawn it (or its lane). The exclusion is
+		// authoritative in the ledger even when a restored or replayed plan disagrees; a caller that names only the
+		// remaining results may still start.
+		if (lane !== undefined && named.some(result => own.record.results?.some(row => row.id === result.id && row.scope === "excluded-by-user"))) {
 			return { ok: false, reason: "사용자가 범위에서 제외한 결과의 레인입니다. 다시 계획하거나 스폰하지 말고 남은 계획을 진행하세요." };
 		}
 		if (lane?.results === undefined || lane.results.length === 0) return { ok: true };
 		const registered = (result: PlanLaneResult): boolean => hasAdoptedSubmission(own.record.results?.find(row => row.id === result.id));
-		if (own.restoredLanes.has(lane.name) || lane.results.some(registered)) {
+		if (own.restoredLanes.has(lane.name) || named.some(registered)) {
 			await this.#revokeUnlocatedAccepted(own, true);
 			if (this.#own !== own || own.record.plan?.lanes.find(candidate => candidate.name === input.lane) !== lane) {
 				return { ok: false, reason: "보존 결과를 확인하는 중 실행 또는 계획이 바뀌었습니다." };
@@ -2358,17 +2397,28 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		}
 		// The same dispatch is prepared once; a repeated call keeps the first, honest before state.
 		if (own.attempts.has(input.dispatch)) return { ok: true };
+		// A lane-bound activity names no result: it holds the lane but opens no attempt.
+		if (named.length === 0) return { ok: true };
 		const route = laneRouteFingerprint(lane);
 		// A native retry already exhausted this exact route. A renamed lane with the same role, goal, files and isolation
 		// is the same route, not a fresh allowance; the director must reassign the id to a genuinely different route.
-		const exhausted = lane.results.some(result => {
+		const exhausted = named.some(result => {
 			const row = own.record.results?.find(candidate => candidate.id === result.id);
 			return row !== undefined && row.state !== "accepted" && row.remedy === "retry" && row.retryRoute === route;
 		});
 		if (exhausted) {
 			return { ok: false, reason: "호스트 재시도·대체 경로가 소진된 같은 레인/경로입니다. 이 레인을 다시 스폰하지 말고, 필수 결과를 다른 승인된 역할·파일·목표의 레인으로 이관하거나 조건을 바꾼 뒤 계획을 다시 내세요." };
 		}
-		const results = lane.results.some(registered) ? lane.results.filter(result => !registered(result)) : lane.results;
+		const results = named.some(registered) ? named.filter(result => !registered(result)) : named;
+		if (results.length === 0) return { ok: true };
+		// The judging baseline comes from the run-start cache (T01), never from the bytes on disk right now.
+		const judged = own.runBaseline === undefined
+			? undefined
+			: ensureBaselineForLane(own.runBaseline, { lane, results, artifactMode: input.artifactMode, config: own.config });
+		if (judged?.ok === false) {
+			return { ok: false, reason: `필수 결과의 사전 기준선을 만들지 못해 작업을 시작하지 않았습니다: ${judged.reason}` };
+		}
+		// Separately, the attempt's own starting bytes: only "did this turn change the lane's files" reads this snapshot.
 		const capture = await captureSharedBaseline({
 			lane: lane.name,
 			results,
@@ -2380,6 +2430,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (!capture.ok) {
 			return { ok: false, reason: `필수 결과의 사전 기준선을 만들지 못해 작업을 시작하지 않았습니다: ${capture.reason}` };
 		}
+		const baseline = judged === undefined ? capture.baseline : judged.baseline;
 		// The baseline read awaits: a plan change or a user exclusion may have removed or replaced this exact lane.
 		// Never bind the captured before state to an obsolete plan, owner or stopping run.
 		if (this.#own !== own || own.ending !== undefined || own.abort.signal.aborted) {
@@ -2408,8 +2459,40 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// these versions. A newer attempt of the same lane fences this one even if its settlement arrives later.
 		const epoch = ++own.attemptSerial;
 		own.laneAttempt.set(lane.name, epoch);
+		for (const result of results) own.resultEpoch.set(result.id, epoch);
 		const consumed = inputSnapshot(own.record.plan, lane, own.record.results);
 		const declared = declaredInputs(own.record.plan, lane);
+		// A fresh spawn on a result whose previous worker is still alive and idle replaces it without refusing: the old
+		// worker stayed in the record, so a later follow-up can still address it. The lookup is the dispatch history, not
+		// the lane handle (the spawn admission already overwrote that) and not the lane table.
+		let replacedAgentId: string | undefined;
+		if (input.followUp === false) {
+			const prior = own.record.dispatches?.findLast(entry => entry.state !== "discarded" && entry.agentId !== input.spawnKey && results.some(result => entry.targetResults.includes(result.id)));
+			const previous = prior === undefined ? undefined : (this.deps.agents?.(own.record.runId, own.sessionDir) ?? []).find(agent => agent.id === prior.agentId);
+			if (prior !== undefined && previous !== undefined && previous.state === "idle" && previous.cleanedAt === undefined) {
+				replacedAgentId = prior.agentId;
+				own.record.replacements = (own.record.replacements ?? 0) + 1;
+				const resultId = results.find(result => prior.targetResults.includes(result.id))?.id ?? results[0]!.id;
+				if (!own.replacementNoticed.has(resultId)) {
+					own.replacementNoticed.add(resultId);
+					own.notices.push(`결과 '${resultId}'에 기존 워커(agent://${prior.agentId}) 대신 새 워커(agent://${input.spawnKey})를 배정했습니다. 이어 가는 보완은 write agent://<id>가 맥락과 비용을 아낍니다.`);
+				}
+			}
+		}
+		const inherited = input.followUp ? own.record.dispatches?.findLast(entry => entry.agentId === input.spawnKey) : undefined;
+		const role = ROLES.find(spec => spec.id === lane.role)?.id;
+		appendDispatchRecord(own.record, {
+			dispatchId: input.dispatch,
+			kind: "attempt",
+			state: "running",
+			agentId: input.spawnKey,
+			...(role === undefined ? {} : { role }),
+			lane: lane.name,
+			targetResults: results.map(result => result.id),
+			...(inherited === undefined ? {} : { inheritedFrom: inherited.dispatchId }),
+			...(replacedAgentId === undefined ? {} : { replacedAgentId }),
+			startedAt: iso(input.startedAt),
+		});
 		own.attempts.set(input.dispatch, {
 			lane: lane.name,
 			spawnKey: input.spawnKey,
@@ -2424,9 +2507,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			...(consumed.length === 0 ? {} : { consumed }),
 			declaredInputs: declared,
 			...(lane.files === undefined ? {} : { laneFiles: lane.files }),
-			baseline: capture.baseline,
+			baseline,
+			attemptSnapshot: capture.baseline,
 			...(retryTaken === undefined ? {} : { retryTaken }),
 		});
+		this.#scheduleFlush(own);
 		return { ok: true };
 	}
 
@@ -2460,6 +2545,20 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			if (later !== undefined && later.retryTaken === undefined) later.retryTaken = prepared.retryTaken;
 			else this.#giveRetryBack(own, prepared.retryTaken);
 		}
+		const record = own.record.dispatches?.findLast(entry => entry.dispatchId === dispatch && entry.state === "running");
+		if (record !== undefined) record.state = "discarded";
+		// The dropped turn never ran, so no result keeps its epoch: each goes back to the newest attempt still real for
+		// that result (open, or settled) instead of hiding an earlier attempt that did run.
+		for (const result of prepared.results) {
+			if ((own.resultEpoch.get(result.id) ?? 0) !== prepared.epoch) continue;
+			const open = [...own.attempts.values()]
+				.filter(other => other.results.some(candidate => candidate.id === result.id))
+				.map(other => other.epoch);
+			const fence = fenceAfterDiscard(own.settledResultEpoch.get(result.id), open);
+			if (fence === 0) own.resultEpoch.delete(result.id);
+			else own.resultEpoch.set(result.id, fence);
+		}
+		this.#scheduleFlush(own);
 		if (own.laneAttempt.get(prepared.lane) !== prepared.epoch) return;
 		const open = [...own.attempts.values()].filter(other => other.lane === prepared.lane).map(other => other.epoch);
 		const newest = fenceAfterDiscard(own.settledEpoch.get(prepared.lane), open);
@@ -2825,7 +2924,35 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (expected) own.record.unplannedAsked = (own.record.unplannedAsked ?? 0) + 1;
 		else own.record.unplannedUnasked = (own.record.unplannedUnasked ?? 0) + 1;
 		if (!expected) own.notices.push(unplannedNotice(entry));
+		// An unnamed Activity settled: when a declared answer or isolated artifact of the same role still waits, tell the
+		// director the exact name to place instead of silently leaving the result unreachable.
+		const role = agent?.role === undefined ? undefined : ROLES.find(spec => spec.id === agent.role)?.id;
+		const hint = role === undefined ? undefined : this.#activitySettlementHint(own, input.agent, role);
+		if (hint !== undefined) own.notices.push(hint);
 		this.#scheduleFlush(own);
+	}
+
+	/**
+	 * The naming hint after one unnamed Activity settled, or nothing when the same role owes no answer, isolated
+	 * artifact, or non-review lane with no declared results. The lane table's unstarted set already excludes a lane
+	 * that has an open or settled attempt under its name.
+	 */
+	#activitySettlementHint(own: OwnRun, agentId: string, role: RoleId): string | undefined {
+		const plan = own.record.plan;
+		if (plan === undefined) return undefined;
+		const rows = own.record.results ?? [];
+		const pendingResultIds = rows.flatMap((row): string[] => {
+			if (row.scope === "excluded-by-user" || (row.state !== "pending" && row.state !== "unmet")) return [];
+			const lane = plan.lanes.find(candidate => candidate.name === row.lane) ?? plan.lanes.find(candidate => candidate.results?.some(result => result.id === row.id));
+			if (lane === undefined || lane.role !== role) return [];
+			const kind = (row.contract ?? lane.results?.find(result => result.id === row.id))?.kind;
+			const isolated = lane.isolationReason !== undefined || own.config.isolation === "isolated";
+			return kind === "answer" || (kind === "artifact" && isolated) ? [row.id] : [];
+		});
+		const pendingLaneNames = this.#unstartedLanes(own, plan)
+			.filter(lane => lane.role === role && lane.job === undefined && !reviewLane(lane) && (lane.results?.length ?? 0) === 0)
+			.map(lane => lane.name);
+		return activitySettlementNotice({ agentId, role, pendingResultIds, pendingLaneNames });
 	}
 
 	/** Something the director should read at its next request (the one place a hook that already answered can still tell it something). */

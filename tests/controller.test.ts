@@ -3944,6 +3944,77 @@ describe("declared results", () => {
 		expect(fenceAfterDiscard(undefined, [])).toBe(0);
 	});
 
+	test("a new spawn replaces a live idle worker without refusing, once per result and with a dispatch record", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		const runId = await h.start();
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: [REPORT], results: [{ id: "report-change", kind: "change", criterion: "the worker wrote report.json", path: REPORT, contains: '"total": 42' }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const first = admit(h, plan, agents, "write");
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey: first, parentId: "main", dispatch: "r1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		expect(h.controller.active()?.dispatches?.at(-1)).toMatchObject({ dispatchId: "r1", state: "running", agentId: first, lane: "write", targetResults: ["report-change"], role: "implementer" });
+
+		// The first worker is still alive and idle. A fresh task naming the same result is a replacement, never a refusal.
+		const second = "replacement-2";
+		agents.push(agentEntry({ id: second, name: "storm-implementer", role: "implementer", state: "idle", requests: 1, lastActivityAt: T0 + 1 }));
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey: second, parentId: "main", dispatch: "r2", followUp: false, artifactMode: "shared", startedAt: T0 + 2 })).toEqual({ ok: true });
+		expect(h.controller.active()?.dispatches?.at(-1)).toMatchObject({ dispatchId: "r2", state: "running", agentId: second, replacedAgentId: first, targetResults: ["report-change"] });
+		expect(h.controller.active()?.replacements).toBe(1);
+		expect(h.controller.takeNotices()).toContain(`결과 'report-change'에 기존 워커(agent://${first}) 대신 새 워커(agent://${second})를 배정했습니다. 이어 가는 보완은 write agent://<id>가 맥락과 비용을 아낍니다.`);
+
+		// The result is told once; a later spawn still counts as a replacement but does not repeat the line.
+		const third = "replacement-3";
+		agents.push(agentEntry({ id: third, name: "storm-implementer", role: "implementer", state: "idle", requests: 1, lastActivityAt: T0 + 3 }));
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey: third, parentId: "main", dispatch: "r3", followUp: false, artifactMode: "shared", startedAt: T0 + 4 })).toEqual({ ok: true });
+		expect(h.controller.active()?.replacements).toBe(2);
+		expect(h.controller.active()?.dispatches?.at(-1)).toMatchObject({ replacedAgentId: second });
+		expect(h.controller.takeNotices()).toBeUndefined();
+	});
+
+	test("a discarded dispatch marks its own record and leaves the earlier open attempt current", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		const runId = await h.start();
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: [REPORT], results: [{ id: "report-change", kind: "change", criterion: "the worker wrote report.json", path: REPORT, contains: '"total": 42' }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const first = admit(h, plan, agents, "write");
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey: first, parentId: "main", dispatch: "d1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey: first, parentId: "main", dispatch: "d2", followUp: true, artifactMode: "shared", startedAt: T0 + 1 })).toEqual({ ok: true });
+		await h.controller.discardAttempt({ runId, dispatch: "d2" });
+		expect(h.controller.active()?.dispatches?.find(entry => entry.dispatchId === "d2")?.state).toBe("discarded");
+		// d1 stays open and keeps the result epoch the dropped follow-up never ran.
+		expect(h.controller.active()?.dispatches?.find(entry => entry.dispatchId === "d1")?.state).toBe("running");
+	});
+
+	test("a named target binds only its own result, not its siblings", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		const runId = await h.start();
+		const plan = planFor(
+			[
+				{ name: "write", kind: "code", role: "implementer", files: [REPORT], results: [
+					{ id: "report-one", kind: "change", criterion: "report.json holds 42", path: REPORT, contains: '"total": 42' },
+					{ id: "report-two", kind: "change", criterion: "report.json holds 43", path: REPORT, contains: '"total": 43' },
+				] },
+				{ name: "audit", kind: "explore", role: "explorer", goal: "Read the result without writing" },
+			],
+			{ implementer: 1, explorer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const first = admit(h, plan, agents, "write");
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey: first, parentId: "main", dispatch: "one", followUp: false, artifactMode: "shared", startedAt: T0, targetResults: ["report-one"] })).toEqual({ ok: true });
+		expect(h.controller.active()?.dispatches?.at(-1)).toMatchObject({ targetResults: ["report-one"] });
+		// The sibling is not bound to this dispatch: naming it opens its own attempt record.
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey: first, parentId: "main", dispatch: "two", followUp: true, artifactMode: "shared", startedAt: T0 + 1, targetResults: ["report-two"] })).toEqual({ ok: true });
+		expect(h.controller.active()?.dispatches?.at(-1)).toMatchObject({ dispatchId: "two", targetResults: ["report-two"], inheritedFrom: "one" });
+	});
+
 	test("a replan cannot rewrite an obligation under the same id; the refused plan leaves the old contract in force", async () => {
 		const agents: AgentEntry[] = [];
 		const h = session({ agents });

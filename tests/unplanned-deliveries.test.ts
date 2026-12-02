@@ -20,8 +20,8 @@ import type { AttemptSettlement } from "../src/runtime/attempt-bridge.ts";
 import { resetAgents } from "../src/runtime/agents.ts";
 import { noteRunSpawn } from "../src/runtime/controller.ts";
 import { resetLedger } from "../src/runtime/ledger.ts";
-import { UNPLANNED_MAX, unplannedLine, unplannedNotice } from "../src/runtime/unplanned.ts";
-import type { PlanLane, PlanLaneResult, SpawnRecord } from "../src/types.ts";
+import { UNPLANNED_MAX, activitySettlementNotice, unplannedLine, unplannedNotice } from "../src/runtime/unplanned.ts";
+import type { PlanLane, PlanLaneResult, RunPlan, SpawnRecord } from "../src/types.ts";
 import { fakeSession } from "./fake-session.ts";
 import { agentEntry } from "./fixtures.ts";
 
@@ -248,6 +248,24 @@ describe("the controller keeps them in the run record and tells the director onc
 		await h.controller.finish("shutdown");
 		h.controller.noteUnplannedDelivery(input({ runId }));
 		expect(h.controller.takeNotices()).toBeUndefined();
+	});
+
+	test("an unnamed Activity settlement hints the answer, isolated artifact and no-result lane the same role still owes", async () => {
+		const h = await make();
+		const runId = await h.start({ task: "t" });
+		const plan: RunPlan = {
+			lanes: [
+				{ name: "report", kind: "explore", role: "implementer", goal: "Report the cited answer", results: [{ id: "report", kind: "answer", criterion: "the answer cites notes.md" }] },
+				{ name: "experiment", kind: "code", role: "implementer", goal: "Retain an isolated artifact", isolationReason: "compare two implementations", results: [{ id: "kept", kind: "artifact", criterion: "the retained artifact is non-empty" }] },
+				{ name: "docs", kind: "explore", role: "implementer", goal: "Finish the documentation lane" },
+			],
+			workers: { implementer: 3 },
+			submittedAt: new Date(1_000).toISOString(),
+		};
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		h.controller.noteUnplannedDelivery(input({ runId }));
+		expect(h.controller.takeNotices()).toContain(activitySettlementNotice({ agentId: "peer", role: "implementer", pendingResultIds: ["report", "kept"], pendingLaneNames: ["docs"] }));
+		await h.controller.finish("shutdown");
 	});
 
 	test("the list is bounded and the count keeps what it cut; the finished record carries both", async () => {
