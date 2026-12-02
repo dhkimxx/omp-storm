@@ -768,7 +768,7 @@ export function ledgerNotice(input: { lane: string; open: readonly LedgerNoticeR
 		parts.push(`'${input.lane}' 레인의 결과를 수용하지 않았습니다: ${shown.join(", ")}${more}.`);
 		// An unmet result does not change by waiting: the same worker continues it, so the lane's own name is the handle.
 		if (input.open.some(row => row.state === "unmet")) {
-			parts.push(`새 워커를 띄우지 말고 write agent://${input.lane}으로 보완 지시를 보내 이어 가세요.`);
+			parts.push(`새 워커를 띄우지 말고 write agent://${input.lane} 주소로 보완 지시를 보내 이어 가세요.`);
 		}
 		if (input.open.some(row => row.kind === "answer" && row.state === "unmet")) parts.push(ANSWER_CITATION_FORM);
 	}
