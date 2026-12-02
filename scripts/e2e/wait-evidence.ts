@@ -316,7 +316,7 @@ async function main(): Promise<void> {
 					{ name: "impl", kind: "code", results: [trackedAnswer("routing-impl-answer")] },
 					{ name: "scope", kind: "explore", results: [trackedAnswer("routing-scope-answer")] },
 				], { implementer: 2 }),
-				{ task: ["storm-implementer", "storm-explorer"], as: "W", say: `${READ} E2E-CHILD-CLAIM ${CLAIM}` },
+				{ task: ["storm-implementer", "storm-explorer"], names: ["impl", "scope"], say: `${READ} E2E-CHILD-CLAIM ${CLAIM}` },
 				{ wait: true },
 				// A second wait only sees consumed rows (no resultText); it must not replace the accepted attempts.
 				{ wait: true },
@@ -386,10 +386,10 @@ async function main(): Promise<void> {
 					{ name: "review-fail", kind: "review", results: [trackedAnswer("review-answer")] },
 				]),
 				// The failing child alone: this wait's only possible completion is its real failure, not a sibling's success.
-				{ tasks: [{ name: "F1", agent: "storm-reviewer", task: "Reply with OK", say: `${READ} E2E-CHILD-CLAIM ${CLAIM} ${FAIL}` }] },
+				{ tasks: [{ name: "review-fail", agent: "storm-reviewer", task: "Reply with OK", say: `${READ} E2E-CHILD-CLAIM ${CLAIM} ${FAIL}` }] },
 				{ wait: true },
 				// An independent accepted child, probed only after the failure has already settled.
-				{ tasks: [{ name: "F0", agent: "storm-explorer", task: "Reply with OK", say: `${READ} E2E-CHILD-CLAIM ${CLAIM}` }] },
+				{ tasks: [{ name: "scope-ok", agent: "storm-explorer", task: "Reply with OK", say: `${READ} E2E-CHILD-CLAIM ${CLAIM}` }] },
 				{ wait: true },
 			];
 			const run = await runOf(rpc, files, runRequest(steps, 1));
