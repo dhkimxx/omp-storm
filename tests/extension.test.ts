@@ -7471,6 +7471,38 @@ describe("phase 2 through the hooks: the director's path edits", () => {
 			await omp.emit("session_shutdown", {}, main);
 		});
 
+		test("a clean turn end judges the director's own edit: the lane's result becomes reviewable from the tree", async () => {
+			await approve(TEAM);
+			const omp = fakeOmp(project);
+			const main = omp.ctx(MAIN);
+			const runId = await openRun(omp, main, { lanes: [writerLane("A", "a.txt")], workers: { implementer: 1 } });
+			expect(verdict(await omp.emit("tool_call", edit("e-1", "a.txt"), main))).toBe("pass");
+			// The host writes the file the call names; the hold kept the tree observation off these bytes until the turn ended.
+			await writeFile(path.join(project.root, "a.txt"), "b\n");
+			await omp.emit("turn_end", turnEndOf([{ id: "e-1" }]), main);
+			await until(async () => (await readRun(project.sessionDir, runId))?.results?.find(row => row.id === "A-change")?.state === "reviewable");
+			const row = (await readRun(project.sessionDir, runId))?.results?.find(candidate => candidate.id === "A-change");
+			expect(row).toMatchObject({ state: "reviewable", origin: "tree", attemptId: `tree:${runId}`, observedAfter: { kind: "director-edit" } });
+			expect(row?.reason).toContain("자연어 판단");
+			await omp.emit("session_shutdown", {}, main);
+		});
+
+		test("the backstop message_end judges the director's edit when no clean turn end released it", async () => {
+			await approve(TEAM);
+			const omp = fakeOmp(project);
+			const main = omp.ctx(MAIN);
+			const runId = await openRun(omp, main, { lanes: [writerLane("A", "a.txt")], workers: { implementer: 1 } });
+			expect(verdict(await omp.emit("tool_call", edit("e-1", "a.txt"), main))).toBe("pass");
+			await writeFile(path.join(project.root, "a.txt"), "b\n");
+			// The message that carries the call ends: its own hold survives. The next completed answer releases it.
+			await omp.emit("message_end", assistantEnd("toolUse", ["e-1"]), main);
+			await omp.emit("message_end", assistantEnd(), main);
+			await until(async () => (await readRun(project.sessionDir, runId))?.results?.find(row => row.id === "A-change")?.state === "reviewable");
+			const row = (await readRun(project.sessionDir, runId))?.results?.find(candidate => candidate.id === "A-change");
+			expect(row).toMatchObject({ state: "reviewable", origin: "tree", attemptId: `tree:${runId}`, observedAfter: { kind: "director-edit" } });
+			await omp.emit("session_shutdown", {}, main);
+		});
+
 		test("an unclean turn keeps its holders until the next completed assistant message; an aborted or failed one does not release", async () => {
 			const { omp, main } = await heldEdit();
 			// A second edit of the message was refused: the turn is not clean (omp may still be committing what an aborted call wrote).
@@ -9548,30 +9580,64 @@ describe("direct user intervention through the hooks (I2, I4)", () => {
 			expect(await resultRows(runId)).toEqual([{ id: "report", state: "accepted", reason: undefined, finalized: undefined }]);
 		});
 
-		test("it changed the lane's file and was stopped with nothing delivered: the result does not stay accepted on the earlier evidence, and the director reads why", async () => {
+		test("it changed the lane's file and was stopped with nothing delivered: the settlement keeps the established row, and the next tree observation judges the new bytes", async () => {
 			const { omp, child, main, impl, runId, hubTurn } = await acceptedReport();
-			await hubTurn();
-			await writeFile(path.join(project.root, "report.json"), '{\n  "total": 42,\n  "note": "edited in the user\'s turn"\n}\n');
-			await child.emit("agent_end", stoppedByUser, impl);
-			// Reopened when the turn ended, not at the end of the run: the reason names the cause and nothing marks a finalization.
-			await until(async () => (await resultRows(runId))?.[0]?.state === "unmet");
-			expect(await resultRows(runId)).toEqual([{ id: "report", state: "unmet", reason: UNDELIVERED_CHANGE_REASON, finalized: undefined }]);
-			const read = await directorReads(omp, main);
-			expect(read).toContain("'fix' 레인의 결과를 수용하지 않았습니다");
-			expect(read).toContain("사용자가 허브에서 fix의 워커를 멈춤");
+			let observed: RunController | undefined;
+			const close = RunController.prototype.closeUndeliveredAttempt;
+			const closing = spyOn(RunController.prototype, "closeUndeliveredAttempt").mockImplementation(async function (this: RunController, input) {
+				observed = this;
+				return close.call(this, input);
+			});
+			try {
+				await hubTurn();
+				await writeFile(path.join(project.root, "report.json"), '{\n  "total": 43,\n  "note": "edited in the user\'s turn"\n}\n');
+				await child.emit("agent_end", stoppedByUser, impl);
+				// The turn ended and its dispatch is closed, but an established row is not reopened on the settlement's
+				// evidence: the next tree observation judges the bytes against the run baseline.
+				expect(closing).toHaveBeenCalledTimes(1);
+				expect(await resultRows(runId)).toEqual([{ id: "report", state: "accepted", reason: undefined, finalized: undefined }]);
+				await observed!.refreshDirectorTree(runId);
+				await until(async () => (await resultRows(runId))?.[0]?.state === "unmet");
+				const row = (await readRun(project.sessionDir, runId))?.results?.[0];
+				expect(row).toMatchObject({ id: "report", state: "unmet", origin: "tree", attemptId: `tree:${runId}`, observedAfter: { kind: "director-edit" } });
+				expect(row?.reason).toContain("변경된 내용에 요구 문자열이 없습니다");
+				expect(row?.finalized).toBeUndefined();
+			} finally {
+				closing.mockRestore();
+			}
 			await omp.emit("session_shutdown", {}, main);
-			expect((await resultRows(runId))?.[0]).toMatchObject({ id: "report", state: "unmet", reason: UNDELIVERED_CHANGE_REASON });
+			expect((await resultRows(runId))?.[0]).toMatchObject({ id: "report", state: "unmet" });
 		});
 
-		test("it changed the lane's file and ended cleanly with nothing delivered: the director's next request reopens the result", async () => {
+		test("it changed the lane's file and ended cleanly with nothing delivered: the row stands until the next tree observation judges the new bytes", async () => {
 			const { omp, child, main, impl, runId, hubTurn } = await acceptedReport();
-			await hubTurn();
-			await writeFile(path.join(project.root, "report.json"), '{\n  "total": 42,\n  "note": "edited in the user\'s turn"\n}\n');
-			await child.emit("agent_end", endedCleanly, impl);
-			expect((await resultRows(runId))?.[0]?.state).toBe("accepted");
-			await directorReads(omp, main);
-			await until(async () => (await resultRows(runId))?.[0]?.state === "unmet");
-			expect(await resultRows(runId)).toEqual([{ id: "report", state: "unmet", reason: UNDELIVERED_CHANGE_REASON, finalized: undefined }]);
+			let observed: RunController | undefined;
+			const close = RunController.prototype.closeUndeliveredAttempt;
+			const closing = spyOn(RunController.prototype, "closeUndeliveredAttempt").mockImplementation(async function (this: RunController, input) {
+				observed = this;
+				return close.call(this, input);
+			});
+			try {
+				await hubTurn();
+				const before = (await readRun(project.sessionDir, runId))?.results?.[0];
+				await writeFile(path.join(project.root, "report.json"), '{\n  "total": 43,\n  "note": "edited in the user\'s turn"\n}\n');
+				await child.emit("agent_end", endedCleanly, impl);
+				expect(await resultRows(runId)).toEqual([{ id: "report", state: "accepted", reason: undefined, finalized: undefined }]);
+				// The director's next request closes the undelivered dispatch; the established row keeps the proof and the
+				// observation marker it already had.
+				await directorReads(omp, main);
+				expect(closing).toHaveBeenCalledTimes(1);
+				const kept = (await readRun(project.sessionDir, runId))?.results?.[0];
+				expect(kept?.contentVersion).toBe(before?.contentVersion);
+				expect(kept?.observedAfter).toEqual(before?.observedAfter);
+				await observed!.refreshDirectorTree(runId);
+				await until(async () => (await resultRows(runId))?.[0]?.state === "unmet");
+				const row = (await readRun(project.sessionDir, runId))?.results?.[0];
+				expect(row).toMatchObject({ id: "report", state: "unmet", origin: "tree", attemptId: `tree:${runId}`, observedAfter: { kind: "director-edit" } });
+				expect(row?.contentVersion).not.toBe(before?.contentVersion);
+			} finally {
+				closing.mockRestore();
+			}
 		});
 
 		test("it changed the lane's file and its answer is delivered: judged by that delivery as before, never closed as undelivered", async () => {
