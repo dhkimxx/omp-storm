@@ -3350,6 +3350,11 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		const held = [...directorCallIds(event)].filter(id => directorHolds.has(id));
 		if (held.length === 0 || !directorTurnClean(event)) return;
 		releaseDirectorHolds(held);
+		// The hold no longer keeps the row away from the tree: the final bytes an earlier formatter of the message wrote
+		// are judged now. A rejection only warns; an observation still in flight is awaited by the controller.
+		void runs.refreshDirectorTree(runs.runId()).catch((error: unknown) => {
+			if (ctx.hasUI) ctx.ui.notify(`Storm이 감독 편집 뒤 작업 트리를 관측하지 못했습니다: ${error instanceof Error ? error.message : String(error)}`, "warning");
+		});
 		// The director's edit no longer holds the tree: the live view stops showing it.
 		const active = runs.active();
 		if (active) showRunStatus(ctx, active, runs.phase());
@@ -3376,6 +3381,13 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				const unknown = (runs.runLanes()?.directorCalls() ?? []).filter(id => !directorHolds.has(id) && !own.has(id));
 				const released = [...older, ...unknown];
 				releaseDirectorHolds(released);
+				// The backstop freed real holds: judge the tree the director's message left, with the same warning-only
+				// isolation as the turn's own end.
+				if (released.length > 0) {
+					void runs.refreshDirectorTree(runs.runId()).catch((error: unknown) => {
+						if (ctx.hasUI) ctx.ui.notify(`Storm이 감독 편집 뒤 작업 트리를 관측하지 못했습니다: ${error instanceof Error ? error.message : String(error)}`, "warning");
+					});
+				}
 				// The director's edit no longer holds the tree: the live view stops showing it now, not at the next record change.
 				const active = released.length === 0 ? undefined : runs.active();
 				if (active) showRunStatus(ctx, active, runs.phase());
