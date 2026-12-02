@@ -60,6 +60,8 @@ interface Assignment {
 	scope?: WriteScope;
 	/** The item carried its own eval-defined `tools` (D7/R6): the hook must persist the reserved shared-writer effect. */
 	toolsCarried?: boolean;
+	/** The isolation the placement decided: `true` for a separate checkout, `false` for the parent tree. */
+	isolated?: boolean;
 }
 
 /** A lane's logical reservation: a placed task awaiting spawn correlation, or a follow-up awaiting its turn's start. */
@@ -447,19 +449,19 @@ export interface PlacementNote {
 }
 
 function jobLaneNote(agent: string, name: string, job: string): PlacementNote {
-	return { cause: "job-lane", text: `${UNPLANNED_NOTE_TAG} ${agent}: '${name}' 레인은 정형 작업 레인(job: ${job})이라 AI 워커에 배정할 수 없어 계획 밖 워커로 배치했습니다.` };
+	return { cause: "job-lane", text: `${UNPLANNED_NOTE_TAG} ${agent}: '${name}' 레인은 정형 작업 레인(job: ${job})이라 AI 워커에 배정할 수 없어 보조 워커로 배치했습니다.` };
 }
 
 function roleMismatchNote(agent: string, name: string, laneRole: string): PlacementNote {
-	return { cause: "role-mismatch", text: `${UNPLANNED_NOTE_TAG} ${agent}: '${name}' 레인은 '${laneRole}' 역할의 레인이라 이 항목의 역할과 맞지 않아 계획 밖 워커로 배치했습니다.` };
+	return { cause: "role-mismatch", text: `${UNPLANNED_NOTE_TAG} ${agent}: '${name}' 레인은 '${laneRole}' 역할의 레인이라 이 항목의 역할과 맞지 않아 보조 워커로 배치했습니다.` };
 }
 
 function resultJobLaneNote(agent: string, name: string, lane: string, job: string): PlacementNote {
-	return { cause: "job-lane", text: `${UNPLANNED_NOTE_TAG} ${agent}: '${name}' 결과가 속한 '${lane}' 레인은 정형 작업 레인(job: ${job})이라 AI 워커에 배정할 수 없어 계획 밖 워커로 배치했습니다.` };
+	return { cause: "job-lane", text: `${UNPLANNED_NOTE_TAG} ${agent}: '${name}' 결과가 속한 '${lane}' 레인은 정형 작업 레인(job: ${job})이라 AI 워커에 배정할 수 없어 보조 워커로 배치했습니다.` };
 }
 
 function resultRoleMismatchNote(agent: string, name: string, lane: string, laneRole: string): PlacementNote {
-	return { cause: "role-mismatch", text: `${UNPLANNED_NOTE_TAG} ${agent}: '${name}' 결과가 속한 '${lane}' 레인은 '${laneRole}' 역할의 레인이라 이 항목의 역할과 맞지 않아 계획 밖 워커로 배치했습니다.` };
+	return { cause: "role-mismatch", text: `${UNPLANNED_NOTE_TAG} ${agent}: '${name}' 결과가 속한 '${lane}' 레인은 '${laneRole}' 역할의 레인이라 이 항목의 역할과 맞지 않아 보조 워커로 배치했습니다.` };
 }
 
 /** How many examples of one mismatch cause the call's result shows before it counts the rest (B9/D11). */
@@ -486,7 +488,7 @@ export function boundedPlacementNotes(notes: readonly PlacementNote[]): string[]
 	for (const [cause, texts] of groups) {
 		out.push(...texts.slice(0, PLACEMENT_NOTE_EXAMPLES));
 		if (texts.length > PLACEMENT_NOTE_EXAMPLES) {
-			out.push(`${UNPLANNED_NOTE_TAG} 같은 이유(${NOTE_CAUSE_LABEL[cause]})로 계획 밖에 둔 항목이 ${texts.length - PLACEMENT_NOTE_EXAMPLES}개 더 있습니다.`);
+			out.push(`${UNPLANNED_NOTE_TAG} 같은 이유(${NOTE_CAUSE_LABEL[cause]})로 보조로 둔 항목이 ${texts.length - PLACEMENT_NOTE_EXAMPLES}개 더 있습니다.`);
 		}
 	}
 	return out;
@@ -1382,6 +1384,8 @@ export type LaneAdmission =
 			hold?: string;
 			authority?: WriteAuthority;
 			policy?: LanePolicy;
+			/** The isolation the placement decided; absent for a legacy caller that placed no item. */
+			isolated?: boolean;
 	  }
 	| { ok: false; code: LaneBlockCode | "internal"; reason: string };
 
@@ -1785,6 +1789,7 @@ export class RunLanes {
 					itemIndex: index,
 					scope: entry.scope,
 					toolsCarried: entry.toolsCarried,
+					isolated: entry.desired === true,
 					...call,
 				});
 				next = { ...next, name: handle, agent: entry.agent };
@@ -1801,6 +1806,7 @@ export class RunLanes {
 					itemIndex: index,
 					scope: entry.scope,
 					toolsCarried: entry.toolsCarried,
+					isolated: entry.desired === true,
 					...call,
 				});
 				next = { ...next, name: handle, agent: entry.agent };
@@ -1929,6 +1935,7 @@ export class RunLanes {
 			...(reserved.hold === undefined ? {} : { hold: reserved.hold }),
 			...(reserved.authority === undefined ? {} : { authority: reserved.authority }),
 			...(proven === undefined ? {} : { policy: proven }),
+			...(assignment.isolated === undefined ? {} : { isolated: assignment.isolated }),
 		};
 	}
 

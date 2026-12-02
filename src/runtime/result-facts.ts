@@ -21,8 +21,8 @@ import { unplannedSplit, unplannedTotal } from "./unplanned.ts";
 
 /** The head word every surface uses for a run whose record holds no declared result row. */
 export const NO_DECLARED_RESULTS = "선언된 결과 없음";
-/** The fact counted beside a declared run: work that answers no declared result. */
-export const OUT_OF_PLAN_LABEL = "계획 밖";
+/** The fact counted beside a declared run: normal work that answers no declared result. */
+export const OUT_OF_PLAN_LABEL = "보조";
 /** The unit word before a worker count; no particle follows an inserted value. */
 export const WORKER_LABEL = "워커";
 /** A worker's file-change record, never a tree count: the ledger counted that worker's changing tool results. */
@@ -30,7 +30,7 @@ export const WORKER_CHANGE_LABEL = "변경 기록 워커";
 /** A parent-tree change count, shown only when the caller's named check actually read the tree. */
 export const TREE_CHANGE_LABEL = "부모 트리 변경";
 /** The one line a run says the first time it places a worker outside the plan, for the task result. */
-export const UNPLANNED_WORKER_NOTE = "계획 밖 워커: 결과 집계에 들어가지 않습니다. 결과로 세려면 계획의 레인 이름을 쓰세요.";
+export const UNPLANNED_WORKER_NOTE = "보조 워커: 결과 집계에 들어가지 않습니다. 결과로 세려면 계획의 레인 이름을 쓰세요.";
 
 /**
  * Integration is a journal fact, not a result-row state. A record written before integration has no such fact; that is
@@ -273,6 +273,12 @@ export interface WorkerActivity {
 	readonly unplanned: number;
 	/** Placements without a lane: workers the director placed outside the plan. */
 	readonly unplannedPlaced: number;
+	/** Lane-less placements the record says ran in their own checkout. */
+	readonly unplannedIsolated: number;
+	/** Lane-less placements the record says ran in the parent tree. */
+	readonly unplannedShared: number;
+	/** Lane-less placements whose older record carries no isolation fact: their location is unknown. */
+	readonly unplannedUnknown: number;
 }
 
 /**
@@ -364,7 +370,7 @@ export interface ResultFacts {
 	 * `not-recorded` only when a projection is supplied; without one no surface may claim anything about integration.
 	 */
 	readonly integration?: IntegrationFacts;
-	/** The result disposition alone: `선언된 결과 없음`, or the focus headline plus `계획 밖 N` when mixed. */
+	/** The result disposition alone: `선언된 결과 없음`, or the focus headline plus `보조 N` when mixed. */
 	readonly headline: string;
 	/** The same facts as counts, for a caller that already names the focus. */
 	readonly parts: readonly string[];
@@ -401,8 +407,9 @@ const NATIVE_ID = /^[A-Za-z0-9._-]{1,120}$/u;
 /**
  * Where each changed worker's writes went, from the record alone. A row's accepted parent-tree result names its attempt,
  * so the worker id is its last segment; a retained artifact is read outside the parent whatever its lane says. A lane
- * the plan marks isolated is outside; a plan-less placement or a lane whose team isolation was not stored is unknown.
- * One pass over the plan, the rows, the spawns and the agents: linear, with keyed maps, never a per-worker scan.
+ * the plan marks isolated is outside. A plan-less placement or a lane-attributed activity uses the isolation fact its
+ * own spawn record stored (`false` is the parent tree, `true` its own checkout); an older record without that fact is
+ * unknown. One pass over the plan, the rows, the spawns and the agents: linear, with keyed maps, never a per-worker scan.
  */
 export function changeAttribution(run: RunRecord): ChangeAttribution {
 	const isolatedLanes = new Set<string>();
@@ -431,9 +438,11 @@ export function changeAttribution(run: RunRecord): ChangeAttribution {
 		else if (kind === "change" || kind === "artifact") sharedAgents.add(agent);
 	}
 	const laneByAgent = new Map<string, string>();
+	const spawnByAgent = new Map<string, SpawnRecord>();
 	for (const spawn of Array.isArray(run.spawns) ? run.spawns : []) {
-		if (spawn.outcome === "blocked" || !hasText(spawn.spawnKey) || !hasText(spawn.lane)) continue;
-		laneByAgent.set(spawn.spawnKey, spawn.lane);
+		if (spawn.outcome === "blocked" || !hasText(spawn.spawnKey)) continue;
+		spawnByAgent.set(spawn.spawnKey, spawn);
+		if (hasText(spawn.lane)) laneByAgent.set(spawn.spawnKey, spawn.lane);
 	}
 	let shared = 0;
 	let outside = 0;
@@ -443,7 +452,15 @@ export function changeAttribution(run: RunRecord): ChangeAttribution {
 		if (sharedAgents.has(agent.id)) shared += 1;
 		else if (outsideAgents.has(agent.id)) outside += 1;
 		else if (isolatedLanes.has(laneByAgent.get(agent.id) ?? "\u0000")) outside += 1;
-		else unknown += 1;
+		else {
+			// A plan-less placement, or a lane-bound activity with no declared result row to place its writes, is read
+			// from the isolation decision Storm itself made at placement. An older record carries none: still unknown.
+			const spawn = spawnByAgent.get(agent.id);
+			if (spawn?.isolated !== undefined && (spawn.lane === undefined || spawn.dispatchKind !== "attempt")) {
+				if (spawn.isolated) outside += 1;
+				else shared += 1;
+			} else unknown += 1;
+		}
 	}
 	return { shared, outside, unknown };
 }
@@ -509,6 +526,9 @@ export function resultFacts(run: RunRecord, options: ResultFactOptions = {}): Re
 	let placed = 0;
 	let refused = 0;
 	let unplannedPlaced = 0;
+	let unplannedIsolated = 0;
+	let unplannedShared = 0;
+	let unplannedUnknown = 0;
 	// A worker its own admission stopped (D5, a closed spend): the record says Storm ended it, not the host. Counted
 	// by cause with one native handle, so no list grows with the number of workers (fault 2, D11).
 	const stopCounts = new Map<WorkerStopReason, { count: number; first?: string }>();
@@ -525,7 +545,12 @@ export function resultFacts(run: RunRecord, options: ResultFactOptions = {}): Re
 			continue;
 		}
 		placed += 1;
-		if (spawn.lane === undefined) unplannedPlaced += 1;
+		if (spawn.lane === undefined) {
+			unplannedPlaced += 1;
+			if (spawn.isolated === true) unplannedIsolated += 1;
+			else if (spawn.isolated === false) unplannedShared += 1;
+			else unplannedUnknown += 1;
+		}
 	}
 	const stormStops: StormStopFacts | undefined =
 		stopCounts.size === 0
@@ -580,6 +605,9 @@ export function resultFacts(run: RunRecord, options: ResultFactOptions = {}): Re
 		changed,
 		unplanned,
 		unplannedPlaced,
+		unplannedIsolated,
+		unplannedShared,
+		unplannedUnknown,
 	};
 	const keptRows = progress.rows.filter(row => !row.excluded && row.state === "accepted" && row.kept);
 	const firstKept = keptRows[0];

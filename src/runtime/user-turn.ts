@@ -93,7 +93,7 @@ export function userTurnOverBudget(cause: string): string {
 
 /** Who the director's line names: the lane, or the worker itself when it has none. */
 function workerOf(lane: string | undefined, childId: string): string {
-	return lane === undefined ? `계획 밖 워커 ${childId}` : `${lane}의 워커`;
+	return lane === undefined ? `보조 워커 ${childId}` : `${lane}의 워커`;
 }
 
 /** The director's one line about a user turn: no body, only the transcript reference. */

@@ -201,11 +201,11 @@ export function handoffOutcomes(outcomes: DeliveryOutcomes): string | undefined 
 	return parts.length === 0 ? undefined : parts.join(", ");
 }
 
-/** `계획 밖 활동 3건`: deliveries of work this run asked for, counted apart from unsolicited arrivals. */
+/** `보조 활동 3건`: deliveries of work this run asked for, counted apart from unsolicited arrivals. */
 export function outOfPlanLine(run: DeliveryRun): string | undefined {
 	const split = unplannedSplit(run);
 	if (split.outOfPlan === 0) return undefined;
-	return `계획 밖 활동 ${split.outOfPlan}건${outcomeClause(split.outOfPlanOutcomes, split.outOfPlan, split.outOfPlanOutcomes.kept)}`;
+	return `보조 활동 ${split.outOfPlan}건${outcomeClause(split.outOfPlanOutcomes, split.outOfPlan, split.outOfPlanOutcomes.kept)}`;
 }
 
 /** `결과와 무관한 도착 3건`, or undefined when nobody delivered unasked. */

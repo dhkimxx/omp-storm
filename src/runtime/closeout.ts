@@ -371,9 +371,12 @@ function residualOf(run: RunRecord, facts: CloseoutFacts | undefined, openLanes:
 	const isolatedLanes = (Array.isArray(run.plan?.lanes) ? run.plan.lanes : []).filter(
 		lane => typeof lane.isolationReason === "string" && lane.isolationReason.trim() !== "",
 	).length;
-	const planless = result.activity.unplannedPlaced;
-	if (retained.count > 0 || isolatedLanes > 0 || planless > 0) {
-		const planlessNote = planless > 0 ? ` ${PLANLESS_PLACEMENT_NOTE}` : "";
+	// A placement the record says ran in the parent tree needs no checkout qualification; one that ran isolated, or
+	// whose older record holds no isolation fact, still does.
+	const planlessUnknown = result.activity.unplannedUnknown;
+	const planlessIsolated = result.activity.unplannedIsolated;
+	if (retained.count > 0 || isolatedLanes > 0 || planlessIsolated > 0 || planlessUnknown > 0) {
+		const planlessNote = planlessIsolated + planlessUnknown > 0 ? ` ${PLANLESS_PLACEMENT_NOTE}` : "";
 		out.push(`${CHECKOUT_PLACEMENT_NOTE}${planlessNote} ${CHECKOUT_CLEANUP_NOTE}`);
 	}
 	// Row 2 (P7-B): the record's stop and its final evidence are separate facts; the card must not imply one judged the other.
@@ -382,11 +385,14 @@ function residualOf(run: RunRecord, facts: CloseoutFacts | undefined, openLanes:
 	}
 	// §5: only a positively attributed parent-tree write may be called a shared-tree change. Anything the record cannot
 	// place says unknown and points at the native record; a private worker's changes are never a parent-tree warning.
+	// `no-declared-results` means the gate passed (a current-tree approved review) or no shared change existed, so a
+	// shared change there is not "unverified" (rounds.ts:740, :746).
+	const unverifiedEnd = run.endReason !== "verified" && run.endReason !== "no-declared-results";
 	const changes = result.changes;
-	if (run.endReason !== "verified" && changes.shared > 0) {
+	if (unverifiedEnd && changes.shared > 0) {
 		const unknownPart = changes.unknown > 0 ? `, 작업 위치 미상 ${changes.unknown}개` : "";
 		out.push(`${SHARED_CHANGE_RISK}(공유 트리에 쓴 워커 ${changes.shared}개${unknownPart}).`);
-	} else if (run.endReason !== "verified" && changes.unknown > 0) {
+	} else if (unverifiedEnd && changes.unknown > 0) {
 		out.push(`변경을 기록한 워커 ${changes.unknown}개: ${UNKNOWN_CHANGE_RISK}. 부모 작업 트리 변경 여부는 알 수 없습니다. 네이티브 기록에서 확인하세요.`);
 	}
 	const jobs = (Array.isArray(run.jobs) ? run.jobs : []).filter(job => job?.status === "started" || job?.status === "unknown");
@@ -477,10 +483,11 @@ export function closeoutBrief(run: RunRecord, options: { resumable?: boolean; in
 	}
 	const openTotal = Object.values(open).reduce((sum, n) => sum + n, 0);
 	const residual = residualOf(run, stored, openLanes, fact);
-	// Work that happened outside the declared results is a fact the card names, not a risk: it shapes neither the tier
-	// nor the tone, and it takes a place on the card only from the lowest-ranked risk. Asked-for work and unsolicited
-	// arrivals are two different facts and are never merged into one count (B8).
-	const unplannedLines = [outOfPlanLine(run), unplannedLine(run), userDirectedLine(run)].filter((line): line is string => line !== undefined);
+	// Work that happened outside the declared results is a fact the card names, never a risk: asked-for helper activity
+	// is drawn as a normal fact line and shapes neither the tone nor the residual list. Arrivals nobody asked for and
+	// the user's own turns stay warnings; the two kinds are never merged into one count (B8).
+	const helperActivities = [outOfPlanLine(run)].filter((line): line is string => line !== undefined);
+	const unplannedLines = [unplannedLine(run), userDirectedLine(run)].filter((line): line is string => line !== undefined);
 	const shownResidual = [...residual.slice(0, Math.max(0, RESIDUAL_MAX - unplannedLines.length)), ...unplannedLines];
 	const minutes = minutesOf(run);
 	const settled =
@@ -497,6 +504,9 @@ export function closeoutBrief(run: RunRecord, options: { resumable?: boolean; in
 		fact.stormStops === undefined &&
 		// A recorded or unreadable integration state is named on the card; an older record or an empty queue is not.
 		!integrationHasObservations(fact.integration) &&
+		// A helper activity still earns the record its durable card, as it did when it shared the residual list: the
+		// one-line closeout never hid it before and must not start doing so now.
+		helperActivities.length === 0 &&
 		residual.length === 0;
 	const tier: CloseoutBrief["tier"] =
 		run.status === "running" ? "none" : settled && (minutes === undefined || minutes < CLOSEOUT_CARD_MINUTES) ? "line" : "card";
@@ -560,6 +570,7 @@ export function closeoutBrief(run: RunRecord, options: { resumable?: boolean; in
 			open,
 		},
 		residual: shownResidual,
+		...(helperActivities.length === 0 ? {} : { helperActivities }),
 		...(proof ? { proof } : {}),
 		...(goal !== undefined ? { goal } : {}),
 		...(card && draft !== undefined
@@ -693,7 +704,7 @@ export function closeoutHandoff(run: RunRecord, integration?: CandidateProjectio
 		return ` (${text}${basis})`;
 	};
 	const outOfPlan =
-		split.outOfPlan === 0 ? undefined : `- Out-of-plan work: ${split.outOfPlan}${outcomePart(split.outOfPlanOutcomes, split.outOfPlan)}${split.unasked === 0 ? detailText : ""}${recordNote}`;
+		split.outOfPlan === 0 ? undefined : `- Helper activities: ${split.outOfPlan}${outcomePart(split.outOfPlanOutcomes, split.outOfPlan)}${split.unasked === 0 ? detailText : ""}${recordNote}`;
 	const unasked = split.unasked === 0 ? undefined : `- Unasked arrivals: ${split.unasked}${outcomePart(split.unaskedOutcomes, split.unasked)}${split.outOfPlan === 0 ? detailText : ""}${recordNote}`;
 	const stale = [...finalizedById(run).values()].some(marker => marker !== undefined);
 	const said = stale ? "director's words, written before the final judgment; the counts above prevail" : "director's words, not evidence";

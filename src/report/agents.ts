@@ -79,7 +79,7 @@ export function agentStatusSpans({ entry, followUp }: AgentRow, now: number, gra
  */
 function laneWord(entry: AgentEntry): string | undefined {
 	if (entry.lane === undefined) return undefined;
-	return entry.lane === null ? "계획 밖" : `레인 ${entry.lane}`;
+	return entry.lane === null ? "보조 활동" : `레인 ${entry.lane}`;
 }
 
 /**

@@ -21,6 +21,7 @@ import {
 	takeCloseoutChoice,
 	UNKNOWN_CHANGE_RISK,
 } from "../src/runtime/closeout.ts";
+import { CHECKOUT_CLEANUP_NOTE } from "../src/runtime/contract-text.ts";
 import { HANDOFF_RESUME_LABEL } from "../src/runtime/resume.ts";
 import { NO_DECLARED_RESULTS } from "../src/runtime/result-facts.ts";
 import type { CloseoutAction, RunJob, RunPlan, RunRecord, RunResult } from "../src/types.ts";
@@ -439,6 +440,58 @@ describe("closeout residual and facts", () => {
 		expect(shared.residual.some(line => line.includes(SHARED_CHANGE_RISK))).toBe(true);
 		// Quick-only work needs no review and leaves no such residual.
 		expect(closeoutBrief(record({ status: "ended", endReason: "unreviewed", agents: [agentEntry({ role: "quick", changes: 1 })] })).residual).toEqual([]);
+	});
+
+	test("a plan-less run that passed a review draws helper activity as a fact, with no residual risk", () => {
+		const review = { reviews: 1, passed: 1, failed: 0, findings: [0, 0, 0, 0] as [number, number, number, number] };
+		const run = record({
+			status: "done",
+			endReason: "no-declared-results",
+			endedAt: after(4),
+			agents: [
+				agentEntry({ id: "Impl", name: "storm-implementer", changes: 2 }),
+				agentEntry({ id: "Rev", name: "storm-reviewer", role: "reviewer", review }),
+			],
+			spawns: [
+				spawnRecord({ spawnKey: "Impl", isolated: false, dispatchKind: "activity" }),
+				spawnRecord({ spawnKey: "Rev", agent: "storm-reviewer", role: "reviewer", isolated: false, dispatchKind: "review" }),
+			],
+			unplanned: [{ id: "task:call:Impl", kind: "out-of-plan", agent: "Impl", endedAt: Date.parse(after(3)), status: "completed" }],
+			unplannedCount: 1,
+			unplannedAsked: 1,
+		});
+		const brief = closeoutBrief(run);
+		expect(brief.tier).toBe("card");
+		// Shared placements only: no checkout qualification, no unverified shared-write risk on a gate-passed end.
+		expect(brief.residual).toEqual([]);
+		expect(brief.official.tone).not.toBe("warning");
+		const card = renderCloseout(brief, false).markdown;
+		expect(card).not.toContain("주의:");
+		expect(card).not.toContain(CHECKOUT_CLEANUP_NOTE);
+		expect(card).toContain("보조 활동 1건");
+		expect(card).toContain("완료 1");
+	});
+
+	test("an arrival nobody asked for stays a warning on the same plan-less card", () => {
+		const run = record({
+			status: "done",
+			endReason: "no-declared-results",
+			endedAt: after(4),
+			agents: [agentEntry({ id: "Impl", name: "storm-implementer", changes: 1 }), agentEntry({ id: "W", state: "running" })],
+			spawns: [spawnRecord({ spawnKey: "Impl", isolated: false, dispatchKind: "activity" })],
+			unplanned: [
+				{ id: "task:call:Impl", kind: "out-of-plan", agent: "Impl", endedAt: Date.parse(after(3)), status: "completed" },
+				{ id: "task:call:W", kind: "woken", agent: "W", endedAt: Date.parse(after(3)), status: "completed" },
+			],
+			unplannedCount: 2,
+			unplannedAsked: 1,
+			unplannedUnasked: 1,
+		});
+		const brief = closeoutBrief(run);
+		expect(brief.residual.some(line => line.startsWith("결과와 무관한 도착 1건"))).toBe(true);
+		const card = renderCloseout(brief, false).markdown;
+		expect(card).toContain("주의: 결과와 무관한 도착 1건");
+		expect(card).toContain("보조 활동 1건");
 	});
 
 	test("F3: a job whose end was never observed is residual without guessing its external state", () => {

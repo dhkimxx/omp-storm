@@ -76,7 +76,7 @@ export const CHECKOUT_CLEANUP_NOTE = "체크아웃 정리는 호스트가 맡으
  */
 export const RETAINED_SOURCE_NOTE = "판정 근거는 부모 작업 트리가 아니라 보존 산출물입니다. 부모에 그 바이트가 없다는 뜻도, 부모 트리가 그대로라는 뜻도 아닙니다.";
 /** §5: a placement outside a plan has no recorded isolation fact on this host, so its work location is not established. */
-export const PLANLESS_PLACEMENT_NOTE = "계획 밖 배치의 작업 위치는 기록에 없을 수 있으니 호스트 기록에서 확인하세요.";
+export const PLANLESS_PLACEMENT_NOTE = "보조 워커의 작업 위치는 기록에 없을 수 있으니 호스트 기록에서 확인하세요.";
 /**
  * §3.1/§7.2: A task item's `name` is the only channel that binds a worker to declared results: exactly a lane name
  * (the whole lane) or a result id (that one result). Any other name, or none, is an activity that changes no row.
