@@ -2630,19 +2630,25 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (own === undefined || own.record.runId !== input.runId || own.finalizing === true) return;
 		const prepared = own.attempts.get(input.dispatch);
 		if (prepared === undefined) return;
-		const superseded = (): boolean => prepared.epoch < (own.laneAttempt.get(prepared.lane) ?? 0);
-		const unchanged = superseded() || (await this.#writePlaceUnchanged(own, prepared));
+		// Each named result has its own fence: a newer attempt that named only a sibling does not supersede this turn.
+		const supersededAtEntry = prepared.results.every(result => prepared.epoch < (own.resultEpoch.get(result.id) ?? 0));
+		const unchanged = supersededAtEntry || (await this.#writePlaceUnchanged(own, prepared));
 		// The read awaited: a delivery may have settled the dispatch, or the run may have ended, meanwhile.
 		if (this.#own !== own || own.finalizing === true || own.attempts.get(input.dispatch) !== prepared) return;
-		if (unchanged || superseded()) {
+		if (unchanged || prepared.results.every(result => prepared.epoch < (own.resultEpoch.get(result.id) ?? 0))) {
 			this.#dropAttempt(own, input.dispatch);
 			this.#wakeSettlementWaiters();
 			return;
 		}
 		own.attempts.delete(input.dispatch);
 		unsettleDispatch(own.record, input.dispatch);
+		const current = prepared.results.filter(result => prepared.epoch >= (own.resultEpoch.get(result.id) ?? 0));
 		own.settledEpoch.set(prepared.lane, Math.max(own.settledEpoch.get(prepared.lane) ?? 0, prepared.epoch));
-		this.#reopenRows(own, prepared, UNDELIVERED_CHANGE_REASON, false);
+		for (const result of current) {
+			own.settledResultEpoch.set(result.id, Math.max(own.settledResultEpoch.get(result.id) ?? 0, prepared.epoch));
+		}
+		const judged = current.length === prepared.results.length ? prepared : { ...prepared, results: current };
+		this.#reopenRows(own, judged, UNDELIVERED_CHANGE_REASON, false);
 		this.#invalidateConsumers(own);
 		this.#scheduleFlush(own);
 		await this.#noteLedgerChange(own, prepared, input.dispatch).catch(() => undefined);
@@ -2678,57 +2684,75 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const prepared = own.attempts.get(input.dispatch);
 		if (prepared === undefined) return;
 		own.attempts.delete(input.dispatch);
-		// A lane's dispatches settle newest-last: every older open dispatch of the lane (a follow-up joined an open turn,
-		// or a retry replaced an agent that never delivered) can only be a superseded one. Its settlement would be
-		// ignored below; left open it would keep the lane reading as running and, at the end of the run, rewrite rows
-		// that this newer attempt already judged.
+		// A newer attempt of the lane supersedes an older open one only for the results it named itself: a dispatch
+		// that named a sibling still has a judgment to deliver, so it keeps running for its own results.
 		for (const [key, older] of own.attempts) {
-			if (older.lane === prepared.lane && older.epoch < prepared.epoch) own.attempts.delete(key);
+			if (older.lane !== prepared.lane || older.epoch >= prepared.epoch) continue;
+			if (!older.results.every(result => prepared.results.some(named => named.id === result.id))) continue;
+			own.attempts.delete(key);
+			unsettleDispatch(own.record, key);
 		}
 		own.settling.add(prepared.lane);
-		// Set once this delivery passed both fences: only then did it decide anything the director could be told.
+		// Set once this delivery passed the fences: only then did it decide anything the director could be told.
 		let decided = false;
 		try {
-			// A newer attempt of this lane already started: its settlement governs the requirement. The older attempt
-			// must not reinstate a success (or a failure) even when the host delivers it late.
-			if (prepared.epoch < (own.laneAttempt.get(prepared.lane) ?? 0)) return;
-			const satisfied = await this.#settledInputSatisfaction(own, prepared);
-			// The integration read awaited: a newer attempt or another owner may have taken over meanwhile.
-			if (this.#own !== own || prepared.epoch < (own.laneAttempt.get(prepared.lane) ?? 0)) return;
-			own.settledEpoch.set(prepared.lane, Math.max(own.settledEpoch.get(prepared.lane) ?? 0, prepared.epoch));
-			decided = true;
 			const report = input.report;
-			// The collector refused this delivery as the earlier turn's repeat and only closes the dispatch: the rows keep the
-			// verdict, the attempt id and the reason the earlier turn gave, whatever state they are in.
-			if (report.captureError === "attempt-replayed" && report.attemptId === undefined) return;
 			const exact =
 				attemptUsable(report) &&
 				report.runId === input.runId &&
 				report.parentId === input.parentId &&
 				report.spawnKey === input.spawnKey;
+			// The host answered this dispatch for good: its record ends here even when every result it named was already
+			// taken over by a newer attempt and nothing below is judged.
+			const record = own.record.dispatches?.findLast(entry => entry.dispatchId === input.dispatch && entry.state === "running");
+			if (record !== undefined) {
+				record.state = "settled";
+				record.outcome = report.outcome === "success" ? "completed" : report.outcome === "cancel" ? "cancelled" : "failed";
+				record.settledAt = iso(this.deps.now());
+				if (exact && report.attemptId !== undefined) record.attemptId = report.attemptId;
+			}
+			// Each result is fenced on its own epoch, at entry and again after every read below: an older attempt still
+			// settles the results no newer attempt named, and never reinstates a success (or a failure) over one it did.
+			let judged = prepared;
+			const latestAtEntry = prepared.results.filter(result => prepared.epoch >= (own.resultEpoch.get(result.id) ?? 0));
+			if (latestAtEntry.length === 0) return;
+			if (latestAtEntry.length !== prepared.results.length) judged = { ...prepared, results: latestAtEntry };
+			const satisfied = await this.#settledInputSatisfaction(own, judged);
+			if (this.#own !== own) return;
+			const latestAfterRead = judged.results.filter(result => prepared.epoch >= (own.resultEpoch.get(result.id) ?? 0));
+			if (latestAfterRead.length === 0) return;
+			judged = latestAfterRead.length === judged.results.length ? judged : { ...judged, results: latestAfterRead };
+			own.settledEpoch.set(prepared.lane, Math.max(own.settledEpoch.get(prepared.lane) ?? 0, prepared.epoch));
+			for (const result of judged.results) {
+				own.settledResultEpoch.set(result.id, Math.max(own.settledResultEpoch.get(result.id) ?? 0, prepared.epoch));
+			}
+			decided = true;
+			// The collector refused this delivery as the earlier turn's repeat and only closes the dispatch: the rows keep the
+			// verdict, the attempt id and the reason the earlier turn gave, whatever state they are in.
+			if (report.captureError === "attempt-replayed" && report.attemptId === undefined) return;
 			// The plan replaced this attempt's logical inputs after it started (B@1 → C@1, an added/removed input or a
 			// level strengthened beyond what the producer satisfies). Whatever the host says about it, its output answers
 			// the old contract: it can neither settle the new one nor leave an exhausted-route remedy that would block the
 			// rerun the replan asked for.
-			if (!this.#declaredInputsCurrent(own, prepared, satisfied)) {
-				this.#applySupersededAttempt(own, prepared, exact ? report.attemptId : undefined);
+			if (!this.#declaredInputsCurrent(own, judged, satisfied)) {
+				this.#applySupersededAttempt(own, judged, exact ? report.attemptId : undefined);
 				return;
 			}
 			if (!exact || report.attemptId === undefined) {
-				this.#applyUnusableAttempt(own, prepared, report);
+				this.#applyUnusableAttempt(own, judged, report);
 				return;
 			}
 			// The host's settlement authority is checked before any file or answer read: a failed, cancelled or
 			// schema-invalid attempt can witness its own failure, never make a physically present file or prior answer an
 			// accepted result. The exact attempt id stays bound so the record says which native job failed.
 			if (report.outcome !== "success" || report.schemaStatus === "invalid") {
-				this.#applyBlockedAttempt(own, prepared, report);
+				this.#applyBlockedAttempt(own, judged, report);
 				return;
 			}
 			// A success against a producer version that has since changed is not evidence for the requirement now: the
 			// attempt is recorded honestly as unmet rather than reviving the old input's proof.
-			if (this.#staleInputs(own, prepared, satisfied)) {
-				this.#applyStaleInput(own, prepared, report.attemptId);
+			if (this.#staleInputs(own, judged, satisfied)) {
+				this.#applyStaleInput(own, judged, report.attemptId);
 				return;
 			}
 			const artifacts = report.artifacts.filter(artifact => artifact.kind === "patch" && artifact.path !== "");
@@ -2743,7 +2767,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 							...(patch.digest === undefined ? {} : { expectedDigest: patch.digest }),
 						};
 			const settled: SettledAttempt = {
-				prepared,
+				prepared: judged,
 				attemptId: report.attemptId,
 				spawnKey: input.spawnKey,
 				...(input.reportText === undefined ? {} : { reportText: input.reportText }),
@@ -2773,12 +2797,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	async #noteLedgerChange(own: OwnRun, prepared: PreparedAttempt, dispatch: string): Promise<void> {
 		if (this.#own !== own || own.noticed.has(dispatch)) return;
 		own.noticed.add(dispatch);
-		// A newer attempt of the lane governs its results now; this one decided nothing the director still needs.
-		if (prepared.epoch < (own.laneAttempt.get(prepared.lane) ?? 0)) return;
+		// Results a newer attempt has taken over decided nothing the director still needs.
+		const current = prepared.results.filter(result => prepared.epoch >= (own.resultEpoch.get(result.id) ?? 0));
+		if (current.length === 0) return;
 		const startable = await this.#startableAfter(own, prepared.lane);
 		if (this.#own !== own) return;
 		const rows = own.record.results ?? [];
-		const open = prepared.results.flatMap((result): LedgerNoticeRow[] => {
+		const open = current.flatMap((result): LedgerNoticeRow[] => {
 			const row = rows.find(candidate => candidate.id === result.id);
 			if (row === undefined || row.state === "accepted") return [];
 			return [{ id: result.id, kind: result.kind, state: row.state, ...(row.reason === undefined ? {} : { reason: row.reason }) }];
@@ -4002,20 +4027,24 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// The evidence read awaited: a newer attempt of this lane, or a producer or plan change since this attempt began,
 		// may have decided the requirement meanwhile. The fences checked before the read hold again here, so a late
 		// evaluation never overwrites the newer judgment.
-		if (prepared.epoch < (own.laneAttempt.get(prepared.lane) ?? 0)) return;
-		if (!this.#declaredInputsCurrent(own, prepared, satisfied)) {
+		const current = prepared.results.filter(result => prepared.epoch >= (own.resultEpoch.get(result.id) ?? 0));
+		if (current.length === 0) return;
+		const applying = current.length === prepared.results.length ? prepared : { ...prepared, results: current };
+		if (!this.#declaredInputsCurrent(own, applying, satisfied)) {
 			if (own.settled.get(prepared.lane) === settled) own.settled.delete(prepared.lane);
-			this.#applySupersededAttempt(own, prepared, settled.attemptId);
+			this.#applySupersededAttempt(own, applying, settled.attemptId);
 			return;
 		}
-		if (this.#staleInputs(own, prepared, satisfied)) {
+		if (this.#staleInputs(own, applying, satisfied)) {
 			if (own.settled.get(prepared.lane) === settled) own.settled.delete(prepared.lane);
-			this.#applyStaleInput(own, prepared, settled.attemptId);
+			this.#applyStaleInput(own, applying, settled.attemptId);
 			return;
 		}
+		const kept = new Set(current.map(result => result.id));
 		if (!evaluation.ok) {
 			const rows = own.record.results ?? [];
 			for (const result of judgeable) {
+				if (!kept.has(result.id)) continue;
 				const row = rows.find(candidate => candidate.id === result.id);
 				if (row === undefined) continue;
 				const identity = resultContractIdentity(result);
@@ -4026,7 +4055,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				row.attemptId = settled.attemptId;
 				row.identity = identity;
 				row.origin = "attempt";
-				this.#bindConsumed(row, prepared);
+				this.#bindConsumed(row, applying);
 				delete row.remedy;
 				delete row.retryRoute;
 				delete row.unblock;
@@ -4035,14 +4064,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				delete row.proof;
 				delete row.restoredFrom;
 			}
-			if (integrationChanges.length > 0) this.#applyIntegrationChanges(own, prepared, settled.attemptId, integrationChanges);
+			if (integrationChanges.length > 0) this.#applyIntegrationChanges(own, applying, settled.attemptId, integrationChanges);
 			this.#invalidateConsumers(own);
 			return;
 		}
-		const items = integrationChanges.length === 0
+		const items = (integrationChanges.length === 0
 			? isolatedChangeItems(evaluation.report.results, prepared.isolated === true)
-			: evaluation.report.results;
-		this.#applyEvaluated(own, prepared, settled.attemptId, items, deferred);
+			: evaluation.report.results).filter(item => kept.has(item.id));
+		this.#applyEvaluated(own, applying, settled.attemptId, items, deferred);
 		for (const item of items) {
 			const row = own.record.results?.find(candidate => candidate.id === item.id);
 			if (row?.attemptId !== settled.attemptId) continue;
@@ -4052,9 +4081,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			if (proof !== undefined) row.proof = proof;
 			else delete row.proof;
 			delete row.restoredFrom;
+			// The check that first established this content: a later attempt on another result must not take it over.
+			if (row.state === "accepted" || row.state === "reviewable") {
+				row.observedAfter = { kind: "attempt", dispatchId: prepared.dispatch, agentId: settled.spawnKey };
+			}
 			if (item.kind === "answer") this.#noteAnswerSubject(own, row, item, settled);
 		}
-		if (integrationChanges.length > 0) this.#applyIntegrationChanges(own, prepared, settled.attemptId, integrationChanges);
+		if (integrationChanges.length > 0) this.#applyIntegrationChanges(own, applying, settled.attemptId, integrationChanges);
 	}
 
 	/**
