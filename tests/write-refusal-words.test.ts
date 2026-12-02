@@ -6,7 +6,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { lanePolicy, type LanePolicy, shellReader, WHY_AUTO_WRITER, WHY_EXEC_WRITER, WHY_SHELL_REVIEWER } from "../src/policy/capability.ts";
-import { batchWriteNeed, RunLanes, WRITE_ORDER_CHECK } from "../src/runtime/lanes.ts";
+import { batchWriteNeed, ledgerNotice, RunLanes, WRITE_ORDER_CHECK } from "../src/runtime/lanes.ts";
 import type { PlanLane, RunPlan } from "../src/types.ts";
 import { teamOf } from "./fixtures.ts";
 
@@ -172,6 +172,76 @@ describe("grammar around an inserted lane name", () => {
 			expect(batch.reason).not.toMatch(/이\(가\)|은\(는\)|을\(를\)|과\(와\)/u);
 		});
 	}
+});
+
+describe("a live shared write the tree observation must not read past", () => {
+	const plan = directorPlan();
+	const T0 = 1_000;
+
+	test("an empty table conflicts with nothing", () => {
+		const work = new RunLanes("run-hc-none");
+		expect(work.hasConflictingLiveWrite(["src/a.ts"])).toBe(false);
+		expect(work.hasConflictingLiveWrite(undefined)).toBe(false);
+	});
+
+	test("a host that cannot show its background jobs conflicts: a running command may be writing", () => {
+		const work = new RunLanes("run-hc-blind", () => undefined);
+		expect(work.hasConflictingLiveWrite(["src/a.ts"])).toBe(true);
+		expect(work.hasConflictingLiveWrite([])).toBe(true);
+		expect(work.hasConflictingLiveWrite(undefined)).toBe(true);
+	});
+
+	test("the director's own path edit is no exception: it conflicts with its paths and with an unbounded target", () => {
+		const work = new RunLanes("run-hc-director");
+		expect(work.commitWriter({ kind: "director-path", callId: "e1", paths: ["src/a.ts"], live: () => ({ ok: true }), now: T0 })).toEqual({ ok: true });
+		expect(work.hasConflictingLiveWrite(["src/a.ts"])).toBe(true);
+		expect(work.hasConflictingLiveWrite(["src/a.ts/generated.ts"])).toBe(true);
+		expect(work.hasConflictingLiveWrite(["src/b.ts"])).toBe(false);
+		// The observation could not bound its target: any live shared write can touch it.
+		expect(work.hasConflictingLiveWrite(undefined)).toBe(true);
+		expect(work.hasConflictingLiveWrite([])).toBe(false);
+	});
+
+	test("a released edit holds nothing", () => {
+		const work = new RunLanes("run-hc-release");
+		expect(work.commitWriter({ kind: "director-path", callId: "e2", paths: ["src/a.ts"], live: () => ({ ok: true }), now: T0 })).toEqual({ ok: true });
+		work.releaseDirectorCalls(["e2"]);
+		expect(work.hasConflictingLiveWrite(["src/a.ts"])).toBe(false);
+	});
+
+	test("a placed writer that cannot bound its scope conflicts with any path; a path writer only with its own", () => {
+		const unknown = new RunLanes("run-hc-unknown");
+		expect(unknown.place(call(BODY), plan, team, { policies: policiesOf(plan, BASH_TOOLS, false) }).ok).toBe(true);
+		expect(unknown.hasConflictingLiveWrite(["anywhere/at/all.ts"])).toBe(true);
+
+		const bounded = new RunLanes("run-hc-paths");
+		expect(bounded.place(call(HEAD), plan, team, { policies: policiesOf(plan, PATH_TOOLS, false) }).ok).toBe(true);
+		expect(bounded.hasConflictingLiveWrite([`${DIR("gemma4-head-qat")}/index.ts`])).toBe(true);
+		expect(bounded.hasConflictingLiveWrite([DIR("gemma4-body-qat")])).toBe(false);
+	});
+});
+
+describe("the ledger notice after a delivery", () => {
+	test("an unmet result continues the same lane instead of spawning a new worker", () => {
+		const text = ledgerNotice({ lane: HEAD, open: [{ id: "head", kind: "change", state: "unmet", reason: "검사가 실패했습니다." }], startable: [] });
+		expect(text).toContain(`'${HEAD}' 레인의 결과를 수용하지 않았습니다`);
+		expect(text).toContain(`write agent://${HEAD}`);
+		expect(text).toContain("새 워커를 띄우지 말고");
+	});
+
+	test("a reviewable result is not told to continue: a review, not a new instruction, changes it", () => {
+		const text = ledgerNotice({ lane: HEAD, open: [{ id: "head", kind: "change", state: "reviewable" }], startable: [] });
+		expect(text).toBeDefined();
+		expect(text).not.toContain("write agent://");
+	});
+
+	test("an accepted delivery with nothing waiting says nothing", () => {
+		expect(ledgerNotice({ lane: HEAD, open: [], startable: [] })).toBeUndefined();
+	});
+
+	test("the wait check says a silent host job is not an end", () => {
+		expect(WRITE_ORDER_CHECK).toContain("응답이 아직 없어도 호스트에서 실행 중이면 종료된 것이 아닙니다.");
+	});
 });
 
 describe("an isolated lane while omp isolation is off (14:22:17)", () => {

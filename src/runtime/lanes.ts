@@ -766,6 +766,10 @@ export function ledgerNotice(input: { lane: string; open: readonly LedgerNoticeR
 		});
 		const more = input.open.length > NOTICE_ROWS ? ` 외 ${input.open.length - NOTICE_ROWS}건` : "";
 		parts.push(`'${input.lane}' 레인의 결과를 수용하지 않았습니다: ${shown.join(", ")}${more}.`);
+		// An unmet result does not change by waiting: the same worker continues it, so the lane's own name is the handle.
+		if (input.open.some(row => row.state === "unmet")) {
+			parts.push(`새 워커를 띄우지 말고 write agent://${input.lane}으로 보완 지시를 보내 이어 가세요.`);
+		}
 		if (input.open.some(row => row.kind === "answer" && row.state === "unmet")) parts.push(ANSWER_CITATION_FORM);
 	}
 	if (input.startable.length > 0) {
@@ -1072,7 +1076,7 @@ function publicAuthority(scope: WriteScope): WriteAuthority {
 }
 
 /** What a refused write order tells the director to check before it sends the same call again. */
-export const WRITE_ORDER_CHECK = "끝났는지는 wait 도구나 완료 알림으로 먼저 확인하고, 그 전에 같은 호출을 되풀이하지 마세요.";
+export const WRITE_ORDER_CHECK = "끝났는지는 wait 도구나 완료 알림으로 먼저 확인하고, 그 전에 같은 호출을 되풀이하지 마세요. 응답이 아직 없어도 호스트에서 실행 중이면 종료된 것이 아닙니다.";
 
 /** Two shared writes collide when their path scopes overlap by directory prefix; an unknown scope can touch anything. */
 function scopesConflict(a: WriteScope, b: WriteScope): boolean {
@@ -2447,6 +2451,24 @@ export class RunLanes {
 		const freed = this.#writerFreed;
 		this.#writerFreed = false;
 		return freed;
+	}
+
+	/**
+	 * Whether a shared write the table still holds could touch `paths`. The tree observation asks this before it reads a
+	 * row from disk and again after that read: a write may land behind the read. Every live reservation counts, the
+	 * director's own path edit (`director-path`) included: a write order says what may still land, so no holder is
+	 * exempt. A reservation with an `unknown` scope can touch anything; a missing path list cannot be bounded either,
+	 * while an empty one names nothing. A host that cannot show its background jobs cannot prove that a director command
+	 * is not writing now, so that answer conflicts as well: skipping the observation is the safe side.
+	 */
+	hasConflictingLiveWrite(paths: readonly string[] | undefined): boolean {
+		if (!this.#syncHost()) return true;
+		if (paths !== undefined && paths.length === 0) return false;
+		const scope: WriteScope = paths === undefined
+			? { kind: "unknown" }
+			: { kind: "paths", paths: [...new Set(paths)].sort() };
+		for (const reservation of this.#writes.values()) if (scopesConflict(scope, reservation.scope)) return true;
+		return false;
 	}
 
 	/**
