@@ -13,8 +13,8 @@ import { resetAgents } from "../src/runtime/agents.ts";
 import { resetLedger } from "../src/runtime/ledger.ts";
 import * as evidence from "../src/runtime/result-evidence.ts";
 import type { AgentEntry, RunPlan, RunResult, StormConfig } from "../src/types.ts";
-import { fakeSession, type FakeSession } from "./fake-session.ts";
-import { agentEntry, teamOf } from "./fixtures.ts";
+import { fakeSession, until, type FakeSession } from "./fake-session.ts";
+import { agentEntry, teamOf, treeOf } from "./fixtures.ts";
 
 const T0 = Date.parse("2026-11-20T09:00:00Z");
 const TEAM: StormConfig = teamOf({ explorer: "a/x", implementer: "a/i", quick: "a/q", reviewer: "a/r" });
@@ -231,5 +231,57 @@ describe("settling one result at a time", () => {
 		expect(h.controller.active()?.dispatches?.find(entry => entry.dispatchId === "d1")).toMatchObject({ state: "unsettled" });
 		await h.controller.settleAttempt(settlement(runId, "write", spawnKey, "d1"));
 		expect(row(h, "ra")).toMatchObject({ state: "accepted", attemptId: `job:d2:${spawnKey}` });
+	});
+});
+
+describe("a deferred check", () => {
+	test("settling a sibling result does not drop the waiting row's re-evaluation", async () => {
+		const agents: AgentEntry[] = [];
+		let tree = treeOf("d0", "f0");
+		const h = fakeSession({
+			root,
+			agents,
+			config: { ...TEAM, requiredChecks: [{ name: "unit", argv: ["/bin/sh", "-c", "echo x >> check-count"] }] },
+			tree: () => ({ base: "base-0", state: tree }),
+		});
+		const laned = planFor(
+			[{
+				name: "write",
+				kind: "code",
+				role: "implementer",
+				files: ["a.txt", "b.txt"],
+				results: [
+					{ id: "ra", kind: "change", criterion: "a.txt holds A", path: "a.txt", contains: "A", check: "unit" },
+					{ id: "rb", kind: "change", criterion: "b.txt holds B", path: "b.txt", contains: "B" },
+				],
+			}],
+			{ implementer: 1 },
+		);
+		const started = await h.controller.startWithPlan(h.ctx, { task: "write both" }, laned);
+		if (!started.ok) throw new Error(started.reason);
+		const runId = started.runId;
+		const spawnKey = await admit(h, laned, agents, "write");
+		const prepare = (dispatch: string, targetResults: string[]) =>
+			h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch, followUp: true, artifactMode: "shared", startedAt: T0, targetResults });
+		expect(await prepare("d1", ["ra"])).toEqual({ ok: true });
+		await writeFile(path.join(root, "a.txt"), "A\n");
+		await h.controller.settleAttempt(settlement(runId, "write", spawnKey, "d1"));
+		// No approved check evidence exists yet, so the submission waits on the declared check, not on a new attempt.
+		expect(row(h, "ra")).toMatchObject({ state: "reviewable" });
+		expect(row(h, "ra")?.reason).toContain("필수 검사");
+
+		// A newer attempt of the same lane names only the sibling result: the waiting settlement stays current.
+		expect(await prepare("d2", ["rb"])).toEqual({ ok: true });
+		await writeFile(path.join(root, "b.txt"), "B\n");
+		await h.controller.settleAttempt(settlement(runId, "write", spawnKey, "d2"));
+		expect(row(h, "rb")).toMatchObject({ state: "accepted" });
+
+		// The tree moved in the round: the required check runs and the waiting row is judged on its evidence.
+		tree = treeOf("d1", "f0");
+		await h.turn();
+		h.timers.fire();
+		await until(() => row(h, "ra")?.state === "accepted");
+		expect(row(h, "ra")).toMatchObject({ state: "accepted", attemptId: `job:d1:${spawnKey}` });
+		await h.controller.finish("shutdown");
 	});
 });

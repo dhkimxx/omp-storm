@@ -602,7 +602,7 @@ type AdjustAdmission<Ready extends object> =
 	| { status: "already"; text: string }
 	| ({ status: "ready" } & Ready);
 
-/** The last settled attempt of a lane, kept bounded for a later re-evaluation whose check evidence was not ready yet. */
+/** One dispatch's last settled attempt, kept for a later re-evaluation whose check evidence was not ready yet. */
 interface SettledAttempt {
 	prepared: PreparedAttempt;
 	attemptId: string;
@@ -1116,12 +1116,12 @@ interface OwnRun {
 	adjustNotes?: string[];
 	/** Latest prepared attempt epoch per lane, so a late success/failure cannot overwrite newer evidence. */
 	laneAttempt: Map<string, number>;
-	/** The latest settled attempt per lane, for a bounded re-evaluation once approved check evidence exists. */
+	/** Settled attempts by dispatch id, so a newer sibling-result attempt never overwrites a lane's deferred one. */
 	settled: Map<string, SettledAttempt>;
 	/**
-	 * The highest attempt epoch of each lane that settled in any outcome. `settled` keeps only the last success, so a
-	 * newer attempt that failed, was cancelled or went stale is visible here alone; the lane's fence never drops
-	 * below it, or the older success's evidence would count as current again.
+	 * The highest attempt epoch of each lane that settled in any outcome. `settled` keeps only the last success per
+	 * dispatch, so a newer attempt that failed, was cancelled or went stale is visible here alone; the lane's fence
+	 * never drops below it, or the older success's evidence would count as current again.
 	 */
 	settledEpoch: Map<string, number>;
 	/**
@@ -2775,7 +2775,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				citations: [...input.citations],
 				...(artifact === undefined ? {} : { artifact }),
 			};
-			own.settled.set(prepared.lane, settled);
+			own.settled.set(prepared.dispatch, settled);
 			await this.#evaluateAttempt(own, settled);
 			this.#scheduleFlush(own);
 		} finally {
@@ -2817,7 +2817,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const rows = own.record.results ?? [];
 		return plan.lanes.filter(candidate => {
 			if (this.#hasKeptLaneResults(own, candidate) || own.lanes.agentForLane(candidate.name) !== undefined) return false;
-			if ([...own.attempts.values()].some(prepared => prepared.lane === candidate.name) || own.settled.has(candidate.name)) return false;
+			if ([...own.attempts.values()].some(prepared => prepared.lane === candidate.name) ||
+				[...own.settled.values()].some(settled => settled.prepared.lane === candidate.name)) return false;
 			if (candidate.job !== undefined && own.record.jobs?.some(job => job.lane === candidate.name)) return false;
 			const results = candidate.results ?? [];
 			return results.length === 0 || results.some(result => rows.find(row => row.id === result.id)?.state !== "accepted");
@@ -4031,12 +4032,12 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (current.length === 0) return;
 		const applying = current.length === prepared.results.length ? prepared : { ...prepared, results: current };
 		if (!this.#declaredInputsCurrent(own, applying, satisfied)) {
-			if (own.settled.get(prepared.lane) === settled) own.settled.delete(prepared.lane);
+			if (own.settled.get(prepared.dispatch) === settled) own.settled.delete(prepared.dispatch);
 			this.#applySupersededAttempt(own, applying, settled.attemptId);
 			return;
 		}
 		if (this.#staleInputs(own, applying, satisfied)) {
-			if (own.settled.get(prepared.lane) === settled) own.settled.delete(prepared.lane);
+			if (own.settled.get(prepared.dispatch) === settled) own.settled.delete(prepared.dispatch);
 			this.#applyStaleInput(own, applying, settled.attemptId);
 			return;
 		}
@@ -4124,30 +4125,32 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/**
-	 * Whether a settled lane is still waiting for approved check evidence it declared. This is synchronous, so only row
-	 * state answers a strengthened level; a level made `integrated` stays unconfirmed here and fails closed.
+	 * Whether any settled dispatch is still waiting for approved check evidence it declared. This is synchronous, so
+	 * only row state answers a strengthened level; a level made `integrated` stays unconfirmed here and fails closed.
 	 */
 	#hasDeferredCheck(own: OwnRun): boolean {
 		const satisfied = ledgerInputSatisfaction(own.record.results, () => false);
 		return [...own.settled.values()].some(
 			settled =>
 				settled.checkDeferred === true &&
-				settled.prepared.epoch >= (own.laneAttempt.get(settled.prepared.lane) ?? 0) &&
+				settled.prepared.results.some(result => settled.prepared.epoch >= (own.resultEpoch.get(result.id) ?? 0)) &&
 				!this.#staleInputs(own, settled.prepared, satisfied),
 		);
 	}
 
-	/** Re-runs a check-bearing lane once the approved check report for the current tree exists. */
+	/** Re-runs a check-bearing dispatch once the approved check report for the current tree exists. */
 	async #refreshCheckedResults(own: OwnRun): Promise<void> {
-		for (const [lane, settled] of [...own.settled]) {
+		for (const [dispatch, settled] of [...own.settled]) {
 			if (settled.checkDeferred !== true) continue;
 			const satisfied = await this.#settledInputSatisfaction(own, settled.prepared);
 			if (this.#own !== own) return;
-			if (own.settled.get(lane) !== settled) continue;
-			// A newer attempt or a changed producer makes this settlement's evidence unusable; re-evaluating it would
-			// revive a result the run already reopened, and keeping it would ask for checks nobody can use.
-			if (settled.prepared.epoch < (own.laneAttempt.get(settled.prepared.lane) ?? 0) || this.#staleInputs(own, settled.prepared, satisfied)) {
-				own.settled.delete(lane);
+			if (own.settled.get(dispatch) !== settled) continue;
+			// A newer attempt of every result it named, or a changed producer, makes this settlement's evidence
+			// unusable; re-evaluating it would revive a result the run already reopened, and keeping it would ask for
+			// checks nobody can use. A newer attempt that named only a sibling result leaves this dispatch current.
+			const current = settled.prepared.results.some(result => settled.prepared.epoch >= (own.resultEpoch.get(result.id) ?? 0));
+			if (!current || this.#staleInputs(own, settled.prepared, satisfied)) {
+				own.settled.delete(dispatch);
 				continue;
 			}
 			const rows = own.record.results ?? [];
@@ -7251,7 +7254,12 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const lane = own.record.plan?.lanes.find(candidate => candidate.name === subject.lane);
 		if (lane === undefined) return true;
 		if (subject.results.length === 0) return own.integration?.laneEpoch.get(subject.lane) !== subject.epoch;
-		const newest = Math.max(own.laneAttempt.get(subject.lane) ?? 0, own.settledEpoch.get(subject.lane) ?? 0);
+		// A newer attempt of any result this admission froze makes it stale; an attempt that named only a sibling
+		// result of the same lane does not.
+		let newest = 0;
+		for (const frozen of subject.results) {
+			newest = Math.max(newest, own.resultEpoch.get(frozen.id) ?? 0, own.settledResultEpoch.get(frozen.id) ?? 0);
+		}
 		if (newest > subject.epoch) return true;
 		for (const frozen of subject.results) {
 			const current = this.#plannedResult(own, frozen.id);
@@ -7984,10 +7992,16 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			integratedChange,
 			signal: window.signal,
 		});
-		if (this.#own !== own || own.settled.get(prepared.lane) !== settled ||
-			prepared.epoch < (own.laneAttempt.get(prepared.lane) ?? 0)) return;
+		if (this.#own !== own || own.settled.get(prepared.dispatch) !== settled) return;
+		// Every change the admission froze is fenced on its own result epoch; a newer attempt that named only a
+		// sibling result leaves the others current.
+		const current = changes.filter(result => prepared.epoch >= (own.resultEpoch.get(result.id) ?? 0));
+		if (current.length === 0) return;
+		const kept = new Set(current.map(result => result.id));
+		const applying = current.length === changes.length ? prepared : { ...prepared, results: current };
 		if (!evaluation.ok) {
 			for (const result of changes) {
+				if (!kept.has(result.id)) continue;
 				const row = own.record.results?.find(candidate => candidate.id === result.id);
 				if (row === undefined || row.attemptId !== settled.attemptId) continue;
 				row.state = "unmet";
@@ -8004,9 +8018,10 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#scheduleFlush(own);
 			return;
 		}
-		this.#bindConsumedForRows(own, prepared, settled.attemptId);
-		this.#applyEvaluated(own, prepared, settled.attemptId, evaluation.report.results, deferred);
+		this.#bindConsumedForRows(own, applying, settled.attemptId);
+		this.#applyEvaluated(own, applying, settled.attemptId, evaluation.report.results.filter(item => kept.has(item.id)), deferred);
 		for (const item of evaluation.report.results) {
+			if (!kept.has(item.id)) continue;
 			const row = own.record.results?.find(candidate => candidate.id === item.id);
 			if (row === undefined || row.attemptId !== settled.attemptId) continue;
 			if (row.state === "accepted" || row.state === "reviewable") {
@@ -8039,7 +8054,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			witnesses,
 			evaluatedAt: this.deps.now(),
 		};
-		settled.checkDeferred = deferred.size > 0;
+		settled.checkDeferred = [...deferred].some(id => kept.has(id));
 		this.#scheduleFlush(own);
 	}
 
@@ -8077,9 +8092,10 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			}
 			return;
 		}
-		const settled = own.settled.get(subject.lane);
+		const settled = own.settled.get(admitted.admission.key.dispatch);
 		if (settled === undefined || settled.prepared.epoch !== subject.epoch ||
 			(admitted.boundAttemptId !== undefined && admitted.boundAttemptId !== settled.attemptId)) return;
+		if (!settled.prepared.results.some(result => settled.prepared.epoch >= (own.resultEpoch.get(result.id) ?? 0))) return;
 		const witnesses = new Map<string, AttemptWriteWitness>();
 		for (const result of subject.results) {
 			if (result.kind !== "change") continue;
