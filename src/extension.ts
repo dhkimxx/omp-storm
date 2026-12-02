@@ -2731,6 +2731,11 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 						});
 						if (!admission.ok) return ledgerBlock(admission.reason, current, now);
 						if (admission.lane !== undefined) record.lane = admission.lane;
+						// What this worker was bound to by its item's own name: a lane name binds every in-scope result
+						// (an attempt), a result id binds exactly one, and no naming leaves it an activity. The fields
+						// are the follow-up address's inheritance source in this process, so they are stored as named.
+						if (admission.targetResults !== undefined) record.targetResults = [...admission.targetResults];
+						record.dispatchKind = admission.targetResults !== undefined && admission.targetResults.length > 0 ? "attempt" : "activity";
 						admittedPolicy = admission.policy;
 						admittedHold = admission.hold;
 						// A1-3: the host's isolation facts are read after the section, before the admission is stored.
@@ -2894,6 +2899,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 					const startedAt = Date.now();
 					if (lane !== undefined) {
 						const baseline = await attempts.admitSpawn({ runId: key.runId, parentId: ctx.agent.id, spawnKey, lane, artifactMode: "isolated",
+							...(record.targetResults === undefined ? {} : { targetResults: record.targetResults }),
 							startedAt, native: { dispatch: key.dispatch, toolCallId: item.toolCallId } });
 						if (!baseline.ok) return ledgerBlock(baseline.reason, current, Date.now());
 					}
@@ -2958,6 +2964,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 						parentId: ctx.agent.id,
 						spawnKey,
 						lane: laneRow,
+						...(record.targetResults === undefined ? {} : { targetResults: record.targetResults }),
 						artifactMode,
 						startedAt: Date.now(),
 					});
@@ -4509,11 +4516,12 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 					...placementFacts,
 					// Each item's own lane's result contract: what Storm will judge, and how. An unplanned isolated item has
 					// no lane contract but is on the main road (D10), so it still reads its placement and its limits.
-					decorate: ({ lane, isolated }: { lane: PlanLane | undefined; isolated: boolean }): string | undefined => {
+					decorate: ({ lane, targetResults, isolated }: { lane: PlanLane | undefined; targetResults?: readonly string[]; isolated: boolean }): string | undefined => {
 						if (lane === undefined) {
 							return isolated ? `배치: ${CHECKOUT_PLACEMENT_SHORT}. 시점: 만들어진 시점의 사본이고 사용자 미커밋 변경도 포함합니다.` : undefined;
 						}
-						const contract = laneContract(lane, { isolated });
+						// Only the results this item named are judged by it; a lane name keeps the whole lane.
+						const contract = laneContract(lane, { isolated, ...(targetResults === undefined ? {} : { targetResults }) });
 						if (contract === undefined) return undefined;
 						contractDigests.placed.set(`${runId}\0${lane.name}`, contract.digest);
 						return contract.text;
