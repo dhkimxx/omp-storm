@@ -43,26 +43,41 @@ interface LaneSpec {
 	resultId?: string;
 	path?: string;
 	contains?: string;
+	/** Several results of one isolated lane, instead of the single `resultId`. */
+	results?: readonly { readonly id: string; readonly path: string; readonly contains?: string }[];
 }
 
 function planFor(lanes: readonly LaneSpec[]): RunPlan {
+	const declared = (lane: LaneSpec): NonNullable<RunPlan["lanes"][number]["results"]> => {
+		if (lane.results !== undefined) {
+			return lane.results.map(result => ({
+				id: result.id,
+				kind: "change" as const,
+				criterion: `${result.path} contains the requested text`,
+				path: result.path,
+				...(result.contains === undefined ? {} : { contains: result.contains }),
+			}));
+		}
+		return lane.resultId === undefined ? [] : [{
+			id: lane.resultId,
+			kind: "change" as const,
+			criterion: `${lane.path ?? lane.files[0] ?? "file"} contains the requested text`,
+			path: lane.path ?? lane.files[0] ?? "file",
+			...(lane.contains === undefined ? {} : { contains: lane.contains }),
+		}];
+	};
 	return {
-		lanes: lanes.map(lane => ({
-			name: lane.name,
-			kind: "code",
-			role: "implementer",
-			isolationReason: "integration test",
-			files: [...lane.files],
-			...(lane.resultId === undefined ? {} : {
-				results: [{
-					id: lane.resultId,
-					kind: "change" as const,
-					criterion: `${lane.path ?? lane.files[0] ?? "file"} contains the requested text`,
-					path: lane.path ?? lane.files[0] ?? "file",
-					...(lane.contains === undefined ? {} : { contains: lane.contains }),
-				}],
-			}),
-		})),
+		lanes: lanes.map(lane => {
+			const results = declared(lane);
+			return {
+				name: lane.name,
+				kind: "code",
+				role: "implementer",
+				isolationReason: "integration test",
+				files: [...lane.files],
+				...(results.length === 0 ? {} : { results }),
+			};
+		}),
 		workers: { implementer: Math.max(1, lanes.length) },
 		submittedAt: "2026-11-28T09:00:00.000Z",
 	};
@@ -201,7 +216,15 @@ function targetOf(h: FakeSession, identity: SpaceIdentity) {
 
 async function admit(
 	run: Harness,
-	options: { dispatch: string; lane: string; handle: string; ordinal: number; path?: string; prepare?: boolean },
+	options: {
+		dispatch: string;
+		lane: string;
+		handle: string;
+		ordinal: number;
+		path?: string;
+		prepare?: boolean;
+		targetResults?: readonly string[];
+	},
 ): Promise<FrozenIntegrationAdmission> {
 	const { h } = run;
 	const runId = h.controller.active()!.runId;
@@ -217,6 +240,7 @@ async function admit(
 			followUp: false,
 			artifactMode: "isolated",
 			startedAt: Date.now(),
+			...(options.targetResults === undefined ? {} : { targetResults: options.targetResults }),
 		});
 		if (!prepared.ok) throw new Error(prepared.reason);
 	}
@@ -568,6 +592,35 @@ describe("integration controller", () => {
 		expect(ordered.selection.chosen).toEqual([fresh2.candidateId, first.candidateId]);
 		expect(ordered.selection.ordered).toEqual([first.candidateId, fresh2.candidateId]);
 		expect(run.applied.slice(1).map(candidate => candidate.candidateId)).toEqual([first.candidateId, fresh2.candidateId]);
+	});
+
+	test("a newer attempt on a sibling result does not make a sealed candidate stale", async () => {
+		const run = await harness([{
+			name: "iso",
+			files: ["a.txt", "b.txt"],
+			results: [
+				{ id: "r1", path: "a.txt", contains: "after" },
+				{ id: "r2", path: "b.txt", contains: "after" },
+			],
+		}]);
+		const first = await admit(run, {
+			dispatch: "d1", lane: "iso", handle: "iso", ordinal: 0, path: "a.txt", prepare: true, targetResults: ["r1"],
+		});
+		await settle(run, first, "task:call-d1:iso");
+		await seal(run, first, { path: "a.txt", before: "before\n", after: "after\n", contract: "one" });
+
+		// A newer attempt on the lane names only the sibling result: the frozen subject's own result is still current.
+		const second = await admit(run, {
+			dispatch: "d2", lane: "iso", handle: "iso", ordinal: 1, path: "b.txt", prepare: true, targetResults: ["r2"],
+		});
+		await settle(run, second, "task:call-d2:iso");
+
+		const reply = await run.h.controller.select({ candidateIds: [first.candidateId], live: grant(run.h) });
+		expect(reply.kind).toBe("selection");
+		if (reply.kind !== "selection") throw new Error(reply.problem.reason);
+		expect(reply).toMatchObject({ started: 1, written: 1, skipped: 0, notStarted: 0 });
+		expect(run.applied.map(candidate => candidate.candidateId)).toEqual([first.candidateId]);
+		await run.h.controller.finish("shutdown");
 	});
 
 	test("a receipt whose changed path is outside the result scope never credits the change", async () => {

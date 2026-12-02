@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
-import type { Exec } from "../types.ts";
+import type { Exec, ExecResult } from "../types.ts";
 
 /**
  * The working tree against a commit: `diff` hashes changes to and deletions of files the commit has, `files` every
@@ -44,17 +44,31 @@ const PROJECT_ONLY = [".", ":(exclude,glob)**/.omp/**"];
 
 const hash = (data: string | Uint8Array): string => createHash("sha256").update(data).digest("hex").slice(0, 16);
 
-async function read(exec: Exec, root: string, args: string[], deadline: number): Promise<string | undefined> {
+/**
+ * One read-only git call with the arguments every Storm tree read shares: `diff.autoRefreshIndex=false` keeps a plain
+ * `git diff` from rewriting `.git/index` and taking its lock, and `-C root` binds the directory. Non-zero exit codes
+ * are returned (a caller may need `diff --quiet`'s 0/1); a timeout, a kill or a throw is `undefined`.
+ */
+export async function gitRead(
+	exec: Exec,
+	root: string,
+	args: string[],
+	deadline: number,
+): Promise<ExecResult | undefined> {
 	const remaining = deadline - Date.now();
 	if (remaining <= 0) return undefined;
 	try {
-		// `diff.autoRefreshIndex=false`: a plain `git diff` rewrites `.git/index` and takes its lock; Storm only reads.
 		const res = await exec("git", ["-c", "diff.autoRefreshIndex=false", "-C", root, ...args], { timeout: remaining });
-		if (res.code !== 0 || res.killed) return undefined;
-		return res.stdout;
+		if (res.killed) return undefined;
+		return res;
 	} catch {
 		return undefined;
 	}
+}
+
+async function read(exec: Exec, root: string, args: string[], deadline: number): Promise<string | undefined> {
+	const res = await gitRead(exec, root, args, deadline);
+	return res === undefined || res.code !== 0 ? undefined : res.stdout;
 }
 
 /** NUL-separated paths from a `-z` listing. */

@@ -973,10 +973,21 @@ export function buildRoundMessage(input: {
 	stalled?: number;
 	/** Reviewable answers whose packets Storm hands to reviewer turns this round; absent or none adds nothing. */
 	answerReviews?: AnswerReviewLoad | undefined;
+	/**
+	 * §7.2: the current tree (a director edit) leaves every declared result reviewable, so a worker rerun buys nothing
+	 * and an approved reviewer is the next step.
+	 */
+	directorReview?: true;
+	/** §7.2: result ids newly observed in the current tree outside any attempt, one bounded line each. */
+	treeObserved?: readonly string[];
 }): string {
 	const why = input.gate.unread ? "The work tree could not be read, so Storm cannot bind a verdict to it." : CAUSE[input.gate.cause];
 	const details: string[] = [];
 	if (input.gate.cause === "coverage" && input.gate.evidence !== undefined) details.push(CHECK_PROBLEM[input.gate.evidence]);
+	for (const id of (input.treeObserved ?? []).slice(0, 3)) {
+		const safe = detail(id, 48);
+		if (safe !== undefined && safe === id) details.push(`Result \`${safe}\` changed in the current tree (observed outside any attempt; author unknown).`);
+	}
 	// The detail bound is above the plan's lane-name bound: a valid name is named whole, a stored oversized one is cut.
 	const unfinished = input.gate.cause === "lanes" ? detail(input.gate.lane) : undefined;
 	if (unfinished !== undefined) details.push(`Unfinished lane: \`${unfinished}\`.`);
@@ -991,6 +1002,9 @@ export function buildRoundMessage(input: {
 	const batched = load !== undefined && load.answers > 0 && load.batches > 0 ? answerBatchInstruction(load, input.reviewer) : undefined;
 	if (batched !== undefined && answerReviewGate(input.gate)) lines.push(batched);
 	else lines.push(roundInstruction(input.gate, input.reviewer), ...(batched === undefined ? [] : [batched]));
+	if (input.directorReview === true) {
+		lines.push("Every declared result is reviewable in the current tree (from the director's own edit). No implementation worker rerun is needed; have an approved reviewer verify the current tree.");
+	}
 	lines.push(input.gate.cause === "results" ? ROUND_RESULTS_CHECK : ROUND_STOP_CHECK);
 	if ((input.stalled ?? 0) > 0) lines.push(ROUND_STALLED);
 	if (capped && input.round === input.maxRounds) lines.push("This is the last round.");

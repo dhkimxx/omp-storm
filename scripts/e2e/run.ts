@@ -425,13 +425,13 @@ async function main(): Promise<void> {
 			// it follows the implementer's end, and the second implementer follows the reviewer's. Each wait is
 			// repeated because omp's wait may return on the first of two children; a second one with nothing left to
 			// wait for returns at once.
-			{ task: ["storm-implementer", "storm-explorer"], as: "W", say: READ_AND_CLAIM },
+			{ task: ["storm-implementer", "storm-explorer"], names: ["impl", "scope"], say: READ_AND_CLAIM },
 			{ wait: true },
 			{ wait: true },
-			{ task: ["storm-reviewer"], as: "Rev", say: READ_AND_CLAIM },
+			{ task: ["storm-reviewer"], names: ["review"], say: READ_AND_CLAIM },
 			{ wait: true },
 			{ wait: true },
-			{ task: ["task"], as: "Task", say: READ_AND_CLAIM },
+			{ task: ["task"], names: ["impl"], say: READ_AND_CLAIM },
 		];
 		const request = `E2E-ROUTE ${JSON.stringify({ action: "run" })} E2E-STEPS ${JSON.stringify(steps)}`;
 		let frames: Frame[] = [];
@@ -540,7 +540,7 @@ async function main(): Promise<void> {
 		);
 
 		const stale = await session(cancelAll, async (rpc, files) => ({
-			run: await runOf(rpc, files, runRequest({ action: "run", mode: "loop" }, [plan([{ name: "impl", kind: "code", results: [trackedAnswer("stale-report")] }]), { task: ["storm-implementer"], as: "Impl", say: READ_AND_CLAIM }])),
+			run: await runOf(rpc, files, runRequest({ action: "run", mode: "loop" }, [plan([{ name: "impl", kind: "code", results: [trackedAnswer("stale-report")] }]), { task: ["storm-implementer"], names: ["impl"], say: READ_AND_CLAIM }])),
 			dialogs: rpc.dialogs.length,
 		}));
 		check(
@@ -764,13 +764,13 @@ async function main(): Promise<void> {
 				{ name: "impl", kind: "code", results: [changeResult("team-change", REVIEW_FILE, "storm-child-bash", "each implementer appends its change to the reviewed file")] },
 				{ name: "review", kind: "review" },
 			]),
-			{ task: ["storm-implementer"], as: "Impl", say: `E2E-CHILD-BASH ${REVIEW_FILE}` },
-			{ task: ["storm-reviewer"], as: "Rev", say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
+			{ task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-BASH ${REVIEW_FILE}` },
+			{ task: ["storm-reviewer"], names: ["review"], say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
 			{ bash: change, afterResult: 'id="@storm-reviewer"' },
-			{ task: ["storm-reviewer"], as: "Again", say: "E2E-CHILD-VERDICT correct", after: 'round="3"' },
+			{ task: ["storm-reviewer"], names: ["review"], say: "E2E-CHILD-VERDICT correct", after: 'round="3"' },
 			// An agent changes the file after the re-review's verdict: a team change, not an outside writer's tree.
-			{ task: ["storm-implementer"], as: "Fix", say: `E2E-CHILD-BASH ${REVIEW_FILE}`, afterResult: 'id="@storm-reviewer"' },
-			{ task: ["storm-reviewer"], as: "Final", say: "E2E-CHILD-VERDICT correct", after: 'round="4"' },
+			{ task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-BASH ${REVIEW_FILE}`, afterResult: 'id="@storm-reviewer"' },
+			{ task: ["storm-reviewer"], names: ["review"], say: "E2E-CHILD-VERDICT correct", after: 'round="4"' },
 		];
 		try {
 			await session(cancelAll, async (rpc, files) => {
@@ -820,14 +820,14 @@ async function main(): Promise<void> {
 				{ name: "impl", kind: "code", results: [changeResult("long-change", REVIEW_FILE, "storm-child-bash", "each implementer appends its change to the reviewed file")] },
 				{ name: "review", kind: "review" },
 			]),
-			{ task: ["storm-implementer"], as: "Impl", say: `E2E-CHILD-BASH ${REVIEW_FILE}` },
-			{ task: ["storm-reviewer"], as: "RevA", say: "E2E-CHILD-VERDICT correct", after: 'round="2"' },
-			{ task: ["storm-implementer"], as: "FixA", say: `E2E-CHILD-BASH ${REVIEW_FILE}`, afterResult: 'id="@storm-reviewer"' },
-			{ task: ["storm-reviewer"], as: "RevB", say: "E2E-CHILD-VERDICT correct", after: 'round="3"' },
-			{ task: ["storm-implementer"], as: "FixB", say: `E2E-CHILD-BASH ${REVIEW_FILE}`, afterResult: 'id="@storm-reviewer"' },
-			{ task: ["storm-reviewer"], as: "RevC", say: "E2E-CHILD-VERDICT correct", after: 'round="4"' },
-			{ task: ["storm-implementer"], as: "FixC", say: `E2E-CHILD-BASH ${REVIEW_FILE}`, afterResult: 'id="@storm-reviewer"' },
-			{ task: ["storm-reviewer"], as: "Final", say: "E2E-CHILD-VERDICT correct", after: 'round="5"' },
+			{ task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-BASH ${REVIEW_FILE}` },
+			{ task: ["storm-reviewer"], names: ["review"], say: "E2E-CHILD-VERDICT correct", after: 'round="2"' },
+			{ task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-BASH ${REVIEW_FILE}`, afterResult: 'id="@storm-reviewer"' },
+			{ task: ["storm-reviewer"], names: ["review"], say: "E2E-CHILD-VERDICT correct", after: 'round="3"' },
+			{ task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-BASH ${REVIEW_FILE}`, afterResult: 'id="@storm-reviewer"' },
+			{ task: ["storm-reviewer"], names: ["review"], say: "E2E-CHILD-VERDICT correct", after: 'round="4"' },
+			{ task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-BASH ${REVIEW_FILE}`, afterResult: 'id="@storm-reviewer"' },
+			{ task: ["storm-reviewer"], names: ["review"], say: "E2E-CHILD-VERDICT correct", after: 'round="5"' },
 		];
 		try {
 			await session(cancelAll, async (rpc, files) => {
@@ -1171,7 +1171,7 @@ async function main(): Promise<void> {
 
 			const before = files.runIds();
 			const from = rpc.frames.length;
-			await rpc.prompt(`E2E-TOOL ${JSON.stringify({ action: "run", task: `E2E-STEPS ${JSON.stringify([plan([{ name: "impl", kind: "code", results: [trackedAnswer("tool-run-report")] }]), { task: ["storm-implementer"], as: "Impl", say: READ_AND_CLAIM }])}` })}`);
+			await rpc.prompt(`E2E-TOOL ${JSON.stringify({ action: "run", task: `E2E-STEPS ${JSON.stringify([plan([{ name: "impl", kind: "code", results: [trackedAnswer("tool-run-report")] }]), { task: ["storm-implementer"], names: ["impl"], say: READ_AND_CLAIM }])}` })}`);
 			const run = await files.finishedRun(before);
 			check("run: queued, and started once the turn settled", toolOutcomes(rpc.frames.slice(from))[0]?.outcome === "queued", JSON.stringify(toolOutcomes(rpc.frames.slice(from))));
 			check(
@@ -1576,7 +1576,7 @@ async function main(): Promise<void> {
 				files,
 				startRun([
 					plan([{ name: "scope", kind: "explore", results: [{ id: "scope-small", kind: "answer", criterion: "report notes/small.txt line 5 from source", path: "notes/small.txt", contains: "E2E-SMALL-5" }] }]),
-					{ task: ["storm-explorer"], as: "Reader", say: "E2E-CHILD-READ notes/big.ts,notes/big.txt,notes/small.txt E2E-CHILD-CLAIM E2E-SMALL-5 is line 5 of notes/small.txt (notes/small.txt:5)" },
+					{ task: ["storm-explorer"], names: ["scope"], say: "E2E-CHILD-READ notes/big.ts,notes/big.txt,notes/small.txt E2E-CHILD-CLAIM E2E-SMALL-5 is line 5 of notes/small.txt (notes/small.txt:5)" },
 					{ edit: "director-check.txt", afterResult: 'agent="storm-explorer" status="completed"' },
 					// An address is still not a project file the table can name: refused with its cause (0.28.0 opens plain project paths only).
 					{ edit: "vault://director-check.md" },
@@ -1723,7 +1723,7 @@ async function main(): Promise<void> {
 					files,
 					startRun([
 						plan([{ name: "read", kind: "explore", results: [trackedAnswer("wide-report", "the wide explorer reports the tracked fixture from source")] }]),
-						{ task: ["storm-explorer"], as: "Wide", say: READ_AND_CLAIM },
+						{ task: ["storm-explorer"], names: ["read"], say: READ_AND_CLAIM },
 						// Wait for the wide worker's own first answer before waking it: a follow-up is a new turn.
 						{ followUp: "agent://@read", content: `${marker} ${READ_AND_CLAIM}`, afterResult: 'id="@read"' },
 					]),
@@ -1752,7 +1752,7 @@ async function main(): Promise<void> {
 			// request (Storm's ledger knows it by then), and the child's reply once the director was compacted.
 			const steps: Step[] = [
 				plan([{ name: "ckpt", kind: "code", results: [trackedAnswer("ckpt-report", "the held implementer reports the tracked fixture from source")] }]),
-				{ task: ["storm-implementer"], as: "Ck", say: `E2E-CHILD-HOLD ${READ_AND_CLAIM}` },
+				{ task: ["storm-implementer"], names: ["ckpt"], say: `E2E-CHILD-HOLD ${READ_AND_CLAIM}` },
 				{ awaitChild: true },
 			];
 			// `tight-main` reports 75k of a 100k window: past the 70% mid-run share, with no team or cap change.
@@ -1861,7 +1861,7 @@ async function main(): Promise<void> {
 			cancelAll,
 			async (rpc, files) => {
 				await rpc.turn("hello");
-				const run = await runOf(rpc, files, startRun([plan([{ name: "impl", kind: "code", results: [trackedAnswer("heavy-report")] }]), { task: ["storm-implementer"], as: "Impl", say: READ_AND_CLAIM }]));
+				const run = await runOf(rpc, files, startRun([plan([{ name: "impl", kind: "code", results: [trackedAnswer("heavy-report")] }]), { task: ["storm-implementer"], names: ["impl"], say: READ_AND_CLAIM }]));
 				const compactions = llm.of("compaction").length;
 				check("the run starts without a dialog, after compacting", rpc.dialogs.length === 0 && run.status === "done" && run.endReason === "verified" && compactions > 0, `dialogs=${rpc.dialogs.length} status=${run.status} ${run.endReason} compactions=${compactions}`);
 			},
@@ -1878,7 +1878,7 @@ async function main(): Promise<void> {
 				cancelAll,
 				async (rpc, files) => {
 					await rpc.turn("hello");
-					const run = await runOf(rpc, files, startRun([plan([{ name: "impl", kind: "code", results: [trackedAnswer("wide-main-report")] }]), { task: ["storm-implementer"], as: "Impl", say: READ_AND_CLAIM }]));
+					const run = await runOf(rpc, files, startRun([plan([{ name: "impl", kind: "code", results: [trackedAnswer("wide-main-report")] }]), { task: ["storm-implementer"], names: ["impl"], say: READ_AND_CLAIM }]));
 					const compactions = llm.of("compaction").length;
 					const director = mains(llm.all()).filter(entry => entry.model === "wide-main");
 					check("the director really ran on the 1M-window model", director.length > 0, `mainRequests=${director.length}`);

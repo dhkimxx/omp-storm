@@ -210,3 +210,27 @@ describe("the plan reply keeps to the size it had", () => {
 		expect(full.length - plain.length).toBeLessThan(220);
 	});
 });
+
+describe("a result id that equals another lane's name", () => {
+	/** `scan` is a lane; `work` declares a result also called `scan`. The plan is valid and not refused. */
+	const crossing: PlanInput = {
+		lanes: [
+			writer("scan"),
+			{ name: "work", kind: "code", goal: "deliver work", files: [DIR("work")], results: [{ id: "scan", kind: "change", criterion: "work changes the tree", path: `${DIR("work")}/a.ts` }] },
+		],
+	};
+
+	test("the reply warns once that the lane name wins and never refuses the plan", async () => {
+		const text = await reply(crossing);
+		expect(text).toContain("경고:");
+		expect(text).toContain('결과 id "scan"');
+		expect(text).toContain('레인 "work"');
+		expect(text).toContain('다른 레인 "scan"');
+		expect(text).toContain("레인 이름(그 레인 전체)으로 해석됩니다");
+		expect(text).toContain("거절하지 않습니다");
+	});
+
+	test("a plan without such a collision carries no such warning", async () => {
+		expect(await reply(plan2)).not.toContain("다른 레인");
+	});
+});

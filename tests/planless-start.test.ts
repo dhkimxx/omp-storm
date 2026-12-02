@@ -14,11 +14,12 @@ import { resetCloseoutChoices } from "../src/runtime/closeout.ts";
 import { type PlanlessStart, RunController, noteRunSpawn } from "../src/runtime/controller.ts";
 import { activeLedgerRun, recordCost, resetLedger } from "../src/runtime/ledger.ts";
 import { PLANLESS_DEADLINE, PLANLESS_SAME_TURN } from "../src/runtime/planless.ts";
-import { readRun, runIds } from "../src/runtime/run.ts";
+import { readRun, runIds, writeRun } from "../src/runtime/run.ts";
+import { resultContractIdentity } from "../src/runtime/result-evidence.ts";
 import { stopWords } from "../src/runtime/rounds.ts";
 import { unplannedNotice } from "../src/runtime/unplanned.ts";
 import type { RunPlan, RunSpec, StormConfig } from "../src/types.ts";
-import { FIXTURE_SESSION_ID, approvedState, spawnRecord } from "./fixtures.ts";
+import { FIXTURE_SESSION_ID, approvedState, spawnRecord, treeOf } from "./fixtures.ts";
 import { SESSION_TEAM, fakeSession, type SessionOptions } from "./fake-session.ts";
 import { scriptedUi } from "./support.ts";
 
@@ -182,6 +183,77 @@ describe("the plan-less automatic start (R9)", () => {
 		expect(activeLedgerRun(h.sessionDir)).toBeUndefined();
 		expect(await runIds(h.sessionDir)).toEqual([]);
 		expect(h.sent).toEqual([]);
+	});
+});
+
+describe("the run-start baseline (4.1)", () => {
+	const treeAt = () => ({ base: "base-0", state: treeOf("d0", "f0") });
+
+	test("a plan-less start bounds its baseline git reads by the host's handler deadline", async () => {
+		const calls: Array<number | undefined> = [];
+		const h = session({
+			tree: treeAt,
+			exec: async (_command: string, _args: string[], options?: { timeout?: number }) => {
+				calls.push(options?.timeout);
+				return { stdout: "", stderr: "", code: 0 };
+			},
+		});
+		const turnStartedAt = Date.now() - 1_000;
+		const deadline = turnStartedAt + 2_000;
+		const opened = await h.controller.startPlanless(h.ctx, ask("고쳐 줘"), { turnStartedAt, deadline, lease: "read" });
+		if (!opened.ok) throw new Error(opened.reason);
+		expect(calls.length).toBeGreaterThan(0);
+		for (const timeout of calls) {
+			expect(timeout).toBeGreaterThan(0);
+			expect(timeout!).toBeLessThanOrEqual(2_000);
+		}
+		await h.controller.finish("shutdown");
+	});
+
+	test("a continuation reads its own starting baseline instead of reusing its parent's", async () => {
+		const calls: string[][] = [];
+		const h = session({
+			tree: treeAt,
+			exec: async (_command: string, args: string[]) => {
+				calls.push(args);
+				return { stdout: "", stderr: "", code: 0 };
+			},
+		});
+		await h.start();
+		await h.controller.finish("interrupted");
+		calls.length = 0;
+		const result = await h.controller.continueInTurn(h.ctx, "이어서", Date.now() + 10_000);
+		if (!result.ok) throw new Error(result.reason);
+		expect(calls.some(args => args.includes("ls-files") && args.includes("-t"))).toBe(true);
+		expect((await readRun(h.sessionDir, h.controller.active()!.runId))?.workModel).toBe(2);
+		await h.controller.finish("shutdown");
+	});
+
+	test("a restored tree observation keeps the director-edit gate on the continuation", async () => {
+		const h = session();
+		const first = await h.controller.startWithPlan(h.ctx, ask("probe"), writePlan(true));
+		if (!first.ok) throw new Error(first.reason);
+		await h.controller.finish("interrupted");
+		const stopped = (await readRun(h.sessionDir, first.runId))!;
+		const declared = writePlan(true).lanes[0]!.results![0]!;
+		await writeRun(h.sessionDir, {
+			...stopped,
+			workModel: 2,
+			results: [{
+				id: declared.id,
+				identity: resultContractIdentity(declared),
+				contract: declared,
+				lane: "probe",
+				state: "reviewable",
+				origin: "tree",
+				attemptId: `tree:${first.runId}`,
+				observedAfter: { kind: "director-edit" },
+			}],
+		});
+		const continued = await h.controller.continueInTurn(h.ctx, "이어서", Date.now() + 10_000);
+		if (!continued.ok) throw new Error(continued.reason);
+		expect(h.controller.directorEdited()).toBe(true);
+		await h.controller.finish("shutdown");
 	});
 });
 

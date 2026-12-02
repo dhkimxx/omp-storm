@@ -3,7 +3,7 @@
  * complete mark; removed and orphaned rows stay visible as what they are; workers are counted apart from result rows.
  */
 import { describe, expect, test } from "bun:test";
-import { NO_DECLARED_RESULTS, OUT_OF_PLAN_LABEL, resultFacts, workerCountText } from "../src/runtime/result-facts.ts";
+import { NO_DECLARED_RESULTS, OUT_OF_PLAN_LABEL, changeAttribution, resultFacts, workerCountText } from "../src/runtime/result-facts.ts";
 import type { PlanLane, RunPlan, RunResult, UnplannedDelivery } from "../src/types.ts";
 import { agentEntry, runRecord, spawnRecord } from "./fixtures.ts";
 
@@ -182,5 +182,48 @@ describe("the changed-path count is never invented", () => {
 		expect(resultFacts(run).activity.changed).toBe(1);
 		expect(resultFacts(run, { changedPaths: 7 }).changedPaths).toBe(7);
 		expect(resultFacts(run, { changedPaths: Number.NaN }).changedPaths).toBeUndefined();
+	});
+});
+
+describe("work model fields", () => {
+	test("a v1 record reads the same facts as a work-model record", () => {
+		const plan = planOf(lane("L", [declared("r1")]));
+		const v1 = runRecord({ plan, results: [row("r1", "accepted")] });
+		const v2 = runRecord({
+			plan,
+			workModel: 2,
+			dispatches: [
+				{
+					dispatchId: "d1",
+					kind: "attempt",
+					state: "settled",
+					outcome: "completed",
+					agentId: "Impl",
+					lane: "L",
+					targetResults: ["r1"],
+					startedAt: "2026-11-20T09:00:00.000Z",
+				},
+			],
+			dispatchesOmitted: 0,
+			replacements: 1,
+			results: [row("r1", "accepted")],
+			spawns: [spawnRecord({ spawnKey: "Impl", lane: "L", dispatchKind: "attempt", targetResults: ["r1"] })],
+		});
+		expect(resultFacts(v2).progress).toEqual(resultFacts(v1).progress);
+		expect(resultFacts(v2).rows).toEqual(resultFacts(v1).rows);
+		expect(resultFacts(v2).complete).toBe(true);
+		expect(resultFacts(v2).tone).toBe(resultFacts(v1).tone);
+	});
+
+	test("a tree observation proves no writer: the row is accepted but attributes no worker", () => {
+		const plan = planOf(lane("L", [declared("r1")]));
+		const tree = runRecord({
+			plan,
+			results: [row("r1", "accepted", { origin: "tree", attemptId: "tree:run-1", observedAfter: { kind: "director-edit" } })],
+			agents: [agentEntry({ id: "worker", changes: 2 })],
+		});
+		expect(resultFacts(tree).progress.counts.accepted).toBe(1);
+		expect(resultFacts(tree).complete).toBe(true);
+		expect(changeAttribution(tree)).toEqual({ shared: 0, outside: 0, unknown: 1 });
 	});
 });

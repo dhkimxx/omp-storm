@@ -327,9 +327,13 @@ describe("job lanes are never AI worker targets", () => {
 		const resolved = plannedTaskLanes({ agent: "storm-quick", name: "bench", task: "Run" }, jobPlan, team);
 		expect(resolved.ok).toBe(false);
 		if (!resolved.ok) expect(resolved.reason).toContain("정형 작업");
-		const lane = plannedTaskLanes({ agent: "storm-quick", task: "Work" }, jobPlan, team);
+		const lane = plannedTaskLanes({ agent: "storm-quick", name: "quick-work", task: "Work" }, jobPlan, team);
 		expect(lane.ok).toBe(true);
 		if (lane.ok) expect(lane.lanes[0]?.name).toBe("quick-work");
+		// No role guess: a nameless item is not bound to the role's only worker lane.
+		const nameless = plannedTaskLanes({ agent: "storm-quick", task: "Work" }, jobPlan, team);
+		expect(nameless.ok).toBe(false);
+		if (!nameless.ok) expect(nameless.reason).toContain("name");
 		// R5: a name that matches a job lane is placed as an unplanned worker under a fresh handle, with one note; it
 		// never runs the job and never takes the job lane.
 		const work = new RunLanes(RUN);

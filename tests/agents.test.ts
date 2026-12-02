@@ -545,7 +545,7 @@ describe("worker-homed agents", () => {
 			submittedAt: "2026-01-01T00:00:00Z",
 		};
 		const work = new RunLanes(run.runId);
-		const placed = work.assign({ agent: "storm-quick", task: "Run the experiment" }, plan, team, { host: { enabled: true, apply: false } });
+		const placed = work.assign({ agent: "storm-quick", name: "experiment", task: "Run the experiment" }, plan, team, { host: { enabled: true, apply: false } });
 		if (!placed.ok) throw new Error(placed.reason);
 		const id = String(placed.input.name);
 		expect(bindLedgerChild(run.runId, id, "Main", undefined)).toBe(true);

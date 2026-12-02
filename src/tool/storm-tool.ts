@@ -639,6 +639,24 @@ async function planPreviewReply(host: StormToolHost, cur: Current, plan: RunPlan
 }
 
 /**
+ * §3.2/§11.1: a result id may equal another lane's name; the plan is not refused. The reply says the one deterministic
+ * reading (a task name that matches a lane name is that lane, not the same-named result elsewhere).
+ */
+function crossNameWarnings(plan: RunPlan): string[] {
+	const hits: Array<{ id: string; lane: string; other: string }> = [];
+	for (const lane of plan.lanes) {
+		for (const result of lane.results ?? []) {
+			const other = plan.lanes.find(candidate => candidate.name === result.id && candidate !== lane);
+			if (other !== undefined) hits.push({ id: result.id, lane: lane.name, other: other.name });
+		}
+	}
+	if (hits.length === 0) return [];
+	const first = hits[0]!;
+	const rest = hits.length > 1 ? ` 그 밖에 ${hits.length - 1}건이 있습니다.` : "";
+	return [`결과 id "${first.id}"(레인 "${first.lane}"): 다른 레인 "${first.other}"의 이름과 같습니다. task의 name에 그 이름을 적으면 레인 이름(그 레인 전체)으로 해석됩니다. 거절하지 않습니다.${rest}`];
+}
+
+/**
  * Validates a run plan. Past the approved bounds it is refused before it can reach the config, approval or run; a
  * valid plan goes in force for the active run, and outside a run it is only checked.
  */
@@ -656,13 +674,14 @@ async function submitPlan(host: StormToolHost, raw: PlanRequest | undefined): Pr
 	if (conflict !== undefined) return rejected(`계획을 적용하지 않았습니다. ${conflict}`);
 	if (check.outOfBounds.length) return outOfBoundsReply(config, check.outOfBounds);
 	const plan = check.plan!;
+	const warnings = [...check.warnings, ...crossNameWarnings(plan)];
 	const body = [`레인 ${plan.lanes.length}개:`, ...planLines(plan), `- ${LANE_ADDRESS_HINT}`];
-	if (check.warnings.length) body.push("경고:", ...check.warnings.map((w) => `- ${w}`));
+	if (warnings.length) body.push("경고:", ...warnings.map((w) => `- ${w}`));
 	const auto = host.auto?.();
 	const order = writerOrderLine(config, plan, cur.state.shadows, auto?.enabled === true);
 	if (order !== undefined) body.push(order);
 	// Plan mode: the user asked for a plan only. Preview it and touch nothing: no run, no plan in force, no start.
-	if (host.planMode?.() === true) return planPreviewReply(host, cur, plan, check.warnings, order);
+	if (host.planMode?.() === true) return planPreviewReply(host, cur, plan, warnings, order);
 	const off = isolationOffLine(plan, host.isolationEnabled?.());
 	if (off !== undefined) body.push(off);
 	if (auto?.enabled === true && host.runtime.runActive?.() === false) {

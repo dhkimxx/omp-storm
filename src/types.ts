@@ -826,6 +826,10 @@ export interface SpawnRecord {
 	spawnKey?: string;
 	/** Director plan lane this admitted spawn was assigned to, when it came through the task tool. */
 	lane?: string;
+	/** What this spawn was dispatched for, when the run uses the work model; older records carry none. */
+	dispatchKind?: "attempt" | "activity";
+	/** Result ids this spawn was bound to: what a same-process follow-up `write agent://<id>` inherits. */
+	targetResults?: string[];
 	/**
 	 * What the child's own first request ran on, read from the child (`before_provider_request`); absent until a check read
 	 * it. `models` is only what Storm answered to omp, never evidence of what ran. Optional: older records carry none.
@@ -885,6 +889,38 @@ export interface ResultInputVersion {
 	version: string;
 }
 
+export type DispatchState = "prepared" | "discarded" | "running" | "settled" | "unsettled";
+export type DispatchOutcome = "completed" | "failed" | "cancelled" | "stopped";
+
+/** The lifetime of one dispatch that named results (a fresh spawn, a follow-up write, or a hub turn). */
+export interface DispatchRecord {
+	dispatchId: string;
+	kind: "attempt";
+	state: DispatchState;
+	/** The terminal result of the child, only when `state === "settled"`. */
+	outcome?: DispatchOutcome;
+	agentId: string;
+	role?: RoleId;
+	lane: string;
+	/** Result ids this dispatch explicitly named (at least one). */
+	targetResults: string[];
+	/** The dispatch this follow-up inherited its targets from. */
+	inheritedFrom?: string;
+	/** Previous worker id when a live idle worker on the same result was replaced by a new spawn. */
+	replacedAgentId?: string;
+	startedAt: string;
+	settledAt?: string;
+	/** Host settlement attempt id, when one was bound. */
+	attemptId?: string;
+}
+
+/** Which check first observed this content version. The observation, never proof of who wrote the bytes. */
+export interface ResultObservationSource {
+	kind: "attempt" | "director-edit" | "round-check";
+	dispatchId?: string;
+	agentId?: string;
+}
+
 /**
  * One requirement of a run, keyed by the plan's stable result id. The id survives reassignment and lane renames; the
  * lane is only where it is currently assigned. `attemptId` is the host's reference to an observed attempt, never a
@@ -906,7 +942,7 @@ export interface RunResult {
 	reason?: string;
 	/** How finalization changed this row, separate from its evidence state. Never carried into a continuation. */
 	finalized?: "unsettled" | "revoked";
-	/** Host-bound attempt this state was observed in; absent until an attempt is bound. */
+	/** Host-bound attempt this state was observed in; `"tree:<runId>"` for a tree observation with no attempt. */
 	attemptId?: string;
 	/** Content identity of the contract this row was observed for; a changed contract invalidates the row. */
 	identity?: string;
@@ -930,10 +966,15 @@ export interface RunResult {
 	unblock?: string;
 	/** Fingerprint of the lane route whose native retry was exhausted; a same-route respawn stays blocked. */
 	retryRoute?: string;
-	/** Which authority last set `state`: the plan alone, the lane's attempt evidence, or an independent review. */
-	origin?: "plan" | "attempt" | "review";
+	/**
+	 * Which authority last set `state`: the plan alone, the lane's attempt evidence, an independent review, or a tree
+	 * observation that had no attempt (then `attemptId` is `"tree:<runId>"`). A review pass makes it `"review"`.
+	 */
+	origin?: "plan" | "attempt" | "review" | "tree";
 	/** Tree fingerprint an `origin: "review"` state was bound to; another tree makes that review state stale. */
 	reviewTree?: string;
+	/** The check that first observed this content version; never a claim about who wrote the bytes. */
+	observedAfter?: ResultObservationSource;
 	/** Bounded, host-observed proof; on resume the current source must confirm it. */
 	proof?: ResultProof;
 	/** The earlier run whose accepted proof was revalidated, never a new attempt. */
@@ -989,6 +1030,14 @@ export interface RunRecord {
 	results?: RunResult[];
 	/** Direct user scope/retry actions this run acknowledged, oldest first. Never replayed on resume. */
 	adjustments?: RunAdjustment[];
+	/** Written by the work model; absent on v1 records, which are read with their existing fields only. */
+	workModel?: 2;
+	/** Attempt dispatches that named results, oldest first, bounded to 256 (the oldest settled entries go first). */
+	dispatches?: DispatchRecord[];
+	/** How many dispatches the bound dropped from `dispatches`. */
+	dispatchesOmitted?: number;
+	/** Spawns made in place of a live idle worker already on the same result. */
+	replacements?: number;
 	spawns: SpawnRecord[];
 	/** Subagents seen during the run, from the agent ledger. */
 	agents?: AgentEntry[];
