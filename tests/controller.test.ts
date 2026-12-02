@@ -3892,12 +3892,12 @@ describe("declared results", () => {
 		expect(demoted).toMatchObject({ state: "reviewable", origin: "tree" });
 		expect(demoted?.reviewTree).toBeUndefined();
 
-		// Bytes damaged after the judgment cannot keep the submission when the run ends.
-		await writeFile(path.join(root, target), "damaged after judgment\n");
+		// A revert to the run baseline (the file did not exist there) cannot keep the submission when the run ends.
+		await rm(path.join(root, target));
 		await h.controller.finish("shutdown");
 		const final = (await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "shared-artifact");
 		expect(final).toMatchObject({ state: "unmet" });
-		expect(final?.reason).toContain("현재 트리에서");
+		expect(final?.reason).toContain("바뀐 내용이 없습니다");
 	});
 
 	test("a review-accepted shared change restores tree or attempt origin after the reviewed tree moves", async () => {
@@ -3970,7 +3970,7 @@ describe("declared results", () => {
 		expect(demoted.find(item => item.id === "two-change")).toMatchObject({ state: "reviewable", origin: "attempt" });
 	});
 
-	test("a reviewable submission whose bytes change after the judgment is unmet when the run ends", async () => {
+	test("a reviewable submission reverted to the run baseline is unmet when the run ends", async () => {
 		const agents: AgentEntry[] = [];
 		const h = session({ agents });
 		const runId = await h.start();
@@ -3996,12 +3996,53 @@ describe("declared results", () => {
 		});
 		expect(h.controller.active()?.results?.find(item => item.id === "end-reviewable")).toMatchObject({ state: "reviewable" });
 
-		await writeFile(path.join(root, target), "rewritten after judgment\n");
+		// The run started without this file, so removing it restores the baseline: nothing is submitted any more.
+		await rm(path.join(root, target));
 		await h.controller.finish("shutdown");
 		const row = (await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "end-reviewable");
 		expect(row).toMatchObject({ state: "unmet", finalized: "revoked" });
-		expect(row?.reason).toContain("현재 트리에서");
+		expect(row?.reason).toContain("바뀐 내용이 없습니다");
 		expect(row?.proof).toBeUndefined();
+	});
+
+	test("a reviewable submission that still differs from the run baseline keeps its place when the run ends", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		const runId = await h.start();
+		const target = "end-rewritten.txt";
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: [target], results: [{ id: "end-rewritten", kind: "change", criterion: "the reviewer judges the bytes", path: target }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = admit(h, plan, agents, "write");
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "ew1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "submitted\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "write",
+			spawnKey,
+			parentId: "main",
+			dispatch: "ew1",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey, attemptId: `job:ew1:${spawnKey}` }),
+			citations: [],
+		});
+		const before = h.controller.active()?.results?.find(item => item.id === "end-rewritten");
+		expect(before).toMatchObject({ state: "reviewable" });
+		const beforeVersion = before?.contentVersion;
+		expect(beforeVersion).toBeDefined();
+
+		// New bytes still different from the baseline are a fresh submission, not a missing one (C1).
+		await writeFile(path.join(root, target), "rewritten after judgment\n");
+		await h.controller.finish("shutdown");
+		const row = (await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "end-rewritten");
+		expect(row).toMatchObject({ state: "reviewable" });
+		expect(row?.contentVersion).toBeDefined();
+		expect(row?.contentVersion).not.toBe(beforeVersion);
+		expect(row?.proof?.item).toMatchObject({ state: "reviewable" });
+		expect(row?.reviewTree).toBeUndefined();
 	});
 
 	test("an intact reviewable submission stays reviewable when the run ends", async () => {

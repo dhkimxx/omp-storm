@@ -6222,6 +6222,59 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				? { ok: true, integrated: true }
 				: { ok: false, reason: `현재 트리에서 수용된 결과를 확인하지 못했습니다(${current.code}).` };
 		};
+		/**
+		 * C1 at the end of the run: a reviewable submission whose bytes moved is judged again from this run's fixed
+		 * baseline, never from the attempt's old proof. Bytes that still differ from the baseline and satisfy the
+		 * contract keep their place with a new content version (`contains`/`check` accepted, otherwise reviewable); a
+		 * revert to the baseline, a vanished file or a failed condition is unmet. Without a captured baseline or a valid
+		 * contract nothing can be re-proved, so the caller fails closed to unmet; a check still awaiting approved
+		 * evidence is left to its deferred-check path.
+		 */
+		const recheckAgainstBaseline = async (
+			row: RunResult,
+			planned: PlanLaneResult,
+			lane: PlanLane | undefined,
+		): Promise<{ kind: "keep" } | { kind: "update"; item: ResultEvidenceItem } | { kind: "unmet"; reason: string }> => {
+			const snapshot = own.runBaseline;
+			const attemptId = row.attemptId;
+			if (snapshot === undefined || attemptId === undefined || row.proof === undefined) {
+				return { kind: "unmet", reason: "실행 기준선이나 제출 근거가 없어 결과를 다시 확인하지 못했습니다." };
+			}
+			if (hasStaleInputs(row, own.record.results ?? [])) {
+				return { kind: "unmet", reason: "선행 결과가 바뀌어 이전 근거를 다시 확인해야 합니다." };
+			}
+			const isolated = lane === undefined ? this.#rowIsolated(own, row) : lane.isolationReason !== undefined || own.config.isolation === "isolated";
+			// A retained artifact's acceptance was never borrowed from the parent tree.
+			if (planned.kind === "artifact" && isolated) return { kind: "keep" };
+			const artifactMode: AttemptArtifactMode = isolated ? "isolated" : "shared";
+			const target: PlanLane = lane ?? { name: row.lane ?? planned.id, kind: "code", role: "implementer" };
+			const assembled = ensureBaselineForLane(snapshot, { lane: target, results: [planned], artifactMode, config: own.config });
+			if (!assembled.ok) return { kind: "unmet", reason: assembled.reason };
+			// The run is already detached while finalization re-reads its rows; `own` is this record's authority here.
+			const checks = planned.check === undefined ? undefined : await this.#approvedCheckEvidence(own);
+			// A declared check without approved evidence cannot be re-proved here; the deferred-check path owns it.
+			if (planned.check !== undefined && checks === undefined) return { kind: "keep" };
+			const evaluation = await evaluateSettledResults({
+				lane: target.name,
+				attemptId,
+				results: [planned],
+				shared: { root: own.root, baseline: assembled.baseline },
+				artifactMode,
+				config: own.config,
+				...(target.files === undefined ? {} : { laneFiles: target.files }),
+				...(checks === undefined ? {} : { checks }),
+			});
+			if (!evaluation.ok) {
+				return { kind: "unmet", reason: compactResultReason(`결과 근거를 다시 평가하지 못했습니다: ${evaluation.reason}`) };
+			}
+			const item = evaluation.report.results.find(candidate => candidate.id === row.id);
+			if (item === undefined) return { kind: "unmet", reason: "다시 평가한 결과 근거가 없습니다." };
+			if (item.state === "unmet") return { kind: "unmet", reason: compactResultReason(item.reason ?? "결과 근거가 현재 기준선과 다릅니다.") };
+			if (item.contentVersion === undefined || item.identity !== row.identity) {
+				return { kind: "unmet", reason: "다시 평가한 결과의 내용 버전이 올바르지 않습니다." };
+			}
+			return { kind: "update", item };
+		};
 		for (const row of own.record.results ?? []) {
 			if (row.state !== "accepted" && row.state !== "reviewable") continue;
 			const planned = this.#plannedResult(own, row.id) ?? row.contract;
@@ -6266,19 +6319,44 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			}
 			let location: AcceptedLocation;
 			const located = rowWitness(row);
+			const lane = own.record.plan?.lanes.find(candidate => candidate.results?.some(result => result.id === row.id));
 			if (answer && row.state === "reviewable") {
 				// A submission with no recorded anchor was never judgeable; it stays as it is. One whose anchor moved is
 				// no longer the submission a reviewer would judge.
 				if (this.#answerReceipt(own, row) === undefined) continue;
 				const problem = await this.#answerReceiptProblem(own, row);
 				location = problem === undefined ? { ok: true, integrated: false } : { ok: false, reason: problem };
-			} else if (row.state === "reviewable" && row.proof !== undefined && !adopted &&
-				(row.restoredFrom === undefined || planned.kind !== "change")) {
-				// A live or just-demoted reviewable row, or a restored shared artifact: re-read the exact recorded
-				// submission, not a review verdict. A restored change keeps its receipt-aware re-location below.
+			} else if (row.state === "reviewable" && row.proof !== undefined && !adopted && !restoredOnly) {
+				// A live or just-demoted reviewable row: C1 judges its current bytes against the run baseline.
+				const recheck = await recheckAgainstBaseline(row, planned, lane);
+				if (recheck.kind === "keep") continue;
+				if (recheck.kind === "update") {
+					const proof = captureCheckpointProof(recheck.item);
+					if (proof === undefined) {
+						location = { ok: false, reason: "다시 확인한 결과 근거를 저장하지 못했습니다." };
+					} else {
+						row.state = recheck.item.state;
+						row.contentVersion = recheck.item.contentVersion as string;
+						row.proof = proof;
+						delete row.reviewTree;
+						if (recheck.item.state === "accepted") {
+							delete row.reason;
+							delete row.remedy;
+							delete row.retryRoute;
+							delete row.unblock;
+						} else if (row.reason === undefined) {
+							row.reason = compactResultReason(recheck.item.reason ?? RESULT_FALLBACK_REASON.reviewable);
+						}
+						changed = true;
+						continue;
+					}
+				} else {
+					location = { ok: false, reason: recheck.reason };
+				}
+			} else if (row.state === "reviewable" && row.proof !== undefined && !adopted && planned.kind !== "change") {
+				// A restored shared artifact: re-read the exact recorded submission for its restored review pass.
 				location = await recheckReviewable(row, planned);
 			} else {
-				const lane = own.record.plan?.lanes.find(candidate => candidate.results?.some(result => result.id === row.id));
 				const isolated = lane === undefined ? undefined : lane.isolationReason !== undefined || own.config.isolation === "isolated";
 				location = await this.#acceptedLocation(own, planned, isolated, row);
 			}
