@@ -7974,6 +7974,41 @@ describe("phase 2 through the hooks: the director's path edits", () => {
 			await omp.emit("session_shutdown", {}, main);
 		}, 20_000);
 
+		test("a reviewer placed without naming a result is recorded as a review, not as an activity", async () => {
+			await approve(TEAM);
+			const omp = fakeOmp(project);
+			const child = fakeOmp(project);
+			const main = omp.ctx(MAIN);
+			const runId = await openRun(omp, main, {
+				lanes: [resultLane("A"), { name: "R0", kind: "review", role: "reviewer", goal: "Review the tree" }],
+				workers: { implementer: 1, reviewer: 1 },
+			});
+			// No lane name: the reviewer judges the current tree, so the placement is a review.
+			const bare = (await omp.emit("tool_call", { toolName: "task", toolCallId: "r-1", input: { agent: "storm-reviewer", task: "review the tree" } }, main)) as { input: { name: string } };
+			expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-reviewer", bare.input.name), main))).toMatch(/^route:/);
+			expect(runSpawns(runId).find(record => record.spawnKey === bare.input.name && record.outcome !== "blocked")?.dispatchKind).toBe("review");
+			// The reviewer's shell takes the write claim; end that turn so the review lane can start.
+			const bareWorker = child.ctx(sub(bare.input.name, "storm-reviewer"));
+			await child.emit("before_agent_start", { systemPrompt: [] }, bareWorker);
+			await child.emit("agent_end", {}, bareWorker);
+			await omp.emit("tool_execution_end", { toolName: "task", toolCallId: "r-1", isError: false }, main);
+			// A review lane that declares no result: the same verdict, the same kind.
+			const review = (await omp.emit("tool_call", taskCall("R0", "r-2", "storm-reviewer"), main)) as { input: { name: string } };
+			expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-reviewer", review.input.name), main))).toMatch(/^route:/);
+			const reviewSpawn = runSpawns(runId).find(record => record.spawnKey === review.input.name && record.outcome !== "blocked");
+			expect(reviewSpawn?.dispatchKind).toBe("review");
+			expect(reviewSpawn?.isolated).toBe(false);
+			const laneWorker = child.ctx(sub(review.input.name, "storm-reviewer"));
+			await child.emit("before_agent_start", { systemPrompt: [] }, laneWorker);
+			await child.emit("agent_end", {}, laneWorker);
+			await omp.emit("tool_execution_end", { toolName: "task", toolCallId: "r-2", isError: false }, main);
+			// An unnamed implementer is not a review.
+			const impl = (await omp.emit("tool_call", { toolName: "task", toolCallId: "i-1", input: { agent: "storm-implementer", task: "do work" } }, main)) as { input: { name: string } };
+			expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", impl.input.name), main))).toMatch(/^route:/);
+			expect(runSpawns(runId).find(record => record.spawnKey === impl.input.name && record.outcome !== "blocked")?.dispatchKind).toBe("activity");
+			await omp.emit("session_shutdown", {}, main);
+		}, 20_000);
+
 		test("an item named by one result id gets only that result's block and its spawn is recorded as that attempt", async () => {
 			await approve(TEAM);
 			const omp = fakeOmp(project);

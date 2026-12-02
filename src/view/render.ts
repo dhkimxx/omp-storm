@@ -554,11 +554,12 @@ export function targetScopeLine(root: string): string {
 }
 
 /**
- * §5: a plan-less placement's work location (whether it was an isolated checkout) is not in the record on this host.
- * The host record is where to look, and Storm does not claim the checkout was cleaned. Fixed size, one line.
+ * §5: a plan-less placement's work location is only qualified when it was isolated or the older record holds no
+ * isolation fact. A placement the record says ran in the parent tree needs no checkout note. Fixed size, one line.
  */
 export function planlessPlacementNote(facts: Pick<ResultFacts, "activity">): string | undefined {
-	return facts.activity.unplannedPlaced === 0 ? undefined : `- ${PLANLESS_PLACEMENT_NOTE} ${CHECKOUT_CLEANUP_NOTE}`;
+	const uncertain = facts.activity.unplannedIsolated + facts.activity.unplannedUnknown;
+	return uncertain === 0 ? undefined : `- ${PLANLESS_PLACEMENT_NOTE} ${CHECKOUT_CLEANUP_NOTE}`;
 }
 
 /** Row 1/§5: one status line says what a retained acceptance's judged source is and is not. */

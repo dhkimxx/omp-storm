@@ -182,7 +182,7 @@ function writeText(write: QueueWrite, presence: CandidateLine["presence"]): stri
 }
 
 function lineWords(line: CandidateLine): string {
-	const subject = line.subject.kind === "planned" ? `레인 ${clean(line.subject.lane, 32)}` : "계획 밖";
+	const subject = line.subject.kind === "planned" ? `레인 ${clean(line.subject.lane, 32)}` : "보조 활동";
 	return `${line.candidateId} · ${subject} · ${readinessText(line.readiness)} · ${WRITE_WORD[line.write.kind]}`;
 }
 
@@ -235,7 +235,7 @@ function overviewText(value: CandidateProjection & { readonly kind: "overview" }
 function detailText(value: CandidateProjection & { readonly kind: "detail" }): string {
 	const detail = value.value;
 	const line = detail.line;
-	const subject = line.subject.kind === "planned" ? `레인 ${clean(line.subject.lane, 32)}` : "계획 밖";
+	const subject = line.subject.kind === "planned" ? `레인 ${clean(line.subject.lane, 32)}` : "보조 활동";
 	const provenance = detail.provenance;
 	const checkoutClaim =
 		provenance.checkoutClaim.kind === "known"

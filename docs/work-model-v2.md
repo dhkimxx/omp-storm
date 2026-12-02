@@ -346,6 +346,8 @@ T01 불변식(`src/runtime/result-evidence.ts:11-17`, `tests/result-evidence.tes
    - **쓰기 순서 대기 안내 (`WRITE_ORDER_CHECK`, `src/runtime/lanes.ts:1057`)**:
      기존 문장(`끝났는지는 wait 도구나 완료 알림으로 먼저 확인하고, 그 전에 같은 호출을 되풀이하지 마세요.`) 뒤에 `응답이 아직 없어도 호스트에서 실행 중이면 종료된 것이 아닙니다.`를 보강한다.
 
+- **표시 원칙 (0.35.0 후속):** 이름 없이 배치된 보조 활동은 정상 작업이므로 `/storm status`와 종료 카드가 `보조 활동 N건`으로 사실 줄에 적고, 위험 목록(`▲ 주의`)이나 카드 톤에 넣지 않는다. 아무도 시키지 않은 도착과 사용자 지시·정지는 지금처럼 주의로 남긴다. 승인된 리뷰어의 배치가 결과를 지명하지 않았더라도 그 판정은 레인 이름과 무관하게 리뷰로 세며, 배치가 정한 격리 여부는 스폰 기록의 `isolated` 사실로 남겨 변경 위치(`shared`/`outside`/`unknown`)와 계획 밖 배치 경고를 기록대로 판정한다. 내부 기록 값 `"out-of-plan"`과 필드 이름은 호환을 위해 그대로 둔다.
+
 ### 7.3 워커가 받는 계약 블록 변경 (`src/runtime/contract-text.ts`)
 
 - **적용 대상**: `targetResults.length > 0`인 `Attempt`에만 `[storm:계약]` 블록을 붙인다. 지명 없는 `Activity`와 결과 없는 레인(`review` 등)에는 붙이지 않는다(사적 격리 `Activity`에만 기존 격리 배치 안내 1줄 유지, `src/extension.ts:4513`, `:4908`).

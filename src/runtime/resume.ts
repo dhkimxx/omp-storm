@@ -345,7 +345,7 @@ export const HANDOFF_ALL_EXCLUDED = "결과 행이 전부 사용자 제외여서
  */
 export function continuedHandoffText(runId: string, from: string, ended: string, allExcluded = false): string {
 	const result = allExcluded ? HANDOFF_ALL_EXCLUDED : HANDOFF_NO_RESULTS;
-	return `중단된 실행(${from})을 ${HANDOFF_HEAD}해 새 실행(${runId})을 열었습니다. 멈춘 이유: ${ended}. ${result}. 이전 계획은 적용하지 않았고, 이전 요청과 끝난 사실, 계획 밖 도착은 배경으로만 쓰세요. 새 범위에서 작업하세요.`;
+	return `중단된 실행(${from})을 ${HANDOFF_HEAD}해 새 실행(${runId})을 열었습니다. 멈춘 이유: ${ended}. ${result}. 이전 계획은 적용하지 않았고, 이전 요청과 끝난 사실, 보조 활동은 배경으로만 쓰세요. 새 범위에서 작업하세요.`;
 }
 
 /** The request as the user's turn or command wrote it: what follows the marker of a generated task, else the request. */

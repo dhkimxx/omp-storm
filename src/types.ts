@@ -827,7 +827,12 @@ export interface SpawnRecord {
 	/** Director plan lane this admitted spawn was assigned to, when it came through the task tool. */
 	lane?: string;
 	/** What this spawn was dispatched for, when the run uses the work model; older records carry none. */
-	dispatchKind?: "attempt" | "activity";
+	dispatchKind?: "attempt" | "activity" | "review";
+	/**
+	 * The isolation decision Storm's placement made for this spawn: `true` for a separate checkout, `false` for the
+	 * parent tree. Absent on records written before the decision was stored; that is not a shared tree.
+	 */
+	isolated?: boolean;
 	/** Result ids this spawn was bound to: what a same-process follow-up `write agent://<id>` inherits. */
 	targetResults?: string[];
 	/**
@@ -1179,6 +1184,8 @@ export interface CloseoutBrief {
 		readonly open: Readonly<Record<"unsettled" | "revoked" | "blocked" | "retry" | "reviewable" | "pending" | "unmet", number>>;
 	};
 	readonly residual: readonly string[];
+	/** Normal work that answers no declared result: facts, never risks, so the card draws them without a warning. */
+	readonly helperActivities?: readonly string[];
 	readonly proof?: string;
 	readonly director?: { readonly result: string; readonly remaining?: string; readonly stale: boolean };
 	readonly userActions: readonly string[];

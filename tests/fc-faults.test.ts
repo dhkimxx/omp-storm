@@ -174,7 +174,7 @@ describe("fault 4 and F2: deliveries are counted by what they carried", () => {
 		);
 		const deliveries = Array.from({ length: 16 }, (_, i) => delivery(i, i < 8 ? "completed" : "failed"));
 		const line = outOfPlanLine({ spawns, unplanned: deliveries, unplannedCount: deliveries.length }) ?? "";
-		expect(line).toContain("계획 밖 활동 16건");
+		expect(line).toContain("보조 활동 16건");
 		expect(line).toContain("완료 8");
 		expect(line).toContain("Storm 중단 8");
 		expect(line).toContain("결과 행은 바뀌지 않음");
@@ -195,7 +195,7 @@ describe("fault 4 and F2: deliveries are counted by what they carried", () => {
 		expect(final?.unplanned?.length).toBe(UNPLANNED_MAX);
 		expect(unplannedSplit(final!)).toMatchObject({ outOfPlan: total, unasked: 0, kept: UNPLANNED_MAX });
 		expect(unplannedLine(final!)).toBeUndefined();
-		expect(outOfPlanLine(final!)).toContain(`계획 밖 활동 ${total}건`);
+		expect(outOfPlanLine(final!)).toContain(`보조 활동 ${total}건`);
 	});
 });
 

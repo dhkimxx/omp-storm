@@ -68,6 +68,7 @@ import {
 	lanePolicy,
 	pathWriteTool,
 	readOnlyTool,
+	reviewLane,
 	shellReader,
 	targetWithinScope,
 	toolWriteTargets,
@@ -2774,7 +2775,22 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 						// (an attempt), a result id binds exactly one, and no naming leaves it an activity. The fields
 						// are the follow-up address's inheritance source in this process, so they are stored as named.
 						if (admission.targetResults !== undefined) record.targetResults = [...admission.targetResults];
-						record.dispatchKind = admission.targetResults !== undefined && admission.targetResults.length > 0 ? "attempt" : "activity";
+						// A reviewer placed without naming a result is the run's review, not an unnamed activity: its verdict
+						// counts through the ledger whatever the lane was called (work model §2.2). Any other unnamed item is
+						// an activity.
+						const placedLane = record.lane === undefined ? undefined : plan?.lanes.find(candidate => candidate.name === record.lane);
+						const reviewerPlacement =
+							record.role === "reviewer" &&
+							(placedLane === undefined || (reviewLane(placedLane) && (placedLane.results?.length ?? 0) === 0));
+						record.dispatchKind =
+							admission.targetResults !== undefined && admission.targetResults.length > 0
+								? "attempt"
+								: reviewerPlacement
+									? "review"
+									: "activity";
+						// The placement's isolation decision travels with the record: `false` is the shared parent tree, and an
+						// older record without it stays unknown rather than guessing.
+						if (admission.isolated !== undefined) record.isolated = admission.isolated;
 						admittedPolicy = admission.policy;
 						admittedHold = admission.hold;
 						// A1-3: the host's isolation facts are read after the section, before the admission is stored.

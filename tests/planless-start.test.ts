@@ -19,7 +19,7 @@ import { resultContractIdentity } from "../src/runtime/result-evidence.ts";
 import { stopWords } from "../src/runtime/rounds.ts";
 import { unplannedNotice } from "../src/runtime/unplanned.ts";
 import type { RunPlan, RunSpec, StormConfig } from "../src/types.ts";
-import { FIXTURE_SESSION_ID, approvedState, spawnRecord, treeOf } from "./fixtures.ts";
+import { FIXTURE_SESSION_ID, agentEntry, approvedState, spawnRecord, treeOf } from "./fixtures.ts";
 import { SESSION_TEAM, fakeSession, type SessionOptions } from "./fake-session.ts";
 import { scriptedUi } from "./support.ts";
 
@@ -347,6 +347,33 @@ describe("a worker this run placed without a lane (R11a)", () => {
 		h.controller.noteUnplannedDelivery(delivery("stranger", 1));
 		expect(h.controller.takeNotices()).toBe(unplannedNotice({ agent: "stranger", kind: "unplaced" }));
 		await h.controller.finish("shutdown");
+	});
+
+	test("an awaited reviewer with no result name is counted as the run's review, not as helper activity", async () => {
+		const h = session({
+			agents: [
+				agentEntry({ id: "rev", name: "storm-reviewer", role: "reviewer", review: { reviews: 1, passed: 1, failed: 0, findings: [0, 0, 0, 0] } }),
+				agentEntry({ id: "impl", name: "storm-implementer", role: "implementer", changes: 1 }),
+			],
+		});
+		const runId = await h.start({ task: "t" });
+		const delivery = (agent: string) => ({ runId, id: `task:call:${agent}`, kind: "unplaced" as const, agent, receiverId: "Main", endedAt: 2_000 });
+		// Both were placed by this run with no lane name: the reviewer's answer is its verdict, the implementer's an activity.
+		noteRunSpawn(runId, spawnRecord({ spawnKey: "rev", agent: "storm-reviewer", role: "reviewer", dispatchKind: "review" }));
+		noteRunSpawn(runId, spawnRecord({ spawnKey: "impl" }));
+		h.controller.noteUnplannedDelivery(delivery("rev"));
+		expect(h.controller.active()?.unplanned).toBeUndefined();
+		expect(h.controller.active()?.unplannedCount).toBeUndefined();
+		expect(h.controller.takeNotices()).toBeUndefined();
+		h.controller.noteUnplannedDelivery(delivery("impl"));
+		expect(h.controller.active()?.unplanned?.map(item => item.agent)).toEqual(["impl"]);
+		// Nobody asked for a reviewer's arrival: it is still recorded and told.
+		h.controller.noteUnplannedDelivery({ runId, id: "job:late:rev", kind: "woken", agent: "rev", receiverId: "Main", endedAt: 3_000 });
+		expect(h.controller.active()?.unplanned?.map(item => item.agent)).toEqual(["impl", "rev"]);
+		expect(h.controller.takeNotices()).toBe(unplannedNotice({ agent: "rev", kind: "woken" }));
+		const run = await h.controller.finish("shutdown");
+		// Only the implementer's answer is helper activity; the reviewer's is not a third delivery.
+		expect(run).toMatchObject({ unplannedCount: 2, unplannedAsked: 1, unplannedUnasked: 1 });
 	});
 
 	test("a lane-bound worker's expected result stays out of the unplanned list and its notice", async () => {

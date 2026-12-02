@@ -82,7 +82,7 @@ describe("asking the run's director", () => {
 
 	test("the director's line names the lane and the transcript, never the body", () => {
 		expect(userTurnDirectorNotice("fix", "W1")).toBe("사용자가 fix의 워커에게 직접 지시함 (history://W1)");
-		expect(userTurnDirectorNotice(undefined, "W1")).toContain("계획 밖 워커 W1");
+		expect(userTurnDirectorNotice(undefined, "W1")).toContain("보조 워커 W1");
 		expect(userStopDirectorNotice("fix", "W1")).toContain("판정 전");
 	});
 });
@@ -144,11 +144,11 @@ describe("what status, /storm agents and the closeout show", () => {
 		const lines = renderAgentReport(rows, 1_000, [], true).split("\n");
 		expect(lines.find(line => line.startsWith("- run-1-lane-1"))).toContain("· 레인 api ·");
 		expect(lines.find(line => line.startsWith("- run-1-lane-2"))).toContain("· 레인 web ·");
-		expect(lines.find(line => line.startsWith("- run-1-lane-3"))).toContain("· 계획 밖 ·");
+		expect(lines.find(line => line.startsWith("- run-1-lane-3"))).toContain("· 보조 활동 ·");
 		// A worker the run recorded nothing for gets no lane word at all.
 		const other = lines.find(line => line.startsWith("- other"));
 		expect(other).not.toContain("레인");
-		expect(other).not.toContain("계획 밖");
+		expect(other).not.toContain("보조");
 		// The model-facing table carries it in the role cell.
 		expect(renderAgentRows(rows, 1_000)).toContain("| run-1-lane-1 | 구현 · 레인 api |");
 	});

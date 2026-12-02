@@ -259,6 +259,13 @@ export function renderCloseout(
 		if (remaining !== "") out.item([{ text: "남은 일(감독 설명): ", tone: "muted" }, { text: remaining }]);
 	}
 
+	// Helper activity answers no declared result but is normal work: a fact line with no warning mark, apart from the
+	// residual risks above and the unasked arrivals below.
+	for (const activity of brief.helperActivities ?? []) {
+		const text = clean(activity, ITEM_MAX);
+		if (text !== "") out.item([{ text }]);
+	}
+
 	const proof = clean(brief.proof, ITEM_MAX);
 	if (proof !== "") out.item([{ text: "근거: ", tone: "muted" }, { text: proof }]);
 

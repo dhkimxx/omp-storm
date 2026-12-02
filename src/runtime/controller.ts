@@ -2975,7 +2975,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 * the agent ledger knew. It never touches a result row, a lane or an attempt, and it is not acceptance. The
 	 * director reads one line for it, in the notice path an evaluated delivery uses, except for the expected answers of
 	 * a worker this run placed without a lane (R11a): those are recorded for the views and not told as a delivery
-	 * nobody asked for.
+	 * nobody asked for. An awaited reviewer's answer is not recorded at all: its verdict counts in the agent ledger's
+	 * review tally, whatever lane name the item omitted.
 	 */
 	noteUnplannedDelivery(input: AttemptUnplannedDelivery): void {
 		const own = this.#own;
@@ -3003,6 +3004,10 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			}
 		}
 		const agent = this.deps.agents?.(own.record.runId, own.sessionDir).find(entry => entry.id === input.agent);
+		// A reviewer Storm placed and awaited is the run's review, not an unnamed activity: its verdict is counted from
+		// the agent ledger (reviewLine) and the gate reads it whatever lane name the item omitted. A reviewer nobody
+		// asked for (no token, or woken by a peer) is still recorded and told below.
+		if (expected && agent?.role === "reviewer" && (agent.changes ?? 0) === 0) return;
 		const changed =
 			agent === undefined || input.startedAt === undefined
 				? undefined

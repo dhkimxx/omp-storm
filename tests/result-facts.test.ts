@@ -4,7 +4,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { NO_DECLARED_RESULTS, OUT_OF_PLAN_LABEL, changeAttribution, resultFacts, workerCountText } from "../src/runtime/result-facts.ts";
-import type { PlanLane, RunPlan, RunResult, UnplannedDelivery } from "../src/types.ts";
+import type { PlanLane, RunPlan, RunRecord, RunResult, SpawnRecord, UnplannedDelivery } from "../src/types.ts";
 import { agentEntry, runRecord, spawnRecord } from "./fixtures.ts";
 
 const planOf = (...lanes: PlanLane[]): RunPlan => ({ lanes, workers: {}, submittedAt: "2026-11-20T09:00:00.000Z" });
@@ -48,7 +48,7 @@ describe("declared, mixed and none", () => {
 		expect(done.complete).toBe(true);
 	});
 
-	test("a declared run with out-of-plan work is mixed and says 계획 밖 N beside the counts", () => {
+	test("a declared run with out-of-plan work is mixed and says 보조 N beside the counts", () => {
 		const plan = planOf(lane("L", [declared("r1")]));
 		const facts = resultFacts(
 			runRecord({
@@ -81,6 +81,26 @@ describe("declared, mixed and none", () => {
 		expect(resultFacts(runRecord({ plan: planOf(lane("read")) })).noResultsNotice).toBe(true);
 		expect(resultFacts(runRecord({ spawns: [spawnRecord({ spawnKey: "w" })] })).noResultsNotice).toBe(true);
 		expect(resultFacts(runRecord({ agents: [agentEntry()] })).noResultsNotice).toBe(false);
+	});
+});
+
+describe("a placement's isolation fact places its writer", () => {
+	const placed = (spawn: Partial<SpawnRecord>): RunRecord => runRecord({
+		agents: [agentEntry({ id: "W", changes: 1 })],
+		spawns: [spawnRecord({ spawnKey: "W", ...spawn })],
+	});
+
+	test("a recorded shared placement is a parent-tree write and an isolated one is outside", () => {
+		expect(changeAttribution(placed({ isolated: false }))).toEqual({ shared: 1, outside: 0, unknown: 0 });
+		expect(changeAttribution(placed({ isolated: true }))).toEqual({ shared: 0, outside: 1, unknown: 0 });
+		// A lane-attributed activity has no result row to place its writes either: the same fact decides it.
+		expect(changeAttribution(placed({ lane: "docs", dispatchKind: "activity", isolated: true }))).toEqual({ shared: 0, outside: 1, unknown: 0 });
+	});
+
+	test("an older record with no isolation fact stays unknown", () => {
+		const facts = resultFacts(placed({}));
+		expect(facts.changes).toEqual({ shared: 0, outside: 0, unknown: 1 });
+		expect(facts.activity).toMatchObject({ unplannedPlaced: 1, unplannedIsolated: 0, unplannedShared: 0, unplannedUnknown: 1 });
 	});
 });
 

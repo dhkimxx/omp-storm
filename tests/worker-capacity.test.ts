@@ -340,7 +340,7 @@ describe("job lanes are never AI worker targets", () => {
 		const unplanned = work.place({ agent: "storm-quick", name: "bench", task: "Run" }, jobPlan, team);
 		expect(unplanned.ok).toBe(true);
 		if (unplanned.ok) {
-			expect(unplanned.notes?.[0]).toContain("계획 밖");
+			expect(unplanned.notes?.[0]).toContain("보조");
 			expect(unplanned.input.name).not.toBe("bench");
 		}
 	});
