@@ -992,9 +992,11 @@ async function main(): Promise<void> {
 
 			/** The settled run's card and the user's status view read right after it, from this session's frames. */
 			const settledViews = async (rpc: Rpc, run: RunRecord, from: number): Promise<{ card: string; status: string }> => {
-				const card = closeoutOf(rpc.frames, run.runId, from)?.text ?? "";
 				const statusFrom = rpc.frames.length;
 				await rpc.prompt("/storm status");
+				// The card is posted right after the record settles, so a slow host can still be sending it when the record
+				// reads finished. The status prompt's own reply follows the card, so read the card only after that reply.
+				const card = closeoutOf(rpc.frames, run.runId, from)?.text ?? "";
 				return { card, status: stormRecords(rpc.frames, statusFrom).at(-1)?.text ?? "" };
 			};
 			const first = new LlmCursor(env);
