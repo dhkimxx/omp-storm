@@ -7909,6 +7909,29 @@ describe("phase 2 through the hooks: the director's path edits", () => {
 			await omp.emit("session_shutdown", {}, main);
 		}, 20_000);
 
+		test("an item named by one result id gets only that result's block and its spawn is recorded as that attempt", async () => {
+			await approve(TEAM);
+			const omp = fakeOmp(project);
+			const main = omp.ctx(MAIN);
+			const lane = resultLane("A", {
+				results: [
+					{ id: "A-one", kind: "change" as const, criterion: "A.txt holds the first text", contains: "first text" },
+					{ id: "A-two", kind: "change" as const, criterion: "A.txt holds the second text", contains: "second text" },
+				],
+			});
+			const runId = await openRun(omp, main, { lanes: [lane], workers: { implementer: 1 } });
+			const placed = (await omp.emit("tool_call", { toolName: "task", toolCallId: "a-1", input: { agent: "storm-implementer", name: "A-two", task: "work A-two" } }, main)) as { input: { task: string; name: string } };
+			expect(placed.input.task).toContain(CONTRACT_TAG);
+			expect(placed.input.task).toContain("A-two");
+			// A result-named item binds exactly that result: the lane's other result is not judged by this worker.
+			expect(placed.input.task).not.toContain("A-one");
+			expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", placed.input.name), main))).toMatch(/^route:/);
+			const spawn = runSpawns(runId).find(record => record.spawnKey === placed.input.name && record.outcome !== "blocked");
+			expect(spawn?.targetResults).toEqual(["A-two"]);
+			expect(spawn?.dispatchKind).toBe("attempt");
+			await omp.emit("session_shutdown", {}, main);
+		}, 20_000);
+
 		test("an item with steps carries the block on its first step, where omp sends it to the worker, and no task text is invented", async () => {
 			await approve(TEAM);
 			const omp = fakeOmp(project);
