@@ -381,8 +381,8 @@ async function main(): Promise<void> {
 						],
 						{ explorer: 1, quick: 1 },
 					),
-					{ task: ["storm-explorer"], as: "Shared", say: `E2E-CHILD-READ ${TRACKED_FILE} E2E-CHILD-CLAIM ${sharedClaim("E2E-PARENT-DIRTY")}` },
-					{ task: ["storm-quick"], as: "Experiment", say: `E2E-CHILD-SH ${b64(experimentCommand)}` },
+					{ task: ["storm-explorer"], names: ["shared-read"], say: `E2E-CHILD-READ ${TRACKED_FILE} E2E-CHILD-CLAIM ${sharedClaim("E2E-PARENT-DIRTY")}` },
+					{ task: ["storm-quick"], names: ["experiment"], say: `E2E-CHILD-SH ${b64(experimentCommand)}` },
 				]);
 				const { run, frames, from } = await runOf(rpc, files, request);
 				const report = await reportOf(rpc, run.runId, from);
@@ -445,8 +445,8 @@ async function main(): Promise<void> {
 						],
 						{ explorer: 1, quick: 1 },
 					),
-					{ task: ["storm-explorer"], as: "AutoShared", say: `E2E-CHILD-READ ${TRACKED_FILE} E2E-CHILD-CLAIM ${sharedClaim("E2E-AUTO-PARENT-DIRTY")}` },
-					{ task: ["storm-quick"], as: "AutoExperiment", say: `E2E-CHILD-SH ${b64(experimentCommand)}` },
+					{ task: ["storm-explorer"], names: ["shared-read"], say: `E2E-CHILD-READ ${TRACKED_FILE} E2E-CHILD-CLAIM ${sharedClaim("E2E-AUTO-PARENT-DIRTY")}` },
+					{ task: ["storm-quick"], names: ["experiment"], say: `E2E-CHILD-SH ${b64(experimentCommand)}` },
 				])}`;
 				await rpc.turn(prompt, 90_000);
 				const run = await files.finishedRun(before);
@@ -490,7 +490,7 @@ async function main(): Promise<void> {
 				files,
 				startRun([
 					plan([{ name: "experiment", kind: "run", role: "quick", files: ["experiment.txt"], goal: "Keep an independent experiment", isolationReason: REASON, results: [experimentResult()] }]),
-					{ task: ["storm-quick"], as: "Experiment", say: `E2E-CHILD-SH ${b64(command)}` },
+					{ task: ["storm-quick"], names: ["experiment"], say: `E2E-CHILD-SH ${b64(command)}` },
 				]),
 			);
 			const text = said(frames);
@@ -517,7 +517,7 @@ async function main(): Promise<void> {
 				files,
 				startRun([
 					plan([{ name: "experiment", kind: "run", role: "quick", files: ["experiment.txt"], goal: "Keep an independent experiment", isolationReason: REASON, results: [experimentResult()] }]),
-					{ task: ["storm-quick"], as: "Experiment", say: `E2E-CHILD-SH ${b64(command)}` },
+					{ task: ["storm-quick"], names: ["experiment"], say: `E2E-CHILD-SH ${b64(command)}` },
 				]),
 			);
 			const text = said(frames);

@@ -125,8 +125,9 @@ export interface ScriptedTask {
 }
 
 /**
- * One step of a scripted main turn: a storm tool call, a task batch (`as` prefixes the children's names, `say` is
- * appended to each assignment, e.g. an E2E-CHILD directive; `tasks` gives every item its own name and assignment),
+ * One step of a scripted main turn: a storm tool call, a task batch (`as` prefixes the children's names, `names[i]`
+ * names item i exactly instead, as a director names a planned lane or result id; `say` is appended to each assignment,
+ * e.g. an E2E-CHILD directive; `tasks` gives every item its own name and assignment),
  * a file write, a shell command, a follow-up to a subagent, a read, a native `ask` form (`ask` is one HTML `<form>`),
  * `ifAskApproved` (run the shell command only when the previous ask's answer explicitly applies/approves it), or
  * `awaitChild`: a text reply (it ends the turn, so it belongs last) held until a child of the last task call has
@@ -145,7 +146,7 @@ export interface ScriptedTask {
  */
 export type Step = (
 	| { storm: Record<string, unknown> }
-	| { task: string[]; as?: string; say?: string; isolated?: boolean[] }
+	| { task: string[]; as?: string; names?: string[]; say?: string; isolated?: boolean[] }
 	| { tasks: ScriptedTask[]; context?: string; awaitChildren?: string[] }
 	| { edit: string; content?: string }
 	| { bash: string; async?: boolean }
@@ -440,9 +441,9 @@ function forwardedReview(later: Message[], id: string): string | undefined {
 	return undefined;
 }
 
-function taskCall(tools: Tool[] | undefined, agents: string[], prefix = "W", say?: string, isolated?: boolean[]): Decision {
+function taskCall(tools: Tool[] | undefined, agents: string[], prefix = "W", say?: string, isolated?: boolean[], names?: string[]): Decision {
 	const item = (agent: string, index: number) => ({
-		name: `${prefix}${index}`,
+		name: names?.[index] ?? `${prefix}${index}`,
 		agent,
 		task: `Reply with OK (${CHILD_MARK} ${index}).${say ? ` ${say}` : ""}`,
 		solutionSpace: "e2e: fixed reply",
@@ -653,7 +654,7 @@ function stepCall(step: Step, tools: Tool[] | undefined): Decision {
 		return { ...first, more: tools_.slice(1).map(({ kind, name, args }) => ({ kind, name, args })) };
 	}
 	if ("storm" in step) return extensionCall(tools, "storm", step.storm);
-	if ("task" in step) return taskCall(tools, step.task, step.as, step.say, step.isolated);
+	if ("task" in step) return taskCall(tools, step.task, step.as, step.say, step.isolated, step.names);
 	if ("tasks" in step) {
 		const decision = taskItemsCall(tools, step.tasks, step.context ?? "OMP Storm E2E");
 		return step.awaitChildren === undefined ? decision : { ...decision, awaitChildren: step.awaitChildren };
