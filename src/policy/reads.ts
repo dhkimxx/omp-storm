@@ -85,16 +85,38 @@ export function readTarget(path: string, cwd: string): ReadTarget | undefined {
 		// The host part (`host` or `host:port`) carries no selector.
 		const host = slash < 0 ? rest : rest.slice(0, slash);
 		if (host === "") return undefined;
-		const selector = splitSelector(slash < 0 ? "/" : rest.slice(slash));
+		const selector = splitSelector(withoutQuery(slash < 0 ? "/" : rest.slice(slash)));
 		const file = selector.base || "/";
 		return { ...selector, base: `${SSH_URL}${host}${file}`, key: `${SSH_URL}${host}${file}`, dir: file.endsWith("/"), remote: true };
 	}
-	const selector = splitSelector(trimmed);
+	const selector = splitSelector(withoutQuery(trimmed));
 	const { base } = selector;
+	if (base === "") return undefined;
 	const expanded = base === "~" ? homedir() : base.startsWith("~/") ? homedir() + base.slice(1) : base;
 	const key = resolve(cwd, expanded);
-	const stat = statSync(key, { throwIfNoEntry: false });
-	return { ...selector, key, dir: base.endsWith("/") || stat?.isDirectory() === true, remote: false };
+	return { ...selector, key, dir: base.endsWith("/") || isDirectory(key), remote: false };
+}
+
+/**
+ * The path without the read tool's query (`file.json?q=.rows[0]`, an image's `?q=<question>`). omp splits a local
+ * path at its first `?`, so a query is never part of the file name and the same file is one key with or without it.
+ */
+function withoutQuery(path: string): string {
+	const at = path.indexOf("?");
+	return at < 0 ? path : path.slice(0, at);
+}
+
+/**
+ * Whether a path names a directory, for the read statistics only. Any failure (a name too long for the filesystem,
+ * a permission error, a loop) is "not a directory": this index never refuses or fails a read, so it must never throw
+ * out of a tool hook, where omp would block the call.
+ */
+function isDirectory(key: string): boolean {
+	try {
+		return statSync(key, { throwIfNoEntry: false })?.isDirectory() === true;
+	} catch {
+		return false;
+	}
 }
 
 /** Starts the read index of a run; child reads of runs that are not open are ignored. */

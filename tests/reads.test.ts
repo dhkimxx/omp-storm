@@ -87,6 +87,27 @@ describe("readTarget", () => {
 			expect(readTarget(p, CWD)).toBeUndefined();
 		}
 	});
+
+	test("the read tool's query is not part of the file name, as omp splits it at the first `?`", () => {
+		expect(readTarget("out/outcome.json?q=.rows[0]", CWD)?.key).toBe("/work/repo/out/outcome.json");
+		expect(readTarget("out/outcome.json?q={a:.b,c:.d}", CWD)?.key).toBe("/work/repo/out/outcome.json");
+		expect(readTarget("shot.png?q=what does the chart show?", CWD)?.key).toBe("/work/repo/shot.png");
+		expect(readTarget("out/outcome.json:1-50?q=.rows", CWD)?.key).toBe("/work/repo/out/outcome.json");
+		expect(readTarget("ssh://box/var/run/state.json?q=.status", CWD)?.key).toBe("ssh://box/var/run/state.json");
+		expect(readTarget("?q=.rows", CWD)).toBeUndefined();
+	});
+
+	test("a query longer than a file name may be never throws: the index must not fail the read it watches", () => {
+		// A real read seen on a host: a jq-style projection well past the 255-byte name limit.
+		const query = `{board:.admission.board,lease:.admission.exclusive_lease,rows:[.rows[]|{model,input_tokens,output_tokens,prefill:.prefill_tok_s.median,decode:.decode_tok_s.median,ttft_ms:.ttft_ms.median,itl_p95_ms,session_load_ms}],${"x".repeat(300)}}`;
+		const path = `big.md?q=${query}`;
+		expect(() => readTarget(path, dir)).not.toThrow();
+		expect(readTarget(path, dir)).toMatchObject({ key: join(dir, "big.md"), dir: false, remote: false });
+		// Without a `?`, a name over the limit is still only "not a directory", never an exception.
+		const long = `${"n".repeat(400)}.json`;
+		expect(() => readTarget(long, dir)).not.toThrow();
+		expect(readTarget(long, dir)).toMatchObject({ key: join(dir, long), dir: false });
+	});
 });
 
 describe("director reads are indexed, never refused", () => {
@@ -126,6 +147,15 @@ describe("director reads are indexed, never refused", () => {
 			childRead(name);
 			for (const selector of ["", ":raw", ":50-", ":RAW"]) expect(read(`${name}${selector}`)).toEqual({ indexed: true });
 		}
+	});
+
+	test("a queried read and a plain read of the same file are one file, whichever side queried it", () => {
+		const long = `?q={rows:[.rows[]|{model,prefill:.prefill_tok_s.median}],${"y".repeat(300)}}`;
+		expect(() => childRead(`big.md${long}`)).not.toThrow();
+		expect(read("big.md")).toEqual({ indexed: true });
+		childRead("big.ts");
+		expect(read(`big.ts${long}`)).toEqual({ indexed: true });
+		expect(read(`big.log${long}`)).toEqual({ indexed: false });
 	});
 
 	test("the selector's case does not hide a file from the index", () => {
