@@ -455,7 +455,9 @@ export class Suite {
 	finish(): number {
 		const failed = this.#failed.length;
 		const seconds = ((Date.now() - this.#started) / 1000).toFixed(1);
+		const runs = recordSuiteRuns(this.env);
 		console.log(`\n${this.name}: ${this.#steps.length} scenarios, ${this.#checks} checks, ${this.#checks - failed} passed, ${failed} failed, ${seconds} s`);
+		console.log(`runs: ${runs.length} finished run(s) in ${join(this.env.work, "runs.jsonl")}`);
 		for (const name of this.#failed) console.log(`  FAILED ${name}`);
 		if (failed > 0 || process.env.E2E_KEEP) console.log(`work dir kept: ${this.env.work} (omp stderr and frames in logs/, model requests in llm.jsonl)`);
 		else rmSync(this.env.work, { recursive: true, force: true });
@@ -1057,6 +1059,57 @@ export class Tui {
 
 // ── what Storm writes ───────────────────────────────────────────────────────────────────
 
+/** One line of a suite's `<work>/runs.jsonl`: what one run of one of its sessions ended as. */
+export interface FinishedRunLine {
+	runId: string;
+	status: RunRecord["status"];
+	endReason: RunRecord["endReason"] | null;
+	turns: number;
+}
+
+/** The run ids already written per index file, so a waited run and the suite-end sweep never write it twice. */
+const recordedRuns = new Map<string, Set<string>>();
+
+/** Appends one finished run to `file` unless it is already there; returns whether it wrote the line. */
+export function recordFinishedRun(file: string, run: RunRecord): boolean {
+	const seen = recordedRuns.get(file) ?? new Set<string>();
+	recordedRuns.set(file, seen);
+	if (seen.has(run.runId)) return false;
+	seen.add(run.runId);
+	const line: FinishedRunLine = { runId: run.runId, status: run.status, endReason: run.endReason ?? null, turns: run.turns ?? 0 };
+	appendFileSync(file, `${JSON.stringify(line)}\n`);
+	return true;
+}
+
+/**
+ * Every run every session of this suite's isolated profile finished, one line each in `<work>/runs.jsonl`. The end
+ * sweep catches runs no scenario waited on; the write happens before a green `finish` removes the work dir.
+ */
+export function recordSuiteRuns(env: E2eEnv): FinishedRunLine[] {
+	const root = join(env.agentDir, "storm", "sessions");
+	const file = join(env.work, "runs.jsonl");
+	if (!existsSync(root)) return [];
+	const lines = new Map<string, FinishedRunLine>();
+	for (const session of readdirSync(root, { withFileTypes: true })) {
+		if (!session.isDirectory()) continue;
+		const dir = join(root, session.name, "state", "runs");
+		if (!existsSync(dir)) continue;
+		for (const name of readdirSync(dir)
+			.filter(name => name.startsWith("run-") && name.endsWith(".json"))
+			.sort()) {
+			try {
+				const run = JSON.parse(readFileSync(join(dir, name), "utf8")) as RunRecord;
+				if (run.endedAt === undefined) continue;
+				recordFinishedRun(file, run);
+				lines.set(run.runId, { runId: run.runId, status: run.status, endReason: run.endReason ?? null, turns: run.turns ?? 0 });
+			} catch {
+				// A record rewritten while the sweep reads it is picked up by the run's own wait or the next suite.
+			}
+		}
+	}
+	return [...lines.values()];
+}
+
 /**
  * Readers of what one native session owns. Everything Storm persists lives under
  * `<agentDir>/storm/sessions/<sha256(sessionId)>`: config at the top, run state under `state/`, automatic delegation
@@ -1073,10 +1126,13 @@ export class StormFiles {
 	readonly stateDir: string;
 	readonly indexFile: string;
 	readonly approvalsRoot: string;
+	/** `<work>/runs.jsonl`: the suite's one-line record of every finished run, written as runs are seen. */
+	readonly runsFile: string;
 
 	constructor(env: E2eEnv, sessionId: string) {
 		this.sessionId = sessionId;
 		this.sessionDir = sessionStoreDir(env.agentDir, sessionId);
+		this.runsFile = join(env.work, "runs.jsonl");
 		this.configFile = join(this.sessionDir, "config.json");
 		this.autoFile = join(this.sessionDir, "auto-delegation.json");
 		this.stateDir = join(this.sessionDir, "state");
@@ -1145,7 +1201,9 @@ export class StormFiles {
 		return until(
 			() => {
 				const run = this.runs().find(candidate => !before.has(candidate.runId) && candidate.status !== "running" && candidate.endedAt !== undefined);
-				return run && this.index().some(line => line.runId === run.runId) ? run : undefined;
+				if (!run || !this.index().some(line => line.runId === run.runId)) return undefined;
+				recordFinishedRun(this.runsFile, run);
+				return run;
 			},
 			timeoutMs,
 			"a new run to end",
