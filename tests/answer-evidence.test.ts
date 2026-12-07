@@ -451,7 +451,7 @@ describe("review of a saved shared artifact", () => {
 			.toMatchObject({ state: "accepted", origin: "review", proof: { item: { digest } } });
 	});
 
-	test("the next round queues independent review instead of another producer", async () => {
+	test("the next round queues independent review instead of another producer (review nudge off (WP9))", async () => {
 		const { h, runId } = await resume({ rounds: 2 });
 		const admission = await h.controller.prepareAttempt({
 			runId, lane: "reference", spawnKey: "reference", parentId: "main", dispatch: "rerun",
@@ -459,10 +459,11 @@ describe("review of a saved shared artifact", () => {
 		});
 		expect(admission).toMatchObject({ ok: false, reason: expect.stringContaining("독립 리뷰") });
 		const before = h.sent.length;
+		// Only a review is left; without the review nudge the quiet turn waits instead of asking again.
 		await h.turn();
-		h.timers.fire();
-		await until(() => h.sent.length > before);
-		expect(h.sent.at(-1)).toContain("1 reviewable submission waiting for review");
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.sent).toHaveLength(before);
+		expect(h.controller.active()).toMatchObject({ status: "running", waiting: { cause: "stalled" } });
 		await h.controller.finish("interrupted");
 	});
 
