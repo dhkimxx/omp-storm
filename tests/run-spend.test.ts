@@ -24,6 +24,10 @@ import {
 } from "../src/runtime/ledger.ts";
 import { DISCARDED_TURN_PURPOSE, mayMakeSideCalls, readSideSpend, resetSideSpendCursors, settleSideSpend, usesModelHelpers } from "../src/runtime/side-spend.ts";
 import { spendText } from "../src/runtime/unplanned.ts";
+import { resetAgents } from "../src/runtime/agents.ts";
+import { readRun } from "../src/runtime/run.ts";
+import type { RunPlan } from "../src/types.ts";
+import { fakeSession, SESSION_TEAM, until, type FakeSession } from "./fake-session.ts";
 import { runRecord } from "./fixtures.ts";
 import { runStatusCounters } from "../src/view/render.ts";
 
@@ -279,5 +283,60 @@ describe("the surfaces say a floor is a floor", () => {
 		expect(brief(floor).official.label).toContain("하한");
 		// A run that spent nothing says nothing, and an old record has no note at all.
 		expect(brief(runRecord({ costUsd: 0 })).official.label).not.toContain("비용");
+	});
+});
+
+describe("a wait under the budget", () => {
+	const plan = (): RunPlan => ({
+		lanes: [{
+			name: "write", kind: "code", role: "implementer", files: ["budget.txt"],
+			results: [{ id: "budget", kind: "change", criterion: "budget.txt changed", path: "budget.txt" }],
+		}],
+		workers: { implementer: 1 },
+		submittedAt: new Date(RUN_STARTED).toISOString(),
+	});
+
+	/** Opens a quiet run that waits for the user, and returns its id. */
+	const waiting = async (h: FakeSession): Promise<string> => {
+		const runId = await h.start();
+		expect(await h.controller.setPlan(h.ctx, plan())).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		return runId;
+	};
+
+	test("block-spawns: the wait stays open, and the next turn ends it as budget", async () => {
+		const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "storm-spend-wait-")));
+		try {
+			const h = fakeSession({ root, config: { ...SESSION_TEAM, budget: { perRunUsd: 1, onExceed: "block-spawns" } } });
+			const runId = await waiting(h);
+			recordCost(runId, "a/i", 1.5);
+			expect(h.controller.ending()).toBe(false);
+			expect(h.controller.active()).toMatchObject({ status: "running", waiting: { cause: "stalled" } });
+			await h.turn();
+			const stored = await readRun(h.sessionDir, runId);
+			expect(stored).toMatchObject({ status: "budget-exceeded", endReason: "budget" });
+			expect(stored?.waiting).toBeUndefined();
+		} finally {
+			resetAgents();
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test("stop: the wait ends at the limit, before any turn", async () => {
+		const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "storm-spend-wait-")));
+		try {
+			const h = fakeSession({ root, config: { ...SESSION_TEAM, budget: { perRunUsd: 1, onExceed: "stop" } } });
+			const runId = await waiting(h);
+			recordCost(runId, "a/i", 1.5);
+			await until(async () => (await readRun(h.sessionDir, runId))?.status !== "running");
+			const stored = await readRun(h.sessionDir, runId);
+			expect(stored).toMatchObject({ status: "budget-exceeded", endReason: "budget" });
+			expect(stored?.waiting).toBeUndefined();
+			expect(h.controller.active()).toBeUndefined();
+		} finally {
+			resetAgents();
+			await rm(root, { recursive: true, force: true });
+		}
 	});
 });

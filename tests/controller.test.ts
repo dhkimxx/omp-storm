@@ -18,11 +18,12 @@ import {
 	takeCloseoutChoice,
 	UNKNOWN_CHANGE_RISK,
 } from "../src/runtime/closeout.ts";
-import { fenceAfterDiscard, noteRunSpawn, noteRunUserWait, runSpawns, summarizeRun, touchRun } from "../src/runtime/controller.ts";
+import { fenceAfterDiscard, noteRunSpawn, noteRunUserWait, noteWorkerEnd, runSpawns, summarizeRun, touchRun } from "../src/runtime/controller.ts";
 import { activeMs } from "../src/runtime/goal.ts";
 import { processKey, readTrustedRuns, recordTrustedRun } from "../src/runtime/janitor.ts";
 import { activeLedgerRun, getLedgerRun, recordCost, resetLedger } from "../src/runtime/ledger.ts";
 import { HOLD_MS, ROUND_DELAY_MS, treeFingerprint } from "../src/runtime/rounds.ts";
+import { DEFAULT_TIMINGS } from "../src/runtime/timings.ts";
 import { lastRun, readRun, runIds, runsDir, writeRun } from "../src/runtime/run.ts";
 import { trustedResume, resumePointerFile, noteResumePointer } from "../src/runtime/resume.ts";
 import { readRunIndex } from "../src/runtime/run-index.ts";
@@ -2101,6 +2102,282 @@ describe("waiting for the user", () => {
 		expect(h.sent[1]).toContain("rb");
 		expect(h.controller.active()?.results?.find(row => row.id === "ra")).toMatchObject({ state: "reviewable" });
 		await h.controller.finish("interrupted");
+	});
+});
+
+describe("rechecking a wait", () => {
+	const quietPlan = (target: string, id = "waited"): RunPlan => planFor(
+		[{ name: "write", kind: "code", role: "implementer", files: [target], results: [{ id, kind: "change", criterion: "the file holds the edit", path: target }] }],
+		{ implementer: 1 },
+	);
+
+	test("a worker ending under a wait sends the round the wait withheld, without a turn", async () => {
+		const agents: AgentEntry[] = [agentEntry({ id: "Impl", role: "implementer", state: "running", changes: 0 })];
+		const h = session({ agents, tree: () => treeAt() });
+		const runId = await h.start();
+		expect(h.controller.ending()).toBe(false);
+		expect(await h.controller.setPlan(h.ctx, quietPlan("recheck.txt"))).toEqual({ ok: true });
+		h.controller.onAgentStart();
+		expect(h.controller.active()?.runRound).toBe(1);
+		await h.controller.onAgentEnd({}, h.ctx);
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		// A worker still runs under the wait: the run polls the cheap work check instead of deciding.
+		expect(h.timers.delays()).toEqual([DEFAULT_TIMINGS.drainPollMs]);
+		expect(h.sent).toHaveLength(1);
+		expect(h.controller.active()?.runRound).toBeUndefined();
+
+		agents[0]!.state = "idle";
+		agents[0]!.changes = 1;
+		noteWorkerEnd(runId);
+		expect(h.timers.delays()).toEqual([ROUND_DELAY_MS]);
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		expect(h.sent[1]?.split("\n")[0]).toBe(`<storm-run id="${runId}" round="2">`);
+		// The round is the wait's end: its turn, once started, is round two.
+		expect(h.controller.waiting()).toBeUndefined();
+		h.controller.onAgentStart();
+		expect(h.controller.active()?.runRound).toBe(2);
+		await h.controller.finish("interrupted");
+	});
+
+	test("with two workers one ending sends nothing; the round goes after the second", async () => {
+		const agents: AgentEntry[] = [
+			agentEntry({ id: "A", role: "implementer", state: "running", changes: 0 }),
+			agentEntry({ id: "B", role: "implementer", state: "running", changes: 0 }),
+		];
+		const h = session({ agents, tree: () => treeAt() });
+		const runId = await h.start();
+		expect(await h.controller.setPlan(h.ctx, quietPlan("pair.txt"))).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.timers.delays()).toEqual([DEFAULT_TIMINGS.drainPollMs]);
+
+		agents[0]!.state = "idle";
+		agents[0]!.changes = 1;
+		noteWorkerEnd(runId);
+		h.timers.fire();
+		await until(() => h.timers.pending() === 1);
+		expect(h.sent).toHaveLength(1);
+		expect(h.timers.delays()).toEqual([DEFAULT_TIMINGS.drainPollMs]);
+
+		agents[1]!.state = "idle";
+		noteWorkerEnd(runId);
+		expect(h.timers.delays()).toEqual([ROUND_DELAY_MS]);
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		expect(h.sent[1]?.split("\n")[0]).toBe(`<storm-run id="${runId}" round="2">`);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a settlement finishing under a wait looks again without a turn", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents, tree: () => treeAt() });
+		const runId = await h.start();
+		const target = "settled.txt";
+		const plan = quietPlan(target, "settled");
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.timers.pending()).toBe(0);
+		const spawnKey = admit(h, plan, agents, "write");
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "s1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "edited\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "write",
+			spawnKey,
+			parentId: "main",
+			dispatch: "s1",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey, attemptId: `job:s1:${spawnKey}` }),
+			citations: [],
+		});
+		expect(h.timers.delays()).toEqual([ROUND_DELAY_MS]);
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		expect(h.sent[1]?.split("\n")[0]).toBe(`<storm-run id="${runId}" round="2">`);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a job batch's end under a wait looks again", async () => {
+		const h = session({
+			config: { ...SESSION_TEAM, jobs: [{ name: "experiment", argv: [process.execPath, "-e", 'console.log("OK")'] }] },
+		});
+		await h.start({ task: "run the experiment" });
+		const plan: RunPlan = {
+			submittedAt: "2026-11-20T09:00:00.000Z",
+			workers: {},
+			lanes: [{ name: "experiment", kind: "run", role: "quick", job: "experiment", results: [{ id: "experiment-outcome", kind: "answer", criterion: "record observed outcome", contains: "OK" }] }],
+		};
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.timers.pending()).toBe(0);
+		expect(await h.controller.executeJobs(h.ctx, ["experiment"], () => true)).toMatchObject({ ok: true });
+		expect(h.timers.delays()).toEqual([ROUND_DELAY_MS]);
+		h.timers.fire();
+		await until(() => h.sent.length === 2 || !h.controller.directing());
+		await h.controller.finish("interrupted");
+	});
+
+	test("a worker's own tool notification does not recheck, and checking live work reads no gate", async () => {
+		let reads = 0;
+		const agents: AgentEntry[] = [
+			agentEntry({ id: "A", role: "implementer", state: "running", changes: 0 }),
+			agentEntry({ id: "B", role: "implementer", state: "running", changes: 0 }),
+		];
+		const h = session({
+			agents,
+			tree: () => {
+				reads += 1;
+				return treeAt();
+			},
+		});
+		await h.start();
+		expect(await h.controller.setPlan(h.ctx, quietPlan("touch.txt"))).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		const before = reads;
+		touchRun(h.controller.active()!.runId);
+		expect(h.timers.delays()).toEqual([DEFAULT_TIMINGS.drainPollMs]);
+		h.timers.fire();
+		await until(() => h.timers.pending() === 1);
+		// The poll found live work: no tree or gate read, and the same cheap check is armed again.
+		expect(reads).toBe(before);
+		expect(h.timers.delays()).toEqual([DEFAULT_TIMINGS.drainPollMs]);
+		expect(h.sent).toHaveLength(1);
+		await h.controller.finish("interrupted");
+	});
+
+	test("live work that reports no event still starts one look once it is gone", async () => {
+		let reads = 0;
+		const agents: AgentEntry[] = [agentEntry({ id: "Other", role: "implementer", state: "running", changes: 0 })];
+		const h = session({
+			agents,
+			tree: () => {
+				reads += 1;
+				return treeAt();
+			},
+		});
+		await h.start();
+		expect(await h.controller.setPlan(h.ctx, quietPlan("silent.txt"))).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		const before = reads;
+		h.timers.fire();
+		await until(() => h.timers.pending() === 1);
+		expect(reads).toBe(before);
+		// The child is on another thread: its end arrives only through the agent list, with no `noteWorkerEnd`.
+		agents[0]!.state = "idle";
+		h.timers.fire();
+		await until(() => reads > before);
+		expect(h.timers.pending()).toBe(0);
+		// No progress: the look leaves the wait where it was.
+		expect(h.controller.waiting()?.cause).toBe("stalled");
+		expect(h.sent).toHaveLength(1);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a host job bound to the run keeps the wait polling even with no agent row", async () => {
+		let reads = 0;
+		let running: AsyncJobSnapshot["running"] = [
+			{ id: "job", type: "task", status: "running", label: "run job", startTime: 0, ownerId: "job-owner" },
+		];
+		const h = session({
+			agents: [],
+			asyncJobs: () => ({ running, recent: [], delivery: {} as AsyncJobSnapshot["delivery"] }),
+			tree: () => {
+				reads += 1;
+				return treeAt();
+			},
+		});
+		const runId = await h.start();
+		noteRunSpawn(runId, { ...spawn, spawnKey: "job-owner" });
+		expect(await h.controller.setPlan(h.ctx, quietPlan("job.txt"))).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		const before = reads;
+		h.timers.fire();
+		await until(() => h.timers.pending() === 1);
+		expect(reads).toBe(before);
+		// The job leaves the snapshot with no event at all.
+		running = [];
+		h.timers.fire();
+		await until(() => reads > before);
+		expect(h.timers.pending()).toBe(0);
+		await h.controller.finish("interrupted");
+	});
+
+	test("the worker-end notice reaches only the controller that owns the run, and never after it ends", async () => {
+		const h = session({ agents: [] });
+		const other = session({ agents: [] });
+		const runId = await h.start();
+		expect(await h.controller.setPlan(h.ctx, quietPlan("notice.txt"))).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.timers.pending()).toBe(0);
+		noteWorkerEnd(runId);
+		expect(h.timers.delays()).toEqual([ROUND_DELAY_MS]);
+		expect(other.timers.pending()).toBe(0);
+		expect(other.controller.waiting()).toBeUndefined();
+		await h.controller.finish("interrupted");
+		noteWorkerEnd(runId);
+		expect(h.timers.pending()).toBe(0);
+	});
+
+	test("a run stopped while waiting keeps no wait and counts the open pause", async () => {
+		let clock = T0;
+		const h = session({ now: () => clock, agents: [] });
+		const runId = await h.start();
+		expect(await h.controller.setPlan(h.ctx, quietPlan("closed.txt"))).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.controller.waiting()?.idleSince).toBeDefined();
+		clock += 30 * 60_000;
+		const final = await h.controller.finish("interrupted");
+		expect(final?.waiting).toBeUndefined();
+		expect(final?.pausedMs).toBe(30 * 60_000);
+		expect(final).toMatchObject({ status: "stopped", endReason: "interrupted" });
+		expect(h.controller.waiting()).toBeUndefined();
+		expect(h.controller.ending()).toBe(false);
+		expect((await readRun(h.sessionDir, runId))?.waiting).toBeUndefined();
+	});
+
+	test("a wait with a worker still running counts as active time, not a pause", async () => {
+		let clock = T0;
+		const agents: AgentEntry[] = [agentEntry({ id: "Impl", role: "implementer", state: "running", changes: 0 })];
+		const h = session({ now: () => clock, agents, tree: () => treeAt() });
+		await h.start();
+		expect(await h.controller.setPlan(h.ctx, quietPlan("active.txt"))).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.controller.waiting()?.idleSince).toBeUndefined();
+		clock += 30 * 60_000;
+		const live = h.controller.active();
+		expect(live?.pausedMs ?? 0).toBe(0);
+		expect(activeMs(live!, clock)).toBe(30 * 60_000);
+		agents[0]!.state = "idle";
+		noteWorkerEnd(h.controller.active()!.runId);
+		h.timers.fire();
+		await until(() => h.timers.pending() === 0);
+		// The work is gone: the wait's pause starts and the worked time stays on the record.
+		await until(() => h.controller.waiting()?.idleSince !== undefined);
+		expect(h.controller.active()?.pausedMs ?? 0).toBe(0);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a run stopped while its worker drains reports ending until the work settles", async () => {
+		const agents: AgentEntry[] = [agentEntry({ id: "Impl", role: "implementer", state: "running" })];
+		const h = session({ agents });
+		const runId = await h.start();
+		expect(h.controller.ending()).toBe(false);
+		expect(await h.controller.finish("interrupted")).toBeUndefined();
+		expect(h.controller.ending()).toBe(true);
+		agents[0]!.state = "idle";
+		h.timers.fire();
+		await until(async () => (await readRun(h.sessionDir, runId))?.status !== "running");
+		expect(h.controller.ending()).toBe(false);
 	});
 });
 
