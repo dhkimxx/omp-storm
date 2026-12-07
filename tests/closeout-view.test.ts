@@ -228,6 +228,14 @@ describe("closeout text", () => {
 		expect(closeoutDuration("2026-11-25T09:00:00Z", "2026-11-25T10:05:00Z")).toBe("1시간 5분");
 		expect(closeoutDuration("2026-11-25T09:00:00Z", undefined)).toBeUndefined();
 		expect(closeoutDuration("nope", "2026-11-25T09:00:00Z")).toBeUndefined();
+		// A pause is not duration; a pause longer than the span is no negative time.
+		expect(closeoutDuration("2026-11-25T09:00:00Z", "2026-11-25T10:05:00Z", 35 * 60_000)).toBe("30분");
+		expect(closeoutDuration("2026-11-25T09:00:00Z", "2026-11-25T10:05:00Z", 99 * 60 * 60_000)).toBe("1분 미만");
+	});
+
+	test("the brief's active time, not the wall span, is what the card shows", () => {
+		expect(renderCloseout(brief(), true).markdown).toContain("소요 42분");
+		expect(renderCloseout(brief({ activeMs: 20 * 60_000 }), true).markdown).toContain("소요 20분");
 	});
 });
 

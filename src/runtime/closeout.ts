@@ -27,7 +27,7 @@ import { formatUsd } from "../policy/spawn.ts";
 import { workerStopNotice } from "../policy/thread.ts";
 import type { ResultRow } from "../view/results.ts";
 import { CHECKOUT_CLEANUP_NOTE, CHECKOUT_PLACEMENT_NOTE, PLANLESS_PLACEMENT_NOTE } from "./contract-text.ts";
-import { goalTotals } from "./goal.ts";
+import { goalTotals, activeMs } from "./goal.ts";
 import { integrationHandoffLine, integrationHasObservations, OUT_OF_PLAN_LABEL, resultFacts, workerCountText, type CaptureUnknown, type IntegrationFacts, type ResultFacts, type RetainedFacts, type StormStopFact, type StormStopFacts } from "./result-facts.ts";
 import { HANDOFF_RESUME_LABEL } from "./resume.ts";
 import { endLabel, NO_PARENT_CHANGE_HANDOFF, STATUS_LABEL } from "./rounds.ts";
@@ -286,6 +286,8 @@ export const HANDOFF_CHANGE_RECORD_NOTE = "file-change records, not parent-tree 
 function runReasonLabel(run: RunRecord, facts: ResultFacts): string {
 	const reason = run.endReason;
 	if (reason === undefined) return "";
+	// Every declared row is out of scope: the end is a fact about the user's exclusions, not about a review.
+	if (reason === "no-declared-results" && facts.allExcluded) return ALL_EXCLUDED_VERDICT;
 	if (reason !== "verified") return endLabel(reason);
 	if (!facts.hasDeclared) return NO_RESULTS_VERDICT;
 	if (facts.allExcluded) return ALL_EXCLUDED_VERDICT;
@@ -408,11 +410,10 @@ function residualOf(run: RunRecord, facts: CloseoutFacts | undefined, openLanes:
 
 /** Ends that settle without anything left to judge; every other end leaves a durable card. */
 const CLEAN_ENDS: Readonly<Record<string, true | undefined>> = { verified: true, "no-changes": true, unreviewed: true, "no-declared-results": true };
+/** The run's active minutes: wall time less every pause spent waiting for the user. */
 function minutesOf(run: RunRecord): number | undefined {
-	const start = Date.parse(run.startedAt);
-	const end = typeof run.endedAt === "string" ? Date.parse(run.endedAt) : Number.NaN;
-	if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
-	return (end - start) / 60_000;
+	if (!Number.isFinite(Date.parse(run.startedAt))) return undefined;
+	return activeMs(run) / 60_000;
 }
 
 function toneOf(run: RunRecord, facts: ResultFacts, open: number, residual: number): InfoTone {
@@ -483,6 +484,27 @@ export function closeoutBrief(run: RunRecord, options: { resumable?: boolean; in
 	}
 	const openTotal = Object.values(open).reduce((sum, n) => sum + n, 0);
 	const residual = residualOf(run, stored, openLanes, fact);
+	// 5.3: whether the director's last answer is enough, so a final turn would state nothing new. Stricter than the
+	// one-line `settled` below in three ways: an end without a review (`unreviewed`) is not clean, nor is a plan-less
+	// `no-declared-results` that recorded worker changes without a review pass, and the checkout qualification and a
+	// ten-minute duration are not risks. Asked-for helper activity is a fact the director already received, not a risk.
+	const reviewed = (Array.isArray(run.agents) ? run.agents : []).some(agent => (agent.review?.passed ?? 0) > 0);
+	const changed = (Array.isArray(run.agents) ? run.agents : []).some(agent => (agent.changes ?? 0) > 0);
+	const cleanReason =
+		run.endReason === "verified" ||
+		run.endReason === "no-changes" ||
+		(run.endReason === "no-declared-results" && (!changed || reviewed));
+	const cleanEnd =
+		cleanReason &&
+		run.status !== "budget-exceeded" &&
+		openTotal === 0 &&
+		!stale &&
+		progress.counts.excluded === 0 &&
+		fact.retained.count === 0 &&
+		fact.captureUnknown === undefined &&
+		fact.stormStops === undefined &&
+		!integrationHasObservations(fact.integration) &&
+		residual.every(line => line.startsWith(CHECKOUT_PLACEMENT_NOTE));
 	// Work that happened outside the declared results is a fact the card names, never a risk: asked-for helper activity
 	// is drawn as a normal fact line and shapes neither the tone nor the residual list. Arrivals nobody asked for and
 	// the user's own turns stay warnings; the two kinds are never merged into one count (B8).
@@ -549,9 +571,12 @@ export function closeoutBrief(run: RunRecord, options: { resumable?: boolean; in
 	}
 	const target = stored?.target;
 	const goal = goalTotals(run, Date.now());
+	const active = activeMs(run);
 	return {
 		runId: run.runId,
 		tier,
+		activeMs: active,
+		clean: cleanEnd,
 		retained: fact.retained,
 		...(fact.stormStops === undefined ? {} : { stormStops: fact.stormStops }),
 		...(fact.captureUnknown === undefined ? {} : { captureUnknown: fact.captureUnknown }),
@@ -593,7 +618,7 @@ export function closeoutBrief(run: RunRecord, options: { resumable?: boolean; in
 const ABSOLUTE_TOKEN = /(^|[\s"'`(\[{=,;])(?:~[\\/]|[A-Za-z]:[\\/]|[\\/][^\s"'`()\[\]{},;\\/]+[\\/])[^\s"'`()\[\]{},;]*/g;
 
 /** Model-context text: one line, bounded, no markup that could close a surrounding block, no absolute path. */
-function scrub(value: unknown, max: number): string {
+export function scrub(value: unknown, max: number): string {
 	const text = clean(value, 10_000)
 		.replace(ABSOLUTE_TOKEN, (_match, lead: string) => `${lead}‹경로›`)
 		.replace(/</g, "‹")
@@ -604,7 +629,7 @@ function scrub(value: unknown, max: number): string {
 const encoder = new TextEncoder();
 const bytesOf = (text: string): number => encoder.encode(text).length;
 
-function clipBytes(text: string, max: number): string {
+export function clipBytes(text: string, max: number): string {
 	if (bytesOf(text) <= max) return text;
 	let out = "";
 	let used = bytesOf("…");

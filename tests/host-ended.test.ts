@@ -4,11 +4,13 @@
  * ended while it was going, and it stays exactly as resumable as before.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { readFile } from "node:fs/promises";
+import * as path from "node:path";
 import { stopDeadRuns } from "../src/runtime/janitor.ts";
 import { closeoutHandoff } from "../src/runtime/closeout.ts";
 import { CONTINUATION_HEAD, EARLIER_REQUEST_MARKER, findResumeCandidate, noteResumePointer } from "../src/runtime/resume.ts";
 import { endLabel, END_STATUS } from "../src/runtime/rounds.ts";
-import { readRun, resumableRun, writeRun } from "../src/runtime/run.ts";
+import { readRun, resumableRun, runsDir, writeRun } from "../src/runtime/run.ts";
 import { loadProjectState } from "../src/state.ts";
 import type { RunRecord } from "../src/types.ts";
 import { resumeRunLine } from "../src/view/render.ts";
@@ -71,6 +73,36 @@ describe("a run found dead at the next start", () => {
 		const esc = { ...found, endReason: "interrupted" as const };
 		expect(resumeRunLine(esc)).not.toContain(endLabel("host-ended"));
 		expect(closeoutHandoff(esc)).not.toContain("host-ended");
+	});
+
+	test("a run found dead in a wait closes it: no waiting is left and the open pause joins pausedMs", async () => {
+		const waiting = crashed({
+			pausedMs: 5 * 60_000,
+			waiting: { since: "2026-11-26T05:20:00.000Z", cause: "stalled", round: 2, idleSince: "2026-11-26T05:30:00.000Z" },
+		});
+		await writeRun(sessionDir, waiting);
+		await stopDeadRuns({ sessionDir, alive: () => false });
+		const stored = JSON.parse(await readFile(path.join(runsDir(sessionDir), `${waiting.runId}.json`), "utf8")) as RunRecord;
+		// 05:30 to 06:03:21 is 33 min 21 s on top of the closed five minutes.
+		expect(stored).toMatchObject({
+			status: "stopped",
+			endReason: "host-ended",
+			endedAt: "2026-11-26T06:03:21.000Z",
+			pausedMs: 5 * 60_000 + 33 * 60_000 + 21_000,
+		});
+		expect(stored.waiting).toBeUndefined();
+		expect(resumableRun((await readRun(sessionDir, waiting.runId))!)).toBe(true);
+	});
+
+	test("a wait with no open pause still leaves a closed record with no waiting and no invented pause", async () => {
+		const waiting = crashed({ waiting: { since: "2026-11-26T05:20:00.000Z", cause: "interrupt", round: 2 } });
+		await writeRun(sessionDir, waiting);
+		await stopDeadRuns({ sessionDir, alive: () => false });
+		const stored = JSON.parse(await readFile(path.join(runsDir(sessionDir), `${waiting.runId}.json`), "utf8")) as RunRecord;
+		expect(stored.status).toBe("stopped");
+		expect(stored.waiting).toBeUndefined();
+		expect("pausedMs" in stored).toBe(false);
+		expect(resumableRun((await readRun(sessionDir, waiting.runId))!)).toBe(true);
 	});
 
 	test("a run whose process is still alive is left alone", async () => {

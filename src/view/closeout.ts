@@ -85,11 +85,12 @@ function spanText(ms: number): string {
 }
 
 /** `42분`, `1시간 5분`, `1분 미만`; undefined when either end is missing or unreadable. */
-export function closeoutDuration(startedAt: string, endedAt: string | undefined): string | undefined {
+export function closeoutDuration(startedAt: string, endedAt: string | undefined, pausedMs = 0): string | undefined {
 	if (endedAt === undefined) return undefined;
 	const ms = Date.parse(endedAt) - Date.parse(startedAt);
 	if (!Number.isFinite(ms) || ms < 0) return undefined;
-	return spanText(ms);
+	const paused = Number.isFinite(pausedMs) && pausedMs > 0 ? pausedMs : 0;
+	return spanText(Math.max(0, ms - paused));
 }
 
 /**
@@ -181,7 +182,12 @@ export function renderCloseout(
 	showChoices: boolean,
 ): { markdown: string; info: InfoLine[] } {
 	const out = new Builder();
-	const duration = closeoutDuration(brief.startedAt, brief.endedAt);
+	// The brief's active time is the wall span less every pause; a brief built without it falls back to the span.
+	const active = brief.activeMs;
+	const duration =
+		active !== undefined && Number.isFinite(active)
+			? spanText(Math.max(0, active))
+			: closeoutDuration(brief.startedAt, brief.endedAt);
 	if (brief.tier !== "card") {
 		officialLine(brief, duration, out);
 		return out.result();

@@ -258,10 +258,18 @@ export async function stopDeadRuns(input: DeadRunSweep): Promise<void> {
 		// Only a stale record of the very process that is ending is not the host's death. A record that names no process
 		// (older Storm, or a process the sweep was not told) is probed and closed here too, and its host is gone as well.
 		const hostEnded = !(record.process !== undefined && record.process === input.process);
+		const endedAt = record.updatedAt ?? record.startedAt;
+		// A wait the host died in is closed here: its open pause belongs in the sum, and a closed record carries no wait.
+		const { waiting, ...closed } = record;
+		const idleSince = waiting?.idleSince === undefined ? Number.NaN : Date.parse(waiting.idleSince);
+		const end = Date.parse(endedAt);
+		const idleMs = Number.isFinite(idleSince) && Number.isFinite(end) ? Math.max(0, end - idleSince) : 0;
+		const pausedMs = idleMs === 0 ? record.pausedMs : Math.max(0, (record.pausedMs ?? 0) + idleMs);
 		await writeRun(input.sessionDir, {
-			...record,
+			...closed,
 			status: "stopped",
-			endedAt: record.updatedAt ?? record.startedAt,
+			endedAt,
+			...(pausedMs === undefined ? {} : { pausedMs }),
 			...(hostEnded && record.endReason === undefined ? { endReason: "host-ended" as const } : {}),
 		});
 	}
