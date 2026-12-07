@@ -696,6 +696,12 @@ export interface StatusView {
 	run?: RunRecord;
 	/** Live phase of `run`, view-only; absent when the controller cannot say, so no phase is claimed. */
 	runPhase?: RunPhase;
+	/** View-only: the round Storm sent that is in flight, when one is. */
+	runRound?: number;
+	/** View-only: result rows set aside until the user asks for them again. */
+	setAside?: number;
+	/** View-only: workers still finishing after the end was decided, and when the wait began. */
+	settling?: { workers: number; since: string };
 	/** The most recent finished run. */
 	lastRun?: RunRecord;
 	/** Bounded final facts, supplied only after the model status caller validates the run's native session and target. */
@@ -1000,6 +1006,20 @@ export interface RunAdjustment {
 	takenAt?: string;
 }
 
+/** Why a run waits for the user; a run's wait is a running record with this cause. */
+export type WaitCause = "stalled" | "blocked" | "interrupt" | "send-failed" | "job-fence" | "lease" | "config";
+
+/** The wait a running record is in; absent while the run is active. */
+export interface RunWaitingState {
+	/** ISO 8601 of entering the wait. */
+	since: string;
+	cause: WaitCause;
+	/** The round count when the wait began (`record.turns`). */
+	round: number;
+	/** ISO 8601 start of the open pause: present while waiting with no live work. */
+	idleSince?: string;
+}
+
 /** `<sessionDir>/state/runs/<runId>.json`: what one Storm run did and under which approval. */
 export interface RunRecord {
 	schema: "storm.run/v1";
@@ -1056,6 +1076,12 @@ export interface RunRecord {
 	blockedFollowUps?: number;
 	/** ISO 8601 of the last write while the run was active: the end time of a run whose process died. */
 	updatedAt?: string;
+	/** Meaningful only while `status` is "running": the wait the run is in. */
+	waiting?: RunWaitingState;
+	/** Sum of closed pauses (ms): time spent waiting for the user, not working. A finite number, never negative. */
+	pausedMs?: number;
+	/** Configs this run was bound to before the current one, oldest first; `configHash` is the one now bound. */
+	configHistory?: { hash: string; until: string }[];
 	/** Artifacts dir of the main session that ran it (`<session>/`): where its subagents' records live. */
 	artifactsDir?: string;
 	/** "<pid>:<process start ms>" of the omp process that ran it; agents of another process are not live here. */
@@ -1192,6 +1218,10 @@ export interface CloseoutBrief {
 	readonly actions: readonly CloseoutAction[];
 	/** The whole goal's use when this run continues an earlier one, this run included. */
 	readonly goal?: { runs: number; usd: number; ms: number; turns: number };
+	/** Time the run actually worked (ms): wall time less every pause spent waiting for the user. */
+	readonly activeMs?: number;
+	/** Whether the director's last answer is enough: no risk is left for a final turn to state (5.3절). */
+	readonly clean?: boolean;
 }
 
 export interface RunJob {
