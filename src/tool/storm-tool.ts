@@ -1,7 +1,7 @@
 /**
  * The `storm` tool of the main session: `run` queues a Storm run for the end of the turn, `plan` puts a run plan in
- * force (refusing one past the approved bounds), `brief` stages the director's closeout for the current run,
- * `status` and `agents` report. Team changes are not here: the user makes them through `/storm`.
+ * force (refusing one past the approved bounds), `status` and `agents` report. Team changes are not here: the user
+ * makes them through `/storm`.
  */
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
@@ -31,16 +31,7 @@ import { runSpec } from "../request/args.ts";
 import { LANE_ROLES, ROLES, roleTitle } from "../roles.ts";
 import type { PreflightItem } from "../report/preflight.ts";
 import { batchWriteNeed, type TaskIsolationHost } from "../runtime/lanes.ts";
-import {
-	CLOSEOUT_NEXT_COUNT,
-	CLOSEOUT_NEXT_MAX,
-	CLOSEOUT_RESULT_MAX,
-	CLOSEOUT_TEXT_MAX,
-	CLOSEOUT_WHY_MAX,
-	type CloseoutNext,
-	closeoutSessionId,
-	parseCloseout,
-} from "../runtime/closeout.ts";
+import { closeoutSessionId } from "../runtime/closeout.ts";
 import { PLANLESS_NO_TURN_TIME } from "../runtime/planless.ts";
 import { LANE_ADDRESS_HINT, PLAN_LANE_NAMES_SHOWN, PLAN_WORKER_COUNT_NOTE } from "../runtime/contract-text.ts";
 import { continuedHandoffText } from "../runtime/resume.ts";
@@ -85,14 +76,13 @@ export type StormToolInput = { action: StormToolAnyAction } & {
 	[K in Exclude<keyof StormToolParams, "action">]?: StormToolParams[K] | undefined;
 } & StormToolIntegrationFields;
 
-const ACTIONS = ["run", "plan", "execute", "brief", "status", "agents", "continue", "candidates", "integrate"] as const satisfies readonly StormToolAnyAction[];
+const ACTIONS = ["run", "plan", "execute", "status", "agents", "continue", "candidates", "integrate"] as const satisfies readonly StormToolAnyAction[];
 const CANDIDATE_ID_MESSAGE = "c1_ 뒤에 소문자 16진수 64자를 쓰는 정확한 후보 id여야 합니다.";
 const RUN_ID_MESSAGE = "영문·숫자로 시작하는 120자 이하의 실행 id여야 합니다.";
 const ROLE_IDS = ROLES.map((r) => r.id) as [RoleId, ...RoleId[]];
 const LANE_KINDS = Object.keys(LANE_ROLES) as [LaneKind, ...LaneKind[]];
 const RESULT_KIND_IDS = RESULT_KINDS as unknown as [LaneResultKind, ...LaneResultKind[]];
 const LANE_NEED_IDS = LANE_NEEDS as unknown as [LaneNeed, ...LaneNeed[]];
-const NEXT_KINDS = ["resume", "run", "user"] as const satisfies readonly CloseoutNext["kind"][];
 
 /** The bundled agent definitions: the same files the start reads the worker's tools from. */
 const PLUGIN_AGENTS_DIR = fileURLToPath(new URL("../../agents/", import.meta.url));
@@ -101,9 +91,8 @@ const DESCRIPTION = `OMP Storm: plan, delegate, close approved work.
 - run {task}: queue the request, then end the turn.
 - plan {plan}: opens this turn's run. Lanes declare results; dependsOn waits for proof. A replan keeps name, kind, role, job, files and goal; progress is status only.
 - execute {lanes}: approved job lanes, not AI workers; exit and an exact stdout marker prove execution only.
-- brief {brief}: stage result, verification, remaining? and 0-3 next, best first; never verifies or ends the run.
 - status: team, approval, runs, approved jobs and this run's plan with each result's state.
-- continue: reopen an interrupted run once the user asked to go on; plan rules, results carried.
+- continue: reopen a closed unfinished run once the user asked to go on; an open run continues with any user message.
 - agents: existing workers and follow-up allowance.
 - candidates/integrate: read this run's isolated candidates, or explicitly land exact current-run ids under this live turn.
 Team changes: /storm.`;
@@ -198,36 +187,6 @@ function stormParams(z: Zod): StormToolSchema {
 			})
 			.optional()
 			.describe("plan: lanes and workers"),
-		brief: z
-			.object({
-				result: z.string().max(CLOSEOUT_RESULT_MAX).describe("delivered, with locations"),
-				verification: z.string().max(CLOSEOUT_TEXT_MAX).describe("What proves it, with locations"),
-				remaining: z.string().max(CLOSEOUT_RESULT_MAX).optional().describe("Still open; omit if none"),
-				next: z
-					.array(
-						z
-							.object({
-								kind: z.enum(NEXT_KINDS),
-								task: z.string().max(CLOSEOUT_NEXT_MAX).optional(),
-								why: z.string().max(CLOSEOUT_WHY_MAX).optional(),
-								text: z.string().max(CLOSEOUT_NEXT_MAX).optional(),
-							})
-							.strict(),
-					)
-					.max(CLOSEOUT_NEXT_COUNT)
-					.optional()
-					.describe("0-3 distinct, best first"),
-			})
-			.transform(value => {
-				const { remaining, next, ...rest } = value;
-				// Explicit undefined fields are dropped so the domain parser sees only what was sent.
-				const directions = (next ?? []).map(item =>
-					Object.fromEntries(Object.entries(item).filter(([, field]) => field !== undefined)),
-				) as unknown as CloseoutNext[];
-				return remaining === undefined ? { ...rest, next: directions } : { ...rest, remaining, next: directions };
-			})
-			.optional()
-			.describe("brief: result, verification, next"),
 	});
 }
 
@@ -243,7 +202,7 @@ export function createStormTool(
 		loadMode: "essential",
 		// Off until a Storm project's main session turns it on, so other sessions never carry its schema.
 		defaultInactive: true,
-		// Reports change nothing; a run, a plan or a staged brief does.
+		// Reports change nothing; a run or a plan does.
 		approval: (args) => (isRecord(args) && (args.action === "status" || args.action === "agents") ? "read" : "write"),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			// Storm data belongs to one native main session. A child's own session is never a Storm session, and a host
@@ -277,15 +236,9 @@ const AUTO_RUN_REJECTED =
 	"run은 턴이 끝난 뒤 시작할 실행을 예약하는데, 자동 위임에서는 이번 턴이 실행의 첫 라운드라 예약하지 않았습니다. 이번 사용자 요청의 계획을 plan으로 제출하세요. 계획이 같은 턴에서 실행을 열고, 그 범위 안에서 승인된 워커를 스폰할 수 있습니다.";
 const AUTO_NO_TASK =
 	"자동 위임에서 실행을 열 사용자 요청을 찾지 못했습니다. 계획을 저장하지 않았습니다. 사용자에게 요청을 새로 입력해 달라고 안내하세요. 사진이나 첨부만 있고 글이 없는 요청은 실행으로 열 수 없습니다.";
-const BRIEF_INVALID =
-	"마무리 보고가 올바르지 않습니다. result(결과)와 verification(검증 근거)을 증거 위치와 함께 한 줄씩 적고, next는 서로 다른 0~3개로 다시 제출하세요. 이어 가기는 {kind:\"resume\"}, 새 범위 작업은 {kind:\"run\", task}, 사용자가 직접 할 일은 {kind:\"user\", text}입니다.";
-const BRIEF_NO_HOST =
-	"이 호스트에서는 마무리 보고를 준비할 수 없습니다. 보고 내용은 응답에 직접 적고, 실행 종료는 Storm에 맡기세요.";
 const INTEGRATION_UNAVAILABLE =
 	"이 세션에는 격리 통합 기록이나 쓰기 권한이 연결되어 있지 않습니다. 후보를 만들려면 관리 격리 실행을 시작해야 하고, 그 경로가 이 호스트에서 증명되지 않으면 아무것도 시작하지 않습니다. /storm status로 현재 실행을 확인하세요.";
 const INTEGRATION_SELECTION_REQUIRED = `통합할 후보 id를 1~${INTEGRATION_SELECTION_MAX}개 정확히 넣으세요. 전체·범위·암시적 선택은 받지 않습니다.`;
-const BRIEF_STAGED =
-	"마무리 보고를 준비했습니다. 최종 판정과 실행 종료는 Storm 검증 게이트가 결정하고, 실행이 끝나면 Storm이 공식 결과를 먼저 보여줍니다. 짧고 깨끗하게 끝나면 한 줄 기록만 남으니 평소처럼 설명하고, 미해결·잔여 위험이 있거나 오래 걸린 실행은 카드에 이 보고의 결과와 남은 일이 실리므로 응답은 짧게 마치세요. 응답에 번호 목록을 다시 쓰지 말고, 검증 전에는 검증됐다고 말하지 마세요. 이후 라운드에서 결과가 바뀌면 새 보고로 다시 제출하세요.";
 
 /**
  * The turn's user request, or the refusal that says there is none. Every automatic start (a first plan, a continuation)
@@ -299,10 +252,42 @@ function userTurnTask(host: StormToolHost, refusal: string): { task: string; sta
 
 const CONTINUE_MANUAL =
 	"자동 위임이 꺼져 있어 이어 가기는 사용자만 합니다. 사용자가 /storm 에서 이어 가기를 고르면 중단된 실행을 이어 갑니다. 자동 위임을 켜는 것도 /storm 입니다.";
+/** A host that cannot say whether this session directs a run keeps the old refusal. */
 const CONTINUE_ACTIVE = "이 세션에 이미 실행이 진행 중이라 이어 가지 않았습니다.";
 const CONTINUE_NO_TURN =
 	"이어 갈 근거가 되는 이번 사용자 요청을 찾지 못했습니다. 이어 가지 않았습니다. 사용자에게 이어 가라고 다시 말해 달라고 안내하세요.";
 const CONTINUE_NO_HOST = "이 호스트에서는 중단된 실행을 이어 갈 수 없습니다. 사용자가 /storm 에서 이어 가기를 고르게 안내하세요.";
+
+/** The director's own plan in force, appended when the host has one to show. */
+function withPlan(host: StormToolHost, text: string): string {
+	const view = host.planView?.();
+	const plan = view === undefined ? undefined : renderPlanView(view);
+	return plan === undefined ? text : `${text}\n\n${plan}`;
+}
+
+/**
+ * The reply for a run this session already directs: `continue` is answered as guidance and `run` as a refusal, so
+ * both say where the user's work belongs. A draining run is still open, but claiming it continues would be false.
+ * Undefined when no run is open, or when the host cannot say.
+ */
+function openRunReply(host: StormToolHost, action: "run" | "continue"): StormToolReply | undefined {
+	const ending = host.runtime.runEnding?.() === true;
+	const active = host.runtime.runActive?.() === true;
+	if (!ending && !active) return undefined;
+	const id = host.runtime.activeRunId?.();
+	const run = id === undefined ? "실행" : `실행(${id})`;
+	// josa-ok: `run` is "실행" or "실행(<id>)"; both end in 실행 and take 이.
+	if (ending) return rejected(`Storm ${run}이 끝나는 중입니다. 닫힌 뒤 다시 요청하세요.`);
+	if (action === "run") {
+		return rejected(
+			`열려 있는 ${run}이 있어 새 실행을 예약하지 않았습니다. 이 요청은 이 실행에서 처리하세요. 레인을 더하거나 계획 없이 task로 보내면 됩니다.`, // josa-ok: same fixed noun, the id in parentheses
+		);
+	}
+	return {
+		outcome: "ok",
+		text: withPlan(host, `열려 있는 ${run}이 그대로 이어집니다. 새 실행을 열지 않았습니다. 새 일은 이 실행에 레인을 더하거나 계획 없이 task로 보내세요.`), // josa-ok: same fixed noun
+	};
+}
 
 /** What a continued run carried over, in the words the director acts on. Facts and the next step, no plan dump. */
 function continuedText(runId: string, carried: ContinuedRun): string {
@@ -323,6 +308,9 @@ function continuedText(runId: string, carried: ContinuedRun): string {
  * host's start. The bounds a plan is held to apply to the old plan inside the start.
  */
 async function continueRun(host: StormToolHost): Promise<StormToolReply> {
+	// An open run is this session's own run: it continues with any user message, so this action starts nothing.
+	const open = openRunReply(host, "continue");
+	if (open !== undefined) return open;
 	if (host.auto?.().enabled !== true) return rejected(CONTINUE_MANUAL);
 	if (host.runtime.runActive?.() !== false) return rejected(CONTINUE_ACTIVE);
 	const turn = userTurnTask(host, CONTINUE_NO_TURN);
@@ -354,15 +342,16 @@ export async function runStormTool(host: StormToolHost, params: StormToolInput, 
 		case "status": {
 			const text = await host.statusText({ quota: false });
 			// The plan in force, as submitted, with the states Storm holds: the director's own plan, without a worker.
-			const view = host.planView?.();
-			const plan = view === undefined ? undefined : renderPlanView(view);
-			return { outcome: "ok", text: plan === undefined ? text : `${text}\n\n${plan}` };
+			return { outcome: "ok", text: withPlan(host, text) };
 		}
 		case "agents": {
 			const rows = agentRows(host.runtime.agents());
 			return { outcome: "ok", text: renderAgentRows(rows, host.now()) };
 		}
 		case "run": {
+			// A run is open or draining: no second run starts, so the reply says where this request belongs.
+			const open = openRunReply(host, "run");
+			if (open !== undefined) return open;
 			if (host.auto?.().enabled === true) return rejected(AUTO_RUN_REJECTED);
 			const spec = runSpec(params.task ?? "");
 			if (!spec.ok) return rejected(spec.error);
@@ -387,15 +376,6 @@ export async function runStormTool(host: StormToolHost, params: StormToolInput, 
 			}
 			const reply = await host.runtime.executeJobs?.(lanes, signal);
 			return reply?.ok === true ? { outcome: "ok", text: reply.text } : rejected(reply?.reason ?? "이 호스트는 정형 실행을 지원하지 않습니다.");
-		}
-		case "brief": {
-			// Brief only stages a closeout for the current run: it never opens, plans, approves, or ends anything.
-			const draft = parseCloseout(params.brief);
-			if (draft === undefined) return rejected(BRIEF_INVALID);
-			const staged = host.runtime.submitCloseout?.(draft);
-			if (staged === undefined) return rejected(BRIEF_NO_HOST);
-			if (!staged.ok) return rejected(staged.reason);
-			return { outcome: "ok", text: BRIEF_STAGED };
 		}
 		case "candidates": {
 			const integration = host.integration;

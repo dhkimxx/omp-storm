@@ -4,7 +4,6 @@
  * approvals.
  */
 import type { PreflightReport } from "../report/preflight.ts";
-import type { CloseoutDraft } from "../runtime/closeout.ts";
 import type { TaskIsolationHost } from "../runtime/lanes.ts";
 import type { ProjectState } from "../state.ts";
 import type { AgentEntry, RunPlan, RunSpec } from "../types.ts";
@@ -147,13 +146,15 @@ export interface StormToolHost {
 		setRunPlan(plan: RunPlan): { ok: true } | { ok: false; reason: string } | Promise<{ ok: true } | { ok: false; reason: string }>;
 		/** Executes already planned named jobs, not arbitrary commands. */
 		executeJobs?(lanes: readonly string[], signal?: AbortSignal): Promise<{ ok: true; text: string } | { ok: false; reason: string }>;
-		/**
-		 * Holds the director's closeout for this session's current run until it settles; a later brief replaces it.
-		 * Optional for hosts without the closeout runtime, which the tool then refuses.
-		 */
-		submitCloseout?(draft: CloseoutDraft): { ok: true } | { ok: false; reason: string };
 		/** Whether this session itself directs a run now; another session's run in the same repo is not this one. */
 		runActive?(): boolean;
+		/** The run this session directs now, when the host can name it; absent, or undefined, outside a run. */
+		activeRunId?(): string | undefined;
+		/**
+		 * Whether the run this session directs is draining (its end is settled and live work is finishing). The tool
+		 * answers "it is ending" instead of claiming the run continues. Unwired until the controller exposes it.
+		 */
+		runEnding?(): boolean;
 		/**
 		 * Automatic delegation only: opens a run for this turn's user request with `plan` already in force. It sends
 		 * no handoff; the in-flight turn is the run's first round. `turnStartedAt` is when that request's message

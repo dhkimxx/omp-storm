@@ -74,11 +74,27 @@ describe("run contract: routine work and the cheaper role", () => {
 	});
 });
 
+describe("run contract: the retired brief and the waiting rule", () => {
+	test("no rule stages `storm brief`, and a quiet turn is explained as waiting for the user", () => {
+		const text = buildHandoff({ ...base, config: five });
+		expect(text).not.toContain("storm brief");
+		expect(rules(text).filter(line => line.includes("stays open and waits for the user"))).toHaveLength(1);
+	});
+
+	test("the last round promises no wait it cannot keep: that turn ends the run", () => {
+		const capped = buildHandoff({ ...base, config: five, maxRounds: 1 });
+		expect(capped).not.toContain("stays open and waits for the user");
+		// An uncapped run can always wait.
+		const { maxRounds: _capped, ...uncapped } = base;
+		expect(buildHandoff({ ...uncapped, config: five })).toContain("stays open and waits for the user");
+	});
+});
+
 describe("run contract: size", () => {
 	test("the five-role contract with a budget and both isolation modes stays within the bound the other contract tests hold", () => {
 		for (const isolation of ["shared", "isolated"] as const) {
 			const text = buildHandoff({ ...base, config: { ...five, isolation, budget: { perRunUsd: 5, onExceed: "block-spawns" } } });
-			expect(text.length, isolation).toBeLessThanOrEqual(1_400);
+			expect(text.length, isolation).toBeLessThanOrEqual(1_450);
 			expect(text).toContain(DECIDE_BEFORE_STOP);
 		}
 	});

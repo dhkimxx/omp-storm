@@ -4991,8 +4991,11 @@ describe("the director continues an interrupted run through the hooks", () => {
 		// Inside the turn that is running: no handoff message and no dialog.
 		expect(omp.sent).toEqual([]);
 		expect(omp.selects).toEqual([]);
-		// A second continue in the same turn is refused: a run is active.
-		expect((await omp.toolReply({ action: "continue" }, main)).outcome).toBe("rejected");
+		// A second continue in the same turn starts nothing: the run is open, so the answer points into it.
+		const again = await omp.toolReply({ action: "continue" }, main);
+		expect(again.outcome).toBe("ok");
+		expect(again.text).toContain(nextId as string);
+		expect(again.text).toContain("그대로 이어집니다");
 		expect(await startedRuns()).toEqual([nextId as string]);
 		await omp.emit("session_shutdown", {}, main);
 	});

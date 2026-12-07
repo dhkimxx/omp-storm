@@ -1492,7 +1492,7 @@ export interface AnalysisContext {
 
 // ── storm tool (implemented in src/tool) ────────────────────────────────────────────────────
 
-export type StormToolAction = "run" | "plan" | "execute" | "brief" | "status" | "agents" | "continue";
+export type StormToolAction = "run" | "plan" | "execute" | "status" | "agents" | "continue";
 
 /** A run plan as the director sends it; `validatePlan` checks it and resolves roles and workers. */
 export interface PlanRequest {
@@ -1521,8 +1521,6 @@ export interface StormToolParams {
 	plan?: PlanRequest;
 	/** execute: exact lane names from the active plan; no model-supplied commands. */
 	lanes?: string[];
-	/** brief: results and the next directions for the current run, held until it actually settles. */
-	brief?: CloseoutDraft;
 	/** run: the user's request, verbatim */
 	task?: string;
 }

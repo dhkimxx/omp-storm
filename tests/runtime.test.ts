@@ -246,13 +246,13 @@ describe("handoff", () => {
 	};
 	const teamLines = (text: string): string[] => text.split("\n").filter(l => /^- storm-[a-z]+: /.test(l));
 
-	test("a five-role team's handoff is at most 1,400 characters, budget and docs included", () => {
+	test("a five-role team's handoff is at most 1,450 characters, budget and docs included", () => {
 		const text = buildHandoff({ ...base, config: { ...five, budget: { perRunUsd: 5, onExceed: "block-spawns" } } });
-		expect(text.length).toBeLessThanOrEqual(1400);
+		expect(text.length).toBeLessThanOrEqual(1450);
 		expect(teamLines(text)).toHaveLength(5);
-		expect(buildHandoff({ ...base, config: { ...five, isolation: "isolated" } }).length).toBeLessThanOrEqual(1400);
+		expect(buildHandoff({ ...base, config: { ...five, isolation: "isolated" } }).length).toBeLessThanOrEqual(1450);
 		// The longest fixed part without a task still fits the bound.
-		expect(buildHandoff({ ...base, config: five, task: "" }).length).toBeLessThanOrEqual(1400);
+		expect(buildHandoff({ ...base, config: five, task: "" }).length).toBeLessThanOrEqual(1450);
 	});
 
 	test("structure: the tag with run id and short hash, the task verbatim, team lines, rules, the closing tag", () => {
@@ -272,7 +272,9 @@ describe("handoff", () => {
 		expect(rules(text).some(l => l.includes("`progress`"))).toBe(false);
 		// The decision point before stopping is in the contract exactly once.
 		expect(rules(text).filter(l => l.includes(DECIDE_BEFORE_STOP))).toHaveLength(1);
-		expect(rules(text).some(l => l.includes("`storm brief`") && l.includes("after it settles"))).toBe(true);
+		// The retired brief step is gone; a quiet turn is explained as waiting for the user instead.
+		expect(rules(text).some(l => l.includes("`storm brief`"))).toBe(false);
+		expect(rules(text).some(l => l.includes("stays open and waits for the user"))).toBe(true);
 		expect(rules(text).every(l => l.startsWith("- "))).toBe(true);
 	});
 

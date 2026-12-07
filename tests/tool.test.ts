@@ -6,7 +6,6 @@ import { NEEDS_APPROVAL } from "../src/proposals/decide.ts";
 import { APPROVE } from "../src/proposals/present.ts";
 import { runChange } from "../src/request/actions.ts";
 import { agentRows, renderAgentRows } from "../src/report/agents.ts";
-import { CLOSEOUT_NEXT_MAX, CLOSEOUT_RESULT_MAX, CLOSEOUT_TEXT_MAX, type CloseoutDraft } from "../src/runtime/closeout.ts";
 import { CONTINUE_SAME_TURN } from "../src/runtime/controller.ts";
 import type { ProjectState } from "../src/state.ts";
 import type { RunRequestResult, StormToolHost } from "../src/tool/host.ts";
@@ -74,18 +73,22 @@ const agentEntry = (over: Partial<AgentEntry> = {}): AgentEntry =>
 describe("tool definition", () => {
 	const tool = createStormTool(zod, () => fakeHost().host);
 
-	test("exposes run, plan, execute, brief, status, agents and continue without adding team changes", () => {
+	test("exposes run, plan, execute, status, agents and continue without adding team changes", () => {
 		expect(tool).toMatchObject({ name: "storm", label: "Storm", loadMode: "essential", defaultInactive: true });
-		for (const action of ["run", "plan", "execute", "brief", "status", "agents", "continue"]) expect(tool.parameters.safeParse({ action }).success).toBe(true);
+		for (const action of ["run", "plan", "execute", "status", "agents", "continue"]) expect(tool.parameters.safeParse({ action }).success).toBe(true);
+		// The retired brief action is gone from the schema, not merely refused by the handler.
+		expect(tool.parameters.safeParse({ action: "brief" }).success).toBe(false);
+		expect(tool.parameters.safeParse({ action: "brief", brief: { result: "r", verification: "v" } }).success).toBe(false);
 		const gone = ["models", "priority", "workers", "reselect", "quota", "trial", "budget", "settings", "propose", "delete-everything"];
 		for (const action of gone) expect(tool.parameters.safeParse({ action }).success).toBe(false);
 	});
 
-	test("the description fits in 900 characters and names the brief, progress and dependencies", () => {
+	test("the description fits in 900 characters and names progress, dependencies and the open-run rule", () => {
 		expect(tool.description.length).toBeLessThanOrEqual(900);
-		expect(tool.description).toContain("brief");
 		expect(tool.description).toContain("progress");
 		expect(tool.description).toContain("dependsOn");
+		expect(tool.description).not.toContain("brief");
+		expect(tool.description).toContain("an open run continues with any user message");
 	});
 
 	test("the provider-serialized tool stays under the 4,904-byte review baseline", () => {
@@ -98,26 +101,17 @@ describe("tool definition", () => {
 		expect(Buffer.byteLength(serialized, "utf8")).toBeLessThanOrEqual(4_904);
 	});
 
-	test("the schema accepts run fields but strips modes and unknown top-level fields", () => {
-		const draft = { result: "r", verification: "v", next: [{ kind: "run", task: "a" }, { kind: "resume" }, { kind: "user", text: "c" }] };
+	test("the schema accepts run fields and strips modes, the retired brief and unknown top-level fields", () => {
+		const draft = { result: "r", verification: "v" };
 		const parsed = tool.parameters.parse({ action: "run", task: "t", plan: { lanes: [] }, brief: draft, mode: "loop", iterations: 3, minutes: 5, tokenBudget: 10 });
-		expect(Object.keys(parsed).sort()).toEqual(["action", "brief", "plan", "task"]);
+		expect(Object.keys(parsed).sort()).toEqual(["action", "plan", "task"]);
+		expect(parsed).not.toHaveProperty("brief");
 		expect(parsed).not.toHaveProperty("mode");
 		expect(parsed).not.toHaveProperty("until");
 		expect(parsed).not.toHaveProperty("while");
 		expect(tool.parameters.safeParse({ action: "run", task: "t", mode: "forever" }).success).toBe(true);
-
-		// brief.next is 0-3 typed directions; plain strings are not accepted from the model.
-		expect(tool.parameters.safeParse({ action: "brief", brief: draft }).success).toBe(true);
-		expect(tool.parameters.parse({ action: "brief", brief: { result: "r", verification: "v" } }).brief).toEqual({ result: "r", verification: "v", next: [] });
-		const four = [1, 2, 3, 4].map(i => ({ kind: "run", task: `t${i}` }));
-		for (const next of [["a", "b", "c"], four, [{ kind: "stop" }], [{ kind: "run", task: "a", extra: 1 }]]) {
-			expect(tool.parameters.safeParse({ action: "brief", brief: { result: "r", verification: "v", next } }).success).toBe(false);
-		}
-		// Explicit undefined optional fields never reach the domain parser.
-		expect(tool.parameters.parse({ action: "brief", brief: { result: "r", verification: "v", next: [{ kind: "resume" }] } }).brief?.next).toEqual([{ kind: "resume" }]);
 		expect(tool.parameters.safeParse({ action: "plan", plan: { lanes: [{ name: "core", kind: "code", progress: "절반" }] } }).success).toBe(true);
-		// The schema caps match the domain parser, so an oversized label or brief fails before the action runs.
+		// The schema caps match the domain parser, so an oversized label fails before the action runs.
 		const lane = (field: "goal" | "progress" | "isolationReason", length: number) => ({
 			action: "plan",
 			plan: { lanes: [{ name: "core", kind: "code", [field]: "x".repeat(length) }] },
@@ -151,12 +145,6 @@ describe("tool definition", () => {
 		expect(tool.parameters.safeParse(withDeps([{ lane: "x".repeat(MAX_LANE_NAME + 1), need: "result" }])).success).toBe(false);
 		const many = Array.from({ length: MAX_LANE_DEPENDENCIES + 1 }, (_, i) => ({ lane: `p${i}`, need: "reviewable" }));
 		expect(tool.parameters.safeParse(withDeps(many)).success).toBe(false);
-		const longBrief = { result: "x".repeat(CLOSEOUT_RESULT_MAX + 1), verification: "v" };
-		expect(tool.parameters.safeParse({ action: "brief", brief: longBrief }).success).toBe(false);
-		const longCheck = { result: "r", verification: "x".repeat(CLOSEOUT_TEXT_MAX + 1) };
-		expect(tool.parameters.safeParse({ action: "brief", brief: longCheck }).success).toBe(false);
-		const longNext = { result: "r", verification: "v", next: [{ kind: "run", task: "x".repeat(CLOSEOUT_NEXT_MAX + 1) }] };
-		expect(tool.parameters.safeParse({ action: "brief", brief: longNext }).success).toBe(false);
 	});
 
 	test("the schema accepts the same 60-lane, 600-character-goal, 12-result plan with a 100-file lane that the validator accepts", () => {
@@ -181,13 +169,12 @@ describe("tool definition", () => {
 		expect(tool.parameters.safeParse({ action: "plan", plan: { lanes: [{ name: "core", kind: "code" }], note: "x".repeat(MAX_LANE_TEXT + 1) } }).success).toBe(false);
 	});
 
-	test("reports are read tier; a run, a plan or a brief is write tier", () => {
+	test("reports are read tier; a run or a plan is write tier", () => {
 		const tier = (args: unknown) => (typeof tool.approval === "function" ? tool.approval(args) : tool.approval);
 		expect(tier({ action: "status" })).toBe("read");
 		expect(tier({ action: "agents" })).toBe("read");
 		expect(tier({ action: "run", task: "x" })).toBe("write");
 		expect(tier({ action: "plan" })).toBe("write");
-		expect(tier({ action: "brief" })).toBe("write");
 		expect(tier(undefined)).toBe("write");
 	});
 });
@@ -522,98 +509,6 @@ describe("plan", () => {
 	});
 });
 
-describe("brief", () => {
-	function briefHost(result: { ok: true } | { ok: false; reason: string } = { ok: true }) {
-		const f = fakeHost();
-		const staged: CloseoutDraft[] = [];
-		const host: StormToolHost = {
-			...f.host,
-			runtime: {
-				...f.host.runtime,
-				submitCloseout: draft => {
-					staged.push(draft);
-					return result;
-				},
-			},
-		};
-		return { f, host, staged };
-	}
-	const draft: CloseoutDraft = {
-		result: " 결과 ",
-		verification: " 검증 ",
-		remaining: " 남음 ",
-		next: [{ kind: "run", task: " 첫째 " }, { kind: "resume" }, { kind: "user", text: "셋째" }],
-	};
-
-	test("a valid brief is parsed and staged once, with no run, plan or approval", async () => {
-		const { f, host, staged } = briefHost();
-		const r = await run({ host }, { action: "brief", brief: draft });
-		expect(r.outcome).toBe("ok");
-		expect(staged).toEqual([
-			{ result: "결과", verification: "검증", remaining: "남음", next: [{ kind: "run", task: "첫째" }, { kind: "resume" }, { kind: "user", text: "셋째" }] },
-		]);
-		expect(f.runs).toEqual([]);
-		expect(f.plans).toEqual([]);
-		expect(f.saved).toEqual([]);
-		// The reply stages only: Storm shows the menu, and the model must not claim verification or duplicate it.
-		expect(r.text).not.toContain("1.");
-		expect(r.text).toContain("게이트");
-		expect(r.text).toContain("번호 목록");
-	});
-
-	test("a malformed brief is rejected before the host sees it", async () => {
-		const { host, staged } = briefHost();
-		const untyped = { action: "brief", brief: { result: "결과", verification: "검증", next: ["a", "b", "c"] } } as unknown as StormToolInput;
-		const mixed = { action: "brief", brief: { result: "결과", verification: "검증", next: [{ kind: "user", task: "a" }] } } as unknown as StormToolInput;
-		const direction = (task: string) => ({ kind: "run" as const, task });
-		const bad: StormToolInput[] = [
-			{ action: "brief" },
-			untyped,
-			mixed,
-			{ action: "brief", brief: { result: " ", verification: "검증", next: [] } },
-			{ action: "brief", brief: { result: "결과", verification: "검증", next: [direction("a"), direction(" A ")] } },
-			{ action: "brief", brief: { result: "결과", verification: "검증", next: [{ kind: "resume" }, { kind: "resume" }] } },
-			{ action: "brief", brief: { result: "결과", verification: "검증", next: [direction("a"), direction("b"), direction("c"), direction("d")] } },
-			{ action: "brief", brief: { result: "결과\n둘째 줄", verification: "검증", next: [] } },
-		];
-		for (const params of bad) expect((await run({ host }, params)).outcome).toBe("rejected");
-		expect(staged).toEqual([]);
-	});
-
-	test("an absent closeout runtime or a controller refusal is reported, never a synthetic success", async () => {
-		const absent = await run(fakeHost(), { action: "brief", brief: draft });
-		expect(absent.outcome).toBe("rejected");
-		expect(absent.text).toContain("호스트");
-
-		const { host } = briefHost({ ok: false, reason: "진행 중인 Storm 실행이 없습니다." });
-		expect(await run({ host }, { action: "brief", brief: draft })).toEqual({
-			outcome: "rejected",
-			text: "진행 중인 Storm 실행이 없습니다.",
-		});
-	});
-
-	test("automatic delegation has no brief shortcut into a run", async () => {
-		const f = fakeHost();
-		const staged: CloseoutDraft[] = [];
-		const host: StormToolHost = {
-			...f.host,
-			auto: () => ({ enabled: true, task: "fix it" }),
-			runtime: {
-				...f.host.runtime,
-				submitCloseout: draft => {
-					staged.push(draft);
-					return { ok: true };
-				},
-			},
-		};
-		const r = await run({ host }, { action: "brief", brief: draft });
-		expect(r.outcome).toBe("ok");
-		expect(f.runs).toEqual([]);
-		expect(f.plans).toEqual([]);
-		expect(staged).toHaveLength(1);
-	});
-});
-
 describe("run", () => {
 	test("a run is queued with only the task by default", async () => {
 		const f = fakeHost();
@@ -633,6 +528,30 @@ describe("run", () => {
 		expect(f.runs).toEqual([]);
 		const g = fakeHost({ run: { ok: false, reason: "refusal-reason" } });
 		expect(await run(g, { action: "run", task: "x" })).toEqual({ outcome: "rejected", text: "refusal-reason" });
+	});
+
+	test("an open run: no second run is queued, and the request is pointed at that run without a command", async () => {
+		const f = fakeHost();
+		const host: StormToolHost = { ...f.host, runtime: { ...f.host.runtime, runActive: () => true, activeRunId: () => "run-open" } };
+		const r = await run({ host }, { action: "run", task: "새 일" });
+		expect(r.outcome).toBe("rejected");
+		expect(r.text).toContain("run-open");
+		expect(r.text).toContain("새 실행을 예약하지 않았습니다");
+		expect(r.text).not.toContain("/storm");
+		expect(f.runs).toEqual([]);
+	});
+
+	test("a draining run: run says it is ending, before any queueing", async () => {
+		const f = fakeHost();
+		const host: StormToolHost = {
+			...f.host,
+			runtime: { ...f.host.runtime, runActive: () => true, activeRunId: () => "run-open", runEnding: () => true },
+		};
+		expect(await run({ host }, { action: "run", task: "새 일" })).toEqual({
+			outcome: "rejected",
+			text: "Storm 실행(run-open)이 끝나는 중입니다. 닫힌 뒤 다시 요청하세요.",
+		});
+		expect(f.runs).toEqual([]);
 	});
 });
 
@@ -747,7 +666,7 @@ describe("continue: the director continues an interrupted run", () => {
 	const SPOKE_AT = 1_700_000_000_000;
 
 	function continueHost(
-		opts: { enabled?: boolean; task?: string; turnStartedAt?: number | null; active?: boolean; result?: RunRequestResult; withoutStart?: boolean } = {},
+		opts: { enabled?: boolean; task?: string; turnStartedAt?: number | null; active?: boolean; ending?: boolean; plan?: RunPlan; result?: RunRequestResult; withoutStart?: boolean } = {},
 	) {
 		const f = fakeHost();
 		const said: Array<string | undefined> = [];
@@ -757,6 +676,7 @@ describe("continue: the director continues an interrupted run", () => {
 		const startedAt = opts.turnStartedAt === undefined ? SPOKE_AT : (opts.turnStartedAt ?? undefined);
 		const host: StormToolHost = {
 			...f.host,
+			...(opts.plan === undefined ? {} : { planView: () => ({ runId: "run-open", plan: opts.plan }) }),
 			auto: () => ({
 				enabled: opts.enabled ?? true,
 				...(opts.task !== undefined ? { task: opts.task } : {}),
@@ -765,6 +685,8 @@ describe("continue: the director continues an interrupted run", () => {
 			runtime: {
 				...f.host.runtime,
 				runActive: () => opts.active ?? false,
+				activeRunId: () => (opts.active === true ? "run-open" : undefined),
+				runEnding: () => opts.ending === true,
 				startWithPlan: async (spec: RunSpec) => {
 					starts.push(spec);
 					return { ok: true, runId: "run-auto" };
@@ -835,10 +757,39 @@ describe("continue: the director continues an interrupted run", () => {
 		expect((await run(bare, { action: "continue" })).outcome).toBe("rejected");
 	});
 
-	test("an active run, or a turn that is not the user's own message, starts nothing", async () => {
-		const active = continueHost({ task: "이어서 해줘", active: true });
-		expect((await run({ host: active.host }, { action: "continue" })).outcome).toBe("rejected");
+	test("an open run is answered as guidance, before the manual-delegation check, and starts nothing", async () => {
+		const plan: RunPlan = {
+			submittedAt: "2026-11-27T01:00:00.000Z",
+			workers: { implementer: 1 },
+			lanes: [
+				{ name: "core", kind: "code", role: "implementer", results: [{ id: "core-change", kind: "change", criterion: "src/a.ts carries the change", path: "src/a.ts" }] },
+			],
+		};
+		const active = continueHost({ task: "이어서 해줘", active: true, plan });
+		const r = await run({ host: active.host }, { action: "continue" });
+		expect(r.outcome).toBe("ok");
 		expect(active.said).toEqual([]);
+		expect(active.starts).toEqual([]);
+		expect(r.text).toContain("run-open");
+		expect(r.text).toContain("그대로 이어집니다");
+		// The plan in force follows the guidance, as `/storm status` shows it.
+		expect(r.text).toContain("이 실행(run-open)의 계획");
+		// Automatic delegation off does not change the answer: the run is simply open.
+		const manual = continueHost({ enabled: false, task: "이어서 해줘", active: true });
+		const m = await run({ host: manual.host }, { action: "continue" });
+		expect(m.outcome).toBe("ok");
+		expect(manual.said).toEqual([]);
+		expect(m.text).toContain("그대로 이어집니다");
+	});
+
+	test("a draining run is not claimed to continue", async () => {
+		const ending = continueHost({ task: "이어서 해줘", active: true, ending: true });
+		const r = await run({ host: ending.host }, { action: "continue" });
+		expect(r).toEqual({ outcome: "rejected", text: "Storm 실행(run-open)이 끝나는 중입니다. 닫힌 뒤 다시 요청하세요." });
+		expect(ending.said).toEqual([]);
+	});
+
+	test("a turn that is not the user's own message starts nothing", async () => {
 		for (const task of [undefined, "", "   \n"]) {
 			const noTurn = continueHost(task === undefined ? {} : { task });
 			const r = await run({ host: noTurn.host }, { action: "continue" });

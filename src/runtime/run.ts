@@ -482,7 +482,6 @@ export function buildHandoff(input: {
 			? "- `isolated: true`: a separate checkout apart from a branch; changes land only as omp applies them. An isolated review must match the integrated tree to verify. Follow up: a new agent reads `agent://<id>`."
 			: "- Share this checkout, reviewer too. Only independent lanes set `isolationReason`; work stays outside. Follow up: `write agent://<id>`; if refused, a new agent reads `agent://<id>`.",
 		`- ${DECIDE_BEFORE_STOP}`,
-		"- Stage `storm brief` from evidence, 0-3 typed next; Storm reports after it settles.",
 	];
 	if (config.jobs?.length) {
 		rules.push(`- Approved project jobs: ${JSON.stringify(config.jobs.map(job => job.name))}. Plan kind run with job and use storm execute instead of spawning a worker.`);
@@ -497,6 +496,10 @@ export function buildHandoff(input: {
 					? `${check} Without one the run ends unverified.`
 					: `${check} Without one Storm sends you back, up to ${input.maxRounds} rounds.`,
 		);
+	}
+	// A quiet turn waits for the user; the last round is the exception, since that turn ends the run.
+	if (input.maxRounds !== 1) {
+		rules.push("- If you stop with nothing changed, the run stays open and waits for the user; say what you need from them.");
 	}
 	if (config.budget) {
 		// Spend is seen after it happens: once the observed total reaches the limit no new worker starts and no work message goes to an idle worker (a quiet

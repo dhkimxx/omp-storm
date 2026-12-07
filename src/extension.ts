@@ -2407,7 +2407,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				replanConflict: plan => (stillOwner() ? replanConflict(getLedgerRun(runs.runId())?.plan, plan) : undefined),
 				setRunPlan: plan => (stillOwner() ? runs.setPlan(ctx, plan) : { ok: false, reason: stale }),
 				executeJobs: (lanes, signal) => runs.executeJobs(ctx, lanes, stillOwner, signal),
-				submitCloseout: draft => (stillOwner() ? runs.submitCloseout(ctx, draft) : { ok: false, reason: stale }),
+				activeRunId: () => (stillOwner() ? runs.runId() : undefined),
 				runActive: () => stillOwner() && runs.runId() !== undefined,
 				startWithPlan: (spec, plan, validatedHash, turnStartedAt) =>
 					startAutomatic(() => runs.startWithPlan(ctx, spec, plan, validatedHash, turnStartedAt, authorize)),

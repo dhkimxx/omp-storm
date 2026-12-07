@@ -121,7 +121,9 @@ describe("run contract", () => {
 			const text = buildHandoff({ ...base, config: { ...five, isolation, budget: { perRunUsd: 5, onExceed: "block-spawns" } } });
 			expect(text).toContain(DECIDE_BEFORE_STOP);
 			expect(text).not.toMatch(/scope tiny|one lane|sequence|narrow/iu);
-			expect(text.length).toBeLessThanOrEqual(1_400);
+			expect(text).not.toContain("storm brief");
+			expect(text).toContain("stays open and waits for the user");
+			expect(text.length).toBeLessThanOrEqual(1_450);
 		}
 	});
 
