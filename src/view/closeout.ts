@@ -124,6 +124,48 @@ function officialCounts(brief: CloseoutBrief & { readonly retained?: RetainedFac
 	return parts;
 }
 
+/** A pass verdict reads after the counts; every other reason reads before them. */
+const PASS_VERDICTS: Readonly<Partial<Record<string, true>>> = { "리뷰 통과": true, "필수 결과 이행": true };
+/** Ends the user set a limit for: the status line marks them, a deliberate stop it does not. */
+const LIMIT_VERDICTS: Readonly<Partial<Record<string, true>>> = { "라운드 한도": true, "시간 한도": true, "예산 한도": true };
+/** A label piece the status line carries elsewhere: the round count and the cost. */
+const ROUND_PIECE = /^\d+(?:\/\d+)?라운드$/;
+const COST_PIECE = /^비용 (\$[^/\s]+)/;
+
+/**
+ * The one line the status bar shows after a run settles: the official judgment in the same materials as the one-row
+ * transcript record, with `직전 실행` speaking for the past. Open rows or a residual put `/storm status` at the end; a
+ * residual alone is marked `주의`. The caller clears it on the next user prompt, the next start or a session change.
+ */
+export function settledStatusText(brief: CloseoutBrief): { text: string; tone: InfoTone } {
+	const official = brief.official;
+	const tone: InfoTone = TONES.has(official.tone) ? official.tone : "muted";
+	const pieces = (clean(official.label, OFFICIAL_LABEL_MAX) || "상태 미상").split(" · ");
+	const status = pieces.shift() ?? "";
+	let spend: string | undefined;
+	const rest: string[] = [];
+	for (const piece of pieces) {
+		if (ROUND_PIECE.test(piece)) continue;
+		const cost = COST_PIECE.exec(piece);
+		if (cost !== null) {
+			spend ??= cost[1]!;
+			continue;
+		}
+		// A budget end names itself twice (`예산 초과 · 실행 예산 초과`); the status already carries it.
+		if (piece === status || (status === "예산 초과" && piece === "실행 예산 초과")) continue;
+		rest.push(piece);
+	}
+	const results = official.hasResults && official.inScope > 0 ? `결과 ${official.accepted}/${official.inScope}` : undefined;
+	const reasons = rest.filter(piece => PASS_VERDICTS[piece] !== true);
+	const verdicts = rest.filter(piece => PASS_VERDICTS[piece] === true);
+	const open = Object.values(official.open).reduce((sum, count) => sum + (Number.isInteger(count) && count > 0 ? count : 0), 0);
+	const limit = status === "예산 초과" || reasons.some(piece => LIMIT_VERDICTS[piece] === true);
+	const mark = tone === "success" ? "✓ " : limit ? "⚠ " : "";
+	const parts = [status, ...reasons, ...(results === undefined ? [] : [results]), ...verdicts, ...(spend === undefined ? [] : [spend])];
+	const pointer = open > 0 ? ` · ${CLOSEOUT_STATUS_COMMAND}` : brief.residual.length > 0 ? ` · 주의 · ${CLOSEOUT_STATUS_COMMAND}` : "";
+	return { text: `직전 실행 ${mark}${parts.join(" · ")}${pointer}`, tone };
+}
+
 class Builder {
 	readonly lines: string[] = [];
 	readonly info: InfoLine[] = [];

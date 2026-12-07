@@ -106,7 +106,8 @@ describe("the status", () => {
 		for (const auto of [true, false]) {
 			const text = await statusText({ ...env, autoEnabled: () => auto }, { quota: false });
 			expect(text).toContain(unplannedLine(run)!);
-			expect(text).toContain("$1.2500(하한)");
+			// The official label carries the floor and its cause: cost is read where the record put it.
+			expect(text).toContain("$1.25(하한");
 		}
 		// The record on disk is the record read: the new fields survive a write and a read.
 		const back = await readRun(state.sessionDir, run.runId);

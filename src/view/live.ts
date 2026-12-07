@@ -35,7 +35,7 @@ import {
 import type { CandidateProjection } from "../runtime/integration-controller-port.ts";
 import type { LaneReadinessView } from "../runtime/lanes.ts";
 import type { RunRecord } from "../types.ts";
-import { RUN_APPEARANCE, STORM_MARK, type RunPhase } from "./appearance.ts";
+import { RUN_APPEARANCE, STORM_MARK, waitingLook, waitingOf, type RunPhase } from "./appearance.ts";
 import { LANE_MIN_COLUMNS, type LaneFrameOptions, laneViewBlinkDelay, laneViewFrame, laneViewLiveliness, laneViewParts } from "./lane/frame.ts";
 import type { LaneSnapshot, LaneTrack } from "./lane/model.ts";
 import { LaneTimeline } from "./lane/timeline.ts";
@@ -976,10 +976,13 @@ class LiveRunWidget {
 	#metrics(now: number, phase = this.#phase): LiveMetricFacts {
 		const lanes = this.#timeline.tracks;
 		const lookup: LiveLookup | undefined = lanes.some(lane => lane.agent !== undefined) ? "hub" : lanes.length > 0 ? "agents" : undefined;
-		return liveMetricFacts(this.#record, phase, now, {
+		const facts = liveMetricFacts(this.#record, phase, now, {
 			...(this.#integration === undefined ? {} : { integration: this.#integration }),
 			...(lookup === undefined ? {} : { lookup }),
 		});
+		// A waiting run says so in the phase's place; the key carries it, so the wait itself repaints.
+		const waiting = waitingLook(this.#record, phase);
+		return waiting === undefined ? facts : { ...facts, phase: waiting, key: `${facts.key}|${waiting.label}|${waiting.tone}` };
 	}
 
 	/** Wake when a lane goes quiet or at the next eyelid edge, without a repeating frame timer for a resting stage. */
@@ -1061,7 +1064,9 @@ class LiveRunWidget {
 		const theme = this.#themeOf(mount);
 		const terminalRows = this.#terminalRows(mount.ui);
 		const lane = columns > 0 && this.#laneEligible(columns, theme, terminalRows);
-		const rows = lane ? this.#laneRows(columns, theme, laneHeight(terminalRows ?? LANE_MIN_ROWS), images) : this.#singleRows(columns, theme);
+		// A wait with no turn of the run open folds to one compact row; the timeline stays for the next turn.
+		const collapsed = waitingOf(this.#record, this.#phase);
+		const rows = lane && !collapsed ? this.#laneRows(columns, theme, laneHeight(terminalRows ?? LANE_MIN_ROWS), images) : this.#singleRows(columns, theme);
 		drawnRows.set(this, rows.length);
 		if (plainTerminal()) return rows.map(row => row.replace(/\x1b\[[0-9;]*m/g, ""));
 		const terminal = stageTerminal();
@@ -1077,6 +1082,7 @@ class LiveRunWidget {
 	#singleRows(columns: number, theme: Theme): readonly string[] {
 		this.#syncTimer();
 		if (columns === 0) return [];
+		if (waitingOf(this.#record, this.#phase)) return [this.#statusRow(columns, theme)];
 		return this.#lineRows(columns, theme);
 	}
 
@@ -1272,7 +1278,7 @@ class LiveRunWidget {
 	}
 
 	#animated(): boolean {
-		return this.#motion && RUN_APPEARANCE[this.#phase].motion;
+		return this.#motion && !waitingOf(this.#record, this.#phase) && RUN_APPEARANCE[this.#phase].motion;
 	}
 
 	/** The terminal radar moves: an animated phase, and the layout at this width draws the radar row. */
@@ -1288,6 +1294,8 @@ class LiveRunWidget {
 	 */
 	#period(snapshot?: LaneSnapshot): number | undefined {
 		if (this.#stopped || this.#mount === undefined || this.#columns === 0) return undefined;
+		// A folded wait draws nothing that moves: no picture, no radar, no timer.
+		if (waitingOf(this.#record, this.#phase)) return undefined;
 		if (this.#laneShown()) {
 			if (!this.#motion) return undefined;
 			const terminalRows = this.#terminalRows(this.#mount.mount.ui);
