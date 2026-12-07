@@ -1,0 +1,8 @@
+{
+	"name": "omp-storm-hidden-turn-spike",
+	"version": "0.0.0",
+	"private": true,
+	"description": "OMP Storm hidden-turn spike extension: system-prompt, hidden message and cache probes",
+	"type": "module",
+	"omp": { "extensions": ["./extension.ts"] }
+}
