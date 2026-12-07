@@ -108,6 +108,41 @@ function completeLane(h: FakeSession, plan: RunPlan, agents: AgentEntry[], at = 
 	agents.push(agentEntry({ id: name, name: agent, role: lane.role, state: "idle", requests: 1, lastActivityAt: at }));
 }
 
+/** A report the adapter would accept for this run; tests override only the host facts they exercise. */
+const report = (over: Partial<AttemptReport> & Pick<AttemptReport, "runId" | "spawnKey" | "attemptId">): AttemptReport => ({
+	schema: "storm.attempt-report/v1",
+	parentId: "main",
+	outcome: "success",
+	capture: "observed",
+	observedAt: T0 + 1,
+	version: "unknown",
+	artifacts: [],
+	observations: [],
+	...over,
+});
+
+const planFor = (lanes: RunPlan["lanes"], workers: Record<string, number>): RunPlan => ({
+	lanes,
+	workers,
+	submittedAt: new Date(T0).toISOString(),
+});
+
+/** Admits one planned lane the way the extension does, returning the host spawn key. */
+function admit(h: FakeSession, plan: RunPlan, agents: AgentEntry[], laneName: string): string {
+	const lane = plan.lanes.find(candidate => candidate.name === laneName);
+	if (lane === undefined) throw new Error(`no lane ${laneName}`);
+	const lanes = h.controller.runLanes();
+	if (lanes === undefined) throw new Error("the run has no lane matcher");
+	const agent = h.config.roles[lane.role]?.agent ?? `storm-${lane.role}`;
+	const bound = lanes.assign({ name: lane.name, agent }, plan, h.config);
+	if (!bound.ok) throw new Error(bound.reason);
+	const spawnKey = (bound.input as Record<string, unknown>).name;
+	if (typeof spawnKey !== "string") throw new Error("the lane binding has no task name");
+	lanes.admit({ spawnKey, agent, outcome: "routed" });
+	agents.push(agentEntry({ id: spawnKey, name: agent, role: lane.role, state: "idle", requests: 1, lastActivityAt: T0 + 1 }));
+	return spawnKey;
+}
+
 describe("live run record", () => {
 	// The live rewrite is debounced on a real timer: these two drive it with fake timers and wait only for the file.
 	test("a running run is rewritten after spawns and spend: the record a crash leaves behind", async () => {
@@ -244,13 +279,12 @@ describe("live status line", () => {
 		await h.turn();
 		h.timers.fire();
 		await until(() => h.sent.length === 2);
-		// The first quiet round buys one directed round; the second ends the run.
+		// The quiet round now waits for the user instead of ending the run.
 		await h.turn();
-		h.timers.fire();
-		await until(() => h.sent.length === 3);
-		await h.turn();
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "no-progress" });
-		expect(h.summaries()).toBe(1);
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.controller.active()).toMatchObject({ status: "running", waiting: { cause: "stalled" } });
+		await h.controller.finish("interrupted");
+		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "interrupted" });
 	});
 });
 
@@ -1299,26 +1333,19 @@ describe("lease, drain and required checks", () => {
 		expect(await runIds(h.sessionDir)).toEqual([]);
 	});
 
-	test("a no-change round with an open planned lane continues, gets one directed round, then ends no-progress", async () => {
+	test("a no-change round with an open planned lane waits instead of sending a round", async () => {
 		const agents: AgentEntry[] = [];
 		const h = session({ agents });
 		const result = await h.controller.startWithPlan(h.ctx, ask("probe"), plan);
 		if (!result.ok) throw new Error(result.reason);
 		await h.controller.onAgentEnd({}, h.ctx);
+		// A plan that only laid out lanes moved nothing Storm can attribute to the team: it waits for the user.
 		expect(h.controller.directing()).toBe(true);
-		expect(h.timers.delays()).toEqual([ROUND_DELAY_MS]);
-		h.timers.fire();
-		await until(() => h.sent.length === 1);
-		expect(h.sent[0]?.split("\n")[0]).toContain('round="2">');
-		await h.turn();
-		// The first round without progress continues, and its message is longer by the change-approach directive.
-		expect(h.controller.directing()).toBe(true);
-		h.timers.fire();
-		await until(() => h.sent.length === 2);
-		expect(h.sent[1]?.split("\n")[0]).toContain('round="3">');
-		expect(h.sent[1]!.split("\n").length).toBe(h.sent[0]!.split("\n").length + 1);
-		await h.turn();
-		expect(await readRun(h.sessionDir, result.runId)).toMatchObject({ status: "stopped", endReason: "no-progress", turns: 3 });
+		expect(h.timers.delays()).toEqual([]);
+		expect(h.sent).toEqual([]);
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.controller.active()).toMatchObject({ status: "running", waiting: { cause: "stalled" } });
+		await h.controller.finish("interrupted");
 	});
 
 	test("stopping with a running owned worker keeps scope, lease and record until it settles", async () => {
@@ -1376,15 +1403,15 @@ describe("lease, drain and required checks", () => {
 		expect(h.leases.released).toEqual([runId]);
 	});
 
-	test("a lane round is sent even when the team has no reviewer role", async () => {
+	test("a planned lane that never started waits even when the team has no reviewer role", async () => {
 		const agents: AgentEntry[] = [];
 		const h = session({ config: { ...SESSION_TEAM, disabledRoles: ["reviewer"] }, agents });
 		const result = await h.controller.startWithPlan(h.ctx, ask("probe"), plan);
 		if (!result.ok) throw new Error(result.reason);
 		await h.controller.onAgentEnd({}, h.ctx);
-		h.timers.fire();
-		await until(() => h.sent.length === 1);
-		expect(h.sent[0]?.split("\n")[0]).toContain('round="2">');
+		// The run stays open for the user instead of ending as no-reviewer: the lane, not a review, is what is owed.
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.sent).toEqual([]);
 		await h.controller.finish("shutdown");
 	});
 
@@ -1596,50 +1623,43 @@ describe("round loop", () => {
 		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "done", endReason: "verified", turns: 2 });
 	});
 
-	test("an incorrect verdict and two rounds in a row that change and review nothing end no-progress", async () => {
+	test("an incorrect verdict and a quiet round wait instead of ending no-progress", async () => {
 		const h = session({ agents: [writer(), verdict(T0 + 1, false)] });
-		const runId = await h.start();
+		await h.start();
 		await h.turn();
 		expect(h.sent).toHaveLength(1);
 		h.timers.fire();
 		await until(() => h.sent.length === 2);
 		expect(h.sent[1]?.split("\n")[0]).toContain('round="2"');
+		// The round after the change moved nothing: the run waits for the user.
 		await h.turn();
-		// One quiet round continues, with the directive to change approach.
-		expect(h.controller.directing()).toBe(true);
-		h.timers.fire();
-		await until(() => h.sent.length === 3);
-		expect(h.sent[2]?.split("\n")[0]).toContain('round="3"');
-		expect(h.sent[2]!.split("\n").length).toBe(h.sent[1]!.split("\n").length + 1);
-		await h.turn();
-		expect(h.sent).toHaveLength(3);
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "no-progress", turns: 3 });
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.sent).toHaveLength(2);
+		expect(h.controller.active()).toMatchObject({ status: "running", turns: 2, waiting: { cause: "stalled" } });
+		await h.controller.finish("interrupted");
 	});
 
-	test("progress between quiet rounds resets the count, so a later single quiet round does not end the run", async () => {
+	test("progress after a wait sends another round, and a later quiet turn waits again", async () => {
 		const agents = [writer(), verdict(T0 + 1, false)];
 		const h = session({ agents });
-		const runId = await h.start();
+		await h.start();
 		await h.turn();
 		h.timers.fire();
 		await until(() => h.sent.length === 2);
-		// Round 2 quiet: round 3 carries the directive.
+		// Round 2 quiet: the run waits with the baseline fixed at this decision.
 		await h.turn();
-		h.timers.fire();
-		await until(() => h.sent.length === 3);
-		// Round 3 changes a file: progress, so round 4 is plain again.
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		// A new change after the wait is progress the team owns: round 3 goes.
 		agents.push(writer({ id: "Impl2", lastChangeAt: T0 + 2 }));
 		await h.turn();
 		h.timers.fire();
-		await until(() => h.sent.length === 4);
-		expect(h.sent[3]!.split("\n").length).toBe(h.sent[1]!.split("\n").length);
-		// Round 4 quiet: the first in a row again, so the run continues.
+		await until(() => h.sent.length === 3);
+		expect(h.sent[2]?.split("\n")[0]).toContain('round="3"');
+		// Round 3 quiet again: it waits, never ends on its own.
 		await h.turn();
-		expect(h.controller.directing()).toBe(true);
-		h.timers.fire();
-		await until(() => h.sent.length === 5);
-		await h.turn();
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "no-progress", turns: 5 });
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.controller.active()).toMatchObject({ status: "running", turns: 3, waiting: { cause: "stalled" } });
+		await h.controller.finish("interrupted");
 	});
 
 	test("an uncapped team keeps sending rounds past four while each round shows progress, then verifies", async () => {
@@ -1927,6 +1947,163 @@ describe("round loop", () => {
 	});
 });
 
+describe("waiting for the user", () => {
+	test("a quiet planned turn waits with no notice, and the user's turn continues the same run to verified", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents, tree: () => treeAt() });
+		const runId = await h.start();
+		expect(h.notices).toEqual([]);
+		const target = "waiting.txt";
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: [target], results: [{ id: "waited", kind: "change", criterion: "the file holds the edit", path: target }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		await h.turn();
+		// A plan that only laid out a lane moved nothing: the run waits for the user and says nothing in the transcript.
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.controller.waiting()).toMatchObject({ cause: "stalled", round: 1 });
+		expect(h.sent).toHaveLength(1);
+		expect(h.notices).toEqual([]);
+
+		await writeFile(path.join(root, target), "edited\n");
+		await h.controller.refreshDirectorTree(runId);
+		expect(h.controller.active()?.results?.find(row => row.id === "waited")).toMatchObject({ state: "reviewable" });
+		agents.push(writer({ id: "Impl", lastChangeAt: T0 + 1 }));
+		agents.push(verdict(T0 + 2, true, F0));
+		await h.turn();
+		// Same run, one more user turn: the round count does not rise for it.
+		expect(await readRun(h.sessionDir, runId)).toMatchObject({ runId, status: "done", endReason: "verified", turns: 1 });
+	});
+
+	test("a blocked result waits for the user instead of closing the run", async () => {
+		const h = session({ agents: [] });
+		const runId = await h.start();
+		const plan = planFor(
+			[{ name: "report", kind: "code", role: "implementer", files: ["blocked.txt"], results: [{ id: "blocked-change", kind: "change", criterion: "blocked.txt changed", path: "blocked.txt" }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		noteRunSpawn(runId, {
+			...spawn,
+			agent: "storm-implementer",
+			spawnKey: "report",
+			outcome: "blocked",
+			code: "no-config",
+			reason: "팀 설정이 없습니다. /storm 으로 팀을 설정하세요.",
+		});
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "blocked");
+		expect(h.controller.active()).toMatchObject({ status: "running", waiting: { cause: "blocked" } });
+		expect(h.controller.active()?.results?.find(row => row.id === "blocked-change")).toMatchObject({ state: "pending", remedy: "blocked" });
+		await h.controller.finish("interrupted");
+	});
+
+	test("waiting time is not counted against the minutes limit", async () => {
+		let clock = T0;
+		const h = session({ now: () => clock, agents: [] });
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: ["timed.txt"], results: [{ id: "timed", kind: "change", criterion: "timed.txt changed", path: "timed.txt" }] }],
+			{ implementer: 1 },
+		);
+		const started = await h.controller.startWithPlan(h.ctx, { task: "probe", minutes: 1 }, plan);
+		if (!started.ok) throw new Error(started.reason);
+		await h.controller.onAgentEnd({}, h.ctx);
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		clock = T0 + 30 * 60_000;
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		const live = h.controller.active();
+		expect(live).toMatchObject({ status: "running", pausedMs: 30 * 60_000 });
+		expect(live?.endReason).toBeUndefined();
+		expect(activeMs(live!, clock)).toBe(0);
+		await h.controller.finish("interrupted");
+	});
+
+	test("the first turn of a resumed run is judged from its restored rows, not as progress", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents, tree: () => treeAt() });
+		const runId = await h.start({ task: "t" });
+		const target = "restored.txt";
+		const plan = planFor(
+			[{ name: "write", kind: "code", role: "implementer", files: [target], results: [{ id: "restored", kind: "change", criterion: "the restored content is GOOD", path: target, contains: "GOOD" }] }],
+			{ implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = admit(h, plan, agents, "write");
+		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "w1", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
+		await writeFile(path.join(root, target), "GOOD\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "write",
+			spawnKey,
+			parentId: "main",
+			dispatch: "w1",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey, attemptId: `job:w1:${spawnKey}` }),
+			citations: [],
+		});
+		expect(h.controller.active()?.results?.find(row => row.id === "restored")).toMatchObject({ state: "accepted" });
+		await h.controller.finish("interrupted");
+		// The earlier run's activity is not this run's: only the restored row is carried.
+		agents.length = 0;
+
+		const next = await h.start({ task: "continue", resumeOf: runId });
+		expect(h.controller.active()?.results?.find(row => row.id === "restored")).toMatchObject({ state: "accepted", restoredFrom: runId });
+		const before = h.sent.length;
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.sent).toHaveLength(before);
+		expect(h.controller.active()).toMatchObject({ runId: next, status: "running", turns: 1, waiting: { cause: "stalled" } });
+		await h.controller.finish("interrupted");
+	});
+
+	test("a round already chosen is sent after a user turn that changed nothing", async () => {
+		const h = session({ agents: [writer()], tree: () => treeAt() });
+		const runId = await h.start();
+		await h.turn();
+		expect(h.timers.delays()).toEqual([ROUND_DELAY_MS]);
+		// The user's interjected turn moves nothing: the baseline stays where the round was chosen from.
+		await h.turn();
+		expect(h.sent).toHaveLength(1);
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		expect(h.sent[1]?.split("\n")[0]).toBe(`<storm-run id="${runId}" round="2">`);
+		expect(h.controller.active()?.turns).toBe(1);
+		await h.controller.finish("interrupted");
+	});
+
+	test("submitting one of two declared results is progress through the row mark", async () => {
+		await writeFile(path.join(root, "other.txt"), "B\n");
+		const h = session({ agents: [], tree: () => treeAt() });
+		const runId = await h.start();
+		const plan = planFor(
+			[
+				{ name: "a", kind: "code", role: "implementer", files: ["a.txt"], results: [{ id: "ra", kind: "change", criterion: "a.txt changed", path: "a.txt" }] },
+				{ name: "b", kind: "code", role: "implementer", files: ["other.txt"], results: [{ id: "rb", kind: "change", criterion: "other.txt changed", path: "other.txt" }] },
+			],
+			{ implementer: 2 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.sent).toHaveLength(1);
+		// No worker counter and no gate witness moved: only the row mark can see this submission.
+		await writeFile(path.join(root, "a.txt"), "A\n");
+		await h.controller.refreshDirectorTree(runId);
+		expect(h.controller.active()?.results?.find(row => row.id === "ra")).toMatchObject({ state: "reviewable" });
+		expect(h.controller.active()?.results?.find(row => row.id === "rb")).toMatchObject({ state: "pending" });
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		// The round goes on the row mark alone; it names the row still owed, not the submission already held.
+		expect(h.sent[1]).toContain("rb");
+		expect(h.controller.active()?.results?.find(row => row.id === "ra")).toMatchObject({ state: "reviewable" });
+		await h.controller.finish("interrupted");
+	});
+});
+
 describe("changes seen through the work tree", () => {
 	const BASE = "base-0";
 	const implementer = agentEntry({ id: "Impl", role: "implementer", changes: 0 });
@@ -1976,7 +2153,7 @@ describe("changes seen through the work tree", () => {
 		await h.controller.finish("shutdown");
 	});
 
-	test("an outside writer that moves the tree after every re-review ends no-progress, not a third re-review", async () => {
+	test("an outside writer that moves the tree after every re-review waits, not a third re-review", async () => {
 		let now = T0;
 		let tree = treeOf("d0", "f0");
 		const agents: AgentEntry[] = [implementer];
@@ -2008,24 +2185,16 @@ describe("changes seen through the work tree", () => {
 		expect(h.sent[2]?.split("\n")[0]).toBe(`<storm-run id="${runId}" round="3">`);
 
 		// Round 3 re-reviewed d2 and the tree moved again with no team activity: only the reviewer's count grew, which
-		// is no progress. The run continues once, with the directive to change approach.
+		// is no progress. The run waits instead of asking for a third re-review.
 		agents.push(review(T0 + 200, "d2:f0"));
 		tree = treeOf("d3", "f0");
 		now = T0 + 300;
 		await h.turn();
 		expect(h.sent).toHaveLength(3);
-		h.timers.fire();
-		await until(() => h.sent.length === 4);
-		expect(h.sent[3]?.split("\n")[0]).toBe(`<storm-run id="${runId}" round="4">`);
-		expect(h.sent[3]!.split("\n").length).toBe(h.sent[2]!.split("\n").length + 1);
-
-		// The second re-review in a row is followed by another outside move: the run ends instead of a third re-review.
-		agents.push(review(T0 + 400, "d3:f0"));
-		tree = treeOf("d4", "f0");
-		await h.turn();
-		expect(h.sent).toHaveLength(4);
 		expect(h.timers.pending()).toBe(0);
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "no-progress", turns: 4 });
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.controller.active()).toMatchObject({ status: "running", turns: 3, waiting: { cause: "stalled" } });
+		await h.controller.finish("interrupted");
 	});
 
 	test("a team change after the re-review's verdict is not excused and gets another round", async () => {
@@ -2074,22 +2243,17 @@ describe("changes seen through the work tree", () => {
 		await h.controller.finish("shutdown");
 	});
 
-	test("a tree that changes while no agent does anything ends no-progress after two quiet rounds", async () => {
+	test("a tree that changes while no agent does anything leaves the run waiting after one quiet turn", async () => {
 		let tree = treeOf("d0", "f0");
 		const h = session({ tree: () => reading(tree) });
-		const runId = await h.start();
+		await h.start();
 		tree = treeOf("d1", "f0");
 		await h.turn();
-		h.timers.fire();
-		await until(() => h.sent.length === 2);
-		tree = treeOf("d2", "f0");
-		await h.turn();
-		h.timers.fire();
-		await until(() => h.sent.length === 3);
-		tree = treeOf("d3", "f0");
-		await h.turn();
-		expect(h.sent).toHaveLength(3);
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "no-progress", turns: 3 });
+		// An outside writer's change is not progress the team owns: the run waits instead of running a round.
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.sent).toHaveLength(1);
+		expect(h.controller.active()).toMatchObject({ status: "running", turns: 1, waiting: { cause: "stalled" } });
+		await h.controller.finish("interrupted");
 	});
 
 	test("a tree read that fails after a known start counts as a change", async () => {
@@ -3236,41 +3400,6 @@ describe("declared results", () => {
 	const REPORT = "report.json";
 	const REPORT_TEXT = '{\n  "total": 42,\n  "source": "user owns this file"\n}\n';
 
-	/** A report the adapter would accept for this run; tests override only the host facts they exercise. */
-	const report = (over: Partial<AttemptReport> & Pick<AttemptReport, "runId" | "spawnKey" | "attemptId">): AttemptReport => ({
-		schema: "storm.attempt-report/v1",
-		parentId: "main",
-		outcome: "success",
-		capture: "observed",
-		observedAt: T0 + 1,
-		version: "unknown",
-		artifacts: [],
-		observations: [],
-		...over,
-	});
-
-	const planFor = (lanes: RunPlan["lanes"], workers: Record<string, number>): RunPlan => ({
-		lanes,
-		workers,
-		submittedAt: new Date(T0).toISOString(),
-	});
-
-	/** Admits one planned lane the way the extension does, returning the host spawn key. */
-	function admit(h: FakeSession, plan: RunPlan, agents: AgentEntry[], laneName: string): string {
-		const lane = plan.lanes.find(candidate => candidate.name === laneName);
-		if (lane === undefined) throw new Error(`no lane ${laneName}`);
-		const lanes = h.controller.runLanes();
-		if (lanes === undefined) throw new Error("the run has no lane matcher");
-		const agent = h.config.roles[lane.role]?.agent ?? `storm-${lane.role}`;
-		const bound = lanes.assign({ name: lane.name, agent }, plan, h.config);
-		if (!bound.ok) throw new Error(bound.reason);
-		const spawnKey = (bound.input as Record<string, unknown>).name;
-		if (typeof spawnKey !== "string") throw new Error("the lane binding has no task name");
-		lanes.admit({ spawnKey, agent, outcome: "routed" });
-		agents.push(agentEntry({ id: spawnKey, name: agent, role: lane.role, state: "idle", requests: 1, lastActivityAt: T0 + 1 }));
-		return spawnKey;
-	}
-
 	test("T01a: an existing user file and a no-op worker leave the named change unmet, not a quiet close", async () => {
 		await writeFile(path.join(root, REPORT), REPORT_TEXT);
 		const agents: AgentEntry[] = [];
@@ -3310,20 +3439,18 @@ describe("declared results", () => {
 		expect(row?.reason).toBeTruthy();
 		expect(await Bun.file(path.join(root, REPORT)).text()).toBe(REPORT_TEXT);
 
-		// The first round cannot close quietly; the next two rounds have no progress to report and the run stops honestly.
+		// The settled result is progress and buys round 2; the quiet round then waits for the user.
 		await h.turn();
 		expect(h.controller.directing()).toBe(true);
 		h.timers.fire();
 		await until(() => h.sent.length === 2);
 		await h.turn();
-		expect(h.controller.directing()).toBe(true);
-		h.timers.fire();
-		await until(() => h.sent.length === 3);
-		await h.turn();
-		const run = await readRun(h.sessionDir, runId);
-		expect(run).toMatchObject({ status: "stopped", endReason: "no-progress" });
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		const run = h.controller.active();
+		expect(run).toMatchObject({ status: "running", waiting: { cause: "stalled" } });
 		expect(run?.results?.find(item => item.id === "report-change")).toMatchObject({ state: "unmet", attemptId: `task:call-1:${spawnKey}` });
 		expect(await Bun.file(path.join(root, REPORT)).text()).toBe(REPORT_TEXT);
+		await h.controller.finish("interrupted");
 	});
 
 	test("T01b: a witnessed answer completes a read-only run on its native attempt without a code review", async () => {
@@ -3457,9 +3584,9 @@ describe("declared results", () => {
 		await h.turn();
 		expect(h.controller.directing()).toBe(true);
 		expect(h.sent).toHaveLength(1);
-		h.timers.fire();
-		await until(() => h.sent.length === 2);
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "running" });
+		// A plan-only turn waits for the user; the reviewer has not judged yet.
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.controller.active()).toMatchObject({ status: "running", waiting: { cause: "stalled" } });
 
 		agents.push(verdict(T0 + 1, true, F0));
 		await h.turn();
@@ -4389,7 +4516,8 @@ describe("declared results", () => {
 	});
 
 	test("a round message names a result first observed in the current tree outside any attempt", async () => {
-		const h = session();
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
 		await h.start();
 		const target = "out-of-attempt.txt";
 		const plan = planFor(
@@ -4397,7 +4525,12 @@ describe("declared results", () => {
 			{ implementer: 1 },
 		);
 		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
-		// Nothing has an attempt; the next round's own check observes the file another writer left.
+		// The plan-only turn waits for the user.
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		// A worker's change is progress, so the next turn continues; the round's own look then observes the file
+		// another writer left and names it in the message.
+		agents.push(writer({ id: "Impl", lastChangeAt: T0 + 1 }));
 		await h.turn();
 		await writeFile(path.join(root, target), "changed outside an attempt\n");
 		h.timers.fire();

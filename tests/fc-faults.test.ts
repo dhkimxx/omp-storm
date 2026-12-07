@@ -71,7 +71,7 @@ describe("fault 3: a plan-less run whose workers finished is not a stall", () =>
 		expect(decision).toEqual({ action: "end", reason: NO_DECLARED_END_REASON });
 	});
 
-	test("a plan-less run whose parent tree moved keeps its review rounds and ends as unreviewed, not no-progress", async () => {
+	test("a plan-less run whose parent tree moved keeps its review rounds and waits, not no-progress", async () => {
 		root = mkdtempSync(path.join(tmpdir(), "fc-stall-tree-"));
 		const agents = [agentEntry({ id: "W1", role: "implementer", state: "idle", changes: 1, lastChangeAt: 1, requests: 2 })];
 		let tree = treeOf("d0", "f0");
@@ -82,14 +82,12 @@ describe("fault 3: a plan-less run whose workers finished is not a stall", () =>
 		await h.turn();
 		h.timers.fire();
 		await until(() => h.sent.length === 1);
+		// The next turn moves nothing the team owns: the run waits instead of ending as a stall.
 		await h.turn();
-		h.timers.fire();
-		await until(() => h.sent.length === 2);
-		await h.turn();
-		const final = await readRun(h.sessionDir, opened.runId);
-		expect(final?.endReason).toBe("unreviewed");
-		expect(final?.status).toBe(END_STATUS.unreviewed);
-		expect(final?.turns).toBe(1 + NO_PROGRESS_ROUNDS);
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		const live = h.controller.active();
+		expect(live).toMatchObject({ status: "running", waiting: { cause: "stalled" } });
+		expect(live?.endReason).toBeUndefined();
 		await h.controller.finish("shutdown");
 	});
 

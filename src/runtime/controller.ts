@@ -41,6 +41,8 @@ import type {
 	RunResult,
 	RunSpec,
 	RunAdjustment,
+	RunWaitingState,
+	WaitCause,
 	Exec,
 	SpawnBlockCode,
 	SpawnRecord,
@@ -126,25 +128,29 @@ import { activitySettlementNotice, UNPLANNED_MAX, unplannedNotice } from "./unpl
 import { reviewLine } from "./review.ts";
 import {
 	buildRoundMessage,
-	decideRound,
+	decideTurn,
 	END_STATUS,
 	endLabel,
 	NO_DECLARED_END_REASON,
 	stopWords,
 	lastWriterChangeAt,
+	gateCounts,
 	maxRounds,
 	reviewGate,
 	reviewProof,
+	REVIEW_ASK_MAX,
 	STATUS_LABEL,
 	treeFingerprint,
 	treeMoved,
+	ZERO_BASELINE,
 	type CoverageCheck,
 	type CoverageInput,
 	type CoverageLane,
 	type CoverageResult,
 	type Gate,
-	type RoundDecision,
-	type RoundProgress,
+	type TurnBaseline,
+	type TurnDecision,
+	type TurnWaitCause,
 } from "./rounds.ts";
 import { answerReviewAnchor, answerReviewPacket, answerReviewReceipt, answerReviewVerdict, type AnswerReviewSubject } from "./answer-review.ts";
 import { captureSharedBaseline, evaluateSettledResults, ISOLATED_CHANGE_REASON, observeExistingArtifact, resultContractIdentity, verifyAnswerReceipt, type AnswerCitation, type ApprovedCheckEvidence, type ArtifactEvidenceSource, type ResultBaseline, type ResultEvidenceItem } from "./result-evidence.ts";
@@ -166,7 +172,7 @@ import type {
 } from "./integration-controller-port.ts";
 import { buildHandoff, discardStartRecord, newRunId, pruneRuns, publishRun, readRun, REQUEST_LIMIT, resumableRun, RUN_KEEP, writeRun } from "./run.ts";
 import { captureDeclaredPaths, captureRunBaseline, ensureBaselineForLane, type RunBaselineSnapshot } from "./run-baseline.ts";
-import { carryGoal } from "./goal.ts";
+import { activeMs, carryGoal } from "./goal.ts";
 import { appendRunIndex, summarizeForIndex } from "./run-index.ts";
 import { discardStartPointer, findResumeCandidate, handoffSpec, noteResumePointer, protectedResumeRunIds, resumeSpec, trustedResume, type ResumeTarget } from "./resume.ts";
 import type { TreeReading, TreeState } from "./tree.ts";
@@ -1022,8 +1028,11 @@ function configRefusalReason(text: string): string {
 	return compactResultReason(redacted);
 }
 
-/** A decision to send another round, as `decideRound` hands it over. */
-type RoundContinue = Extract<RoundDecision, { action: "continue" }>;
+/** A decision to send another round, as `decideTurn` hands it over. */
+type RoundContinue = Extract<TurnDecision, { action: "continue" }>;
+
+/** The one check-only look a run may take before it ends or waits: the end it stood on, or the wait cause. */
+type ChecksOnly = RunEndReason | { wait: TurnWaitCause };
 
 /** Which round event made a tree observation: the director's turn end, or a round decision's own check. */
 type TreeObservationKind = "director-edit" | "round-check";
@@ -1179,8 +1188,6 @@ interface OwnRun {
 	drainWarned?: boolean;
 	/** A verified run that had to wait for owned work rechecks its proof before it may keep that label. */
 	drained?: boolean;
-	/** The end a round-limit/no-progress decision would take if the one pending check-only look cannot verify. */
-	checksOnlyEnd?: RunEndReason;
 	/** The handoff turn has begun; settles before it do not count. */
 	turnStarted: boolean;
 	/** A main turn is running: between an `agent_start` and the terminal `agent_end` after it. */
@@ -1207,10 +1214,20 @@ interface OwnRun {
 	runBaseline?: RunBaselineSnapshot;
 	/** The one declaration-time capture in flight: attempts and further plans wait on it before reading `runBaseline`. */
 	baselineCapture?: Promise<void>;
-	/** The team's activity when Storm sent its last round message: what the next round is expected to move. */
-	progress?: RoundProgress;
-	/** Rounds in a row that moved nothing, as of the last round sent; memory only, a resumed run starts at 0. */
-	stalled?: number;
+	/** The team's activity when Storm last fixed the baseline a turn is judged from. */
+	progress?: TurnBaseline;
+	/** The numbers the last turn decision saw; a round or a wait is confirmed from these. */
+	lastSeen?: TurnBaseline;
+	/** The gate the last turn decision read; memory only, never a record field. */
+	lastGate?: Gate;
+	/** The wait the run is in for the user; `record.waiting` is its persisted copy. */
+	waiting?: RunWaitingState;
+	/** Director-path edit commits in this run: the baseline counter `noteDirectorEdit` raises. */
+	edits: number;
+	/** The user adjusted the run (exclude, retry) since the baseline was fixed. */
+	adjusted?: boolean;
+	/** The pending check-only look: an end reason, or the wait cause to enter if the check does not change it. */
+	checksOnly?: ChecksOnly;
 	/** The pending look timer: the round delay, or the wait while the session is held. */
 	hold?: unknown;
 	/** The last `agent_end` paused the run on async work: a terminal end without a new turn means the user stopped that wait. */
@@ -1873,6 +1890,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				startableTold: new Set(),
 				writersTold: new Set(),
 				restoredLanes: new Set(),
+				edits: 0,
 				settling: new Set(),
 				abort: new AbortController(),
 				checks: new Map(),
@@ -1948,6 +1966,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			}
 			// Seed the record while no live writer can observe it or schedule a flush.
 			this.#syncResults(own);
+			// The first turn is judged from what the team had done when the run started. A restored `accepted` row must
+			// not look like first-turn progress, and a wait entered before any judgement still has a baseline to confirm.
+			own.progress = own.lastSeen = { ...ZERO_BASELINE, ledger: this.#ledgerMark(own) };
 			let written = false;
 			let pointed = false;
 			const assertLive = (): void => {
@@ -2018,7 +2039,6 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			own.shownPhase = this.#phaseOf(own);
 			this.#liveStatus(own.ctx, this.active());
 			if (handoff !== undefined) {
-				ui.notify(`Storm 실행을 시작합니다(${runId}).`);
 				own.awaitingRound = 1;
 				this.deps.pi.sendUserMessage(handoff).catch((error: unknown) => {
 					delete own.awaitingRound;
@@ -2103,8 +2123,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const own = this.#own;
 		if (!own) return;
 		this.#disarm(own);
+		this.#exitWaiting(own);
 		own.awaitingAsync = false;
-		delete own.checksOnlyEnd;
+		delete own.checksOnly;
 		if (own.awaitingRound !== undefined) {
 			own.roundInFlight = own.awaitingRound;
 			delete own.awaitingRound;
@@ -3081,6 +3102,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const own = this.#own;
 		if (own === undefined || (runId !== undefined && own.record.runId !== runId)) return;
 		own.directorEdit = true;
+		own.edits += 1;
 	}
 
 	/** Whether the director committed one of its own path edits in this run; the review gate's input (R10). */
@@ -5221,9 +5243,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		own.planRevision += 1;
 		row.scope = "excluded-by-user";
 		row.reason = EXCLUDED_RESULT_REASON;
-		// A user intervention is a new external fact for the round witness: clear only the progress baseline, never a
-		// round counter, role, budget or approval. It does not reset the run or authorize any new scope.
-		delete own.progress;
+		// A user intervention is a new external fact for the round witness: mark the adjustment for the next decision,
+		// never reset a round counter, role, budget or approval. It does not reset the run or authorize any new scope.
+		own.adjusted = true;
 		this.#syncResults(own, plan);
 		this.#recordAdjustment(own, "exclude", target);
 		this.#scheduleFlush(own);
@@ -5311,11 +5333,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			baseAttempt,
 			at: now,
 		};
-		const previousProgress = own.progress;
+		const adjustedBefore = own.adjusted;
 		own.retry = grant;
 		own.retryAcks.add(key);
 		own.lastRetry = { text: normalized, lane: lane.name, result: target.resultId, at: now };
-		delete own.progress;
+		own.adjusted = true;
 		this.#recordAdjustment(own, "retry", target);
 		this.#scheduleFlush(own);
 		try {
@@ -5324,7 +5346,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			if (own.retry === grant) delete own.retry;
 			own.retryAcks.delete(key);
 			delete own.lastRetry;
-			if (previousProgress !== undefined) own.progress = previousProgress;
+			if (adjustedBefore === undefined) delete own.adjusted;
+			else own.adjusted = adjustedBefore;
 			this.#removeAdjustment(own, "retry", target);
 			return { ok: false, reason: "재시도 예약을 실행 기록에 저장하지 못해 적용하지 않았습니다." };
 		}
@@ -5548,15 +5571,17 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/**
-	 * The decision after a settled round: the run ends here, or the next round waits out the delay. Inside this
-	 * handler omp is still closing the turn, so nothing is sent from it.
+	 * The decision after a settled round: the run ends here, waits for the user, or the next round waits out the delay.
+	 * Inside this handler omp is still closing the turn, so nothing is sent from it.
 	 */
 	async #decide(own: OwnRun, ctx: ExtensionContext, aborted: boolean): Promise<void> {
 		if (own.jobFence !== undefined) return this.#stop(own, aborted ? "interrupted" : "no-progress", ctx);
+		// Until WP7 turns an interrupted turn into an `interrupt` wait, Esc still ends the run.
+		if (aborted) return this.#stop(own, "interrupted", ctx);
 		const turns = own.record.turns ?? 0;
 		// The turn settled: the live line moves to the round decision before any tree read or check starts.
 		this.#emitPhase(own);
-		const { decision, tree } = await this.#roundDecision(own, aborted, false);
+		const { decision, tree } = await this.#roundDecision(own, false);
 		// The tree read may have outlasted the round: a new turn or an end decided meanwhile owns the run now.
 		if (!this.#live(own, turns)) return;
 		if (decision.action === "end") {
@@ -5564,11 +5589,21 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			// end, so a last-round review can still be proven or honestly fail.
 			if ((decision.reason === "round-limit" || decision.reason === "no-progress") && this.#hasPendingCheck(own, tree)) {
 				if (!this.#live(own, turns)) return;
-				own.checksOnlyEnd = decision.reason;
+				own.checksOnly = decision.reason;
 				this.#arm(own, ctx, this.#timings.roundDelayMs);
 				return;
 			}
 			return this.#stop(own, decision.reason, ctx);
+		}
+		if (decision.action === "wait") {
+			// A check may still turn this wait into a pass: look once before telling the user the run is stalled.
+			if (this.#hasPendingCheck(own, tree)) {
+				if (!this.#live(own, turns)) return;
+				own.checksOnly = { wait: decision.cause };
+				this.#arm(own, ctx, this.#timings.roundDelayMs);
+				return;
+			}
+			return this.#enterWaiting(own, decision.cause);
 		}
 		this.#arm(own, ctx, this.#timings.roundDelayMs);
 	}
@@ -5605,8 +5640,25 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		return this.#own === own && !own.inTurn && own.ending === undefined && (own.record.turns ?? 0) === turns;
 	}
 
+	/**
+	 * The row-and-lane mark a baseline compares: every non-excluded row that left `pending`, and every finished lane,
+	 * in a fixed order. Adding a lane alone changes nothing (its new rows are `pending`); a submission or a lane
+	 * finishing does, even when the gate names only one row and its witness holds.
+	 */
+	#ledgerMark(own: OwnRun, agents: readonly AgentEntry[] = this.deps.agents?.(own.record.runId, own.sessionDir) ?? []): string {
+		const rows = (own.record.results ?? [])
+			.filter(row => row.scope !== "excluded-by-user" && row.state !== "pending")
+			.map(row => `${row.id}:${row.state}`)
+			.sort();
+		const lanes = (this.#planLanes(own, agents) ?? [])
+			.filter(lane => lane.state === "done")
+			.map(lane => `lane:${lane.name}`)
+			.sort();
+		return [...rows, ...lanes].join(",");
+	}
+
 	/** The round's decision from the tree now and the gate as the ledger has it after that. */
-	async #roundDecision(own: OwnRun, aborted: boolean, allowChecks: boolean): Promise<{ decision: RoundDecision; tree: TreeReading | undefined }> {
+	async #roundDecision(own: OwnRun, allowChecks: boolean): Promise<{ decision: TurnDecision; tree: TreeReading | undefined }> {
 		await this.#revokeUnlocatedAccepted(own, true);
 		// A director edit's `turn_end` observation may still be reading: this one waits for it, then judges the same
 		// rows once more under the round's own label before the gate reads them.
@@ -5630,7 +5682,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#hasDeferredCheck(own) && baseGate.state === "unverified" && baseGate.cause !== "lanes"
 				? ({ ...baseGate, cause: "coverage" } as Gate)
 				: baseGate;
-		if (allowChecks && !aborted) {
+		if (allowChecks) {
 			now = await this.#maybeRunChecks(own, checkable, now, planLanes);
 			// The check just ran: a tree-observed row that was waiting for its evidence is settled now, not next round.
 			for (const id of await this.#serializedTreeRefresh(own, "round-check")) treeObserved.add(id);
@@ -5648,16 +5700,41 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		};
 		const coverage = this.#coverage(own, now?.state, planLanes);
 		const gate = reviewGate(agents, own.config, currentTree, coverage, { directorEdit: own.directorEdit === true });
-		const decision = decideRound({
+		// The numbers the gate compares, from the same function it counts through: a results gate zeroes its own, so the
+		// progress question must not be asked of the gate's fields.
+		const counts = gateCounts(agents, own.config);
+		const ledger = this.#ledgerMark(own, agents);
+		const edits = own.edits;
+		const since = own.progress ?? { ...ZERO_BASELINE, ledger };
+		// The witness carries across a decision that names none: only a genuinely changed one is progress.
+		const unverified = gate.state === "unverified" ? gate : undefined;
+		const witness = unverified?.resultProgress ?? own.lastSeen?.result ?? since.result;
+		own.lastGate = gate;
+		own.lastSeen = {
+			from: since.from,
+			changes: counts.changes,
+			reviews: counts.reviews,
+			requests: counts.requests,
+			edits,
+			ledger,
+			...(witness === undefined ? {} : { result: witness }),
+			...(unverified?.by === "tree" ? { tree: true as const } : {}),
+		};
+		const rows = own.record.results ?? [];
+		const decision = decideTurn({
 			gate,
 			turns: own.record.turns ?? 0,
 			...(own.maxRounds === undefined ? {} : { maxRounds: own.maxRounds }),
-			aborted,
 			overBudget: getLedgerRun(own.record.runId)?.exceeded ?? false,
-			elapsedMs: this.deps.now() - Date.parse(own.record.startedAt),
+			elapsedMs: activeMs(own.record, this.deps.now()),
 			...(own.minutes !== undefined ? { minutes: own.minutes } : {}),
-			...(own.progress ? { progressSince: own.progress } : {}),
-			...(own.stalled === undefined ? {} : { stalled: own.stalled }),
+			since,
+			now: { edits, ledger, counts },
+			allExcluded: rows.length > 0 && rows.every(row => row.scope === "excluded-by-user"),
+			adjusted: own.adjusted === true,
+			reviewerUsable: usableRole(own.config, "reviewer") !== undefined,
+			// The review nudge is off in this bundle: the highest ask count never asks again (WP9 turns it on).
+			reviewAsks: REVIEW_ASK_MAX,
 			// Only R9's plan-less door takes the zero-row end: a manual or planned run may still verify through its
 			// required checks, so its gate keeps its existing meaning there (the coordinator's regression).
 			noDeclaredResults: own.planless === true && (own.record.results?.length ?? 0) === 0,
@@ -6075,18 +6152,83 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// A held session is no round, and a tree read is two git processes: wait out the hold before deciding.
 		if (this.#held(ctx)) return this.#arm(own, ctx, this.#timings.holdMs);
 		const turns = own.record.turns ?? 0;
-		const checkOnly = own.checksOnlyEnd;
-		const { decision } = await this.#roundDecision(own, false, true);
+		const checkOnly = own.checksOnly;
+		const { decision } = await this.#roundDecision(own, true);
 		if (!this.#live(own, turns)) return;
 		if (checkOnly !== undefined) {
-			delete own.checksOnlyEnd;
-			// Verification-only: the check outcome may end verified, or the original budget end stands. Never send a
+			delete own.checksOnly;
+			// Verification-only: the check outcome may verify, end on the limit, or leave the run waiting. Never send a
 			// model round from here, and never schedule a second look for the same tree.
 			if (decision.action === "end") return this.#stop(own, decision.reason, ctx);
-			return this.#stop(own, checkOnly, ctx);
+			const wait = typeof checkOnly === "object" ? checkOnly.wait : undefined;
+			return wait === undefined ? this.#stop(own, checkOnly as RunEndReason, ctx) : this.#enterWaiting(own, wait);
 		}
 		if (decision.action === "end") return this.#stop(own, decision.reason, ctx);
+		if (decision.action === "wait") return this.#enterWaiting(own, decision.cause);
 		this.#sendRound(own, ctx, decision);
+	}
+
+	/**
+	 * Whether this session's run waits for the user, and why. Views and flows read it; absent while the run is active.
+	 */
+	waiting(): RunWaitingState | undefined {
+		return this.#own?.waiting;
+	}
+
+	/**
+	 * Enters the wait for `cause`: fixes the baseline from the last decision, clears an adjustment, persists the wait
+	 * and starts the pause while no owned work runs. A wait is quiet: nothing is announced and nothing is sent.
+	 */
+	#enterWaiting(own: OwnRun, cause: WaitCause): void {
+		if (this.#own !== own || own.ending !== undefined) return;
+		const seen = own.lastSeen ?? own.progress;
+		if (seen !== undefined) own.progress = { ...seen, from: "wait" };
+		own.adjusted = false;
+		const waiting: RunWaitingState = { since: iso(this.deps.now()), cause, round: own.record.turns ?? 0 };
+		own.waiting = waiting;
+		own.record.waiting = waiting;
+		this.#syncPause(own);
+		this.#scheduleFlush(own);
+		this.#liveStatus(own.ctx, this.active());
+		this.#emitPhase(own);
+	}
+
+	/** Leaves the wait at any turn start; the open pause closes with it. */
+	#exitWaiting(own: OwnRun): void {
+		const waiting = own.waiting;
+		if (waiting === undefined) return;
+		delete own.waiting;
+		delete own.record.waiting;
+		this.#closePause(own, waiting);
+		this.#scheduleFlush(own);
+	}
+
+	/** Closes the open pause `waiting` carries into `pausedMs`, if one is open. */
+	#closePause(own: OwnRun, waiting: RunWaitingState): void {
+		const since = waiting.idleSince;
+		if (since === undefined) return;
+		delete waiting.idleSince;
+		const from = Date.parse(since);
+		if (Number.isFinite(from)) own.record.pausedMs = Math.max(0, (own.record.pausedMs ?? 0) + Math.max(0, this.deps.now() - from));
+		this.#scheduleFlush(own);
+	}
+
+	/**
+	 * Matches the open pause to the wait: time runs only while the run waits with no owned work, so waiting is not
+	 * time worked. A worker still running under the wait is work.
+	 */
+	#syncPause(own: OwnRun): void {
+		const waiting = own.waiting;
+		if (waiting === undefined) return;
+		if (!this.#hasLiveWork(own)) {
+			if (waiting.idleSince === undefined) {
+				waiting.idleSince = iso(this.deps.now());
+				own.record.waiting = waiting;
+				this.#scheduleFlush(own);
+			}
+			return;
+		}
+		this.#closePause(own, waiting);
 	}
 
 	/**
@@ -6128,7 +6270,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/**
-	 * Starts round `round`: remembers what the gate saw, says so, and hands the main session the round's message.
+	 * Starts round `round`: fixes the baseline, and hands the main session the round's message.
 	 * omp resolves `sendUserMessage` only when the turn it starts is over, so nothing here waits on it.
 	 */
 	#sendRound(own: OwnRun, ctx: ExtensionContext, decision: RoundContinue): void {
@@ -6137,25 +6279,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		this.#ingestPaid(own);
 		if (own.ending !== undefined || this.#own !== own) return;
 		const ui = this.deps.ui(ctx);
-		const { gate, round, stalled } = decision;
-		// A plain/review round may intervene between two result gates. Keep the last witness so the next result gate does
-		// not look like a brand-new obligation forever; a genuinely changed witness still counts once.
-		const witness = gate.resultProgress ?? own.progress?.result;
-		own.progress = {
-			changes: gate.changes,
-			reviews: gate.reviews,
-			requests: gate.requests,
-			...(witness === undefined ? {} : { result: witness }),
-			...(gate.by === "tree" ? { tree: true as const } : {}),
-		};
-		own.stalled = stalled;
+		const { gate, round } = decision;
+		// The decision's own numbers become the baseline this round is judged from; the witness carries across a round
+		// that named none, so a later result gate counts only a genuinely changed one.
+		const seen = own.lastSeen ?? own.progress;
+		if (seen !== undefined) own.progress = { ...seen, from: "round" };
+		own.adjusted = false;
 		// Only a review repair needs a reviewer name; a lane or check repair round has no review to request.
 		const reviewer = usableRole(own.config, "reviewer")?.agent;
-		ui.notify(
-			own.maxRounds === undefined
-				? `검증되지 않은 변경이 있어 ${round}라운드를 시작합니다.`
-				: `검증되지 않은 변경이 있어 ${round}라운드를 시작합니다(최대 ${own.maxRounds}라운드).`,
-		);
 		this.#liveStatus(ctx, this.active());
 		own.awaitingRound = round;
 		this.#emitPhase(own);
@@ -6189,7 +6320,6 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			...(own.maxRounds === undefined ? {} : { maxRounds: own.maxRounds }),
 			gate,
 			...(reviewer !== undefined ? { reviewer } : {}),
-			stalled,
 			...(reviewer !== undefined && load.answers > 0 ? { answerReviews: { ...load, slots: this.#reviewerSlots(own) } } : {}),
 			...(treeObserved === undefined || treeObserved.length === 0 ? {} : { treeObserved }),
 			...(this.#directorReviewReady(own) ? { directorReview: true as const } : {}),
@@ -6868,7 +6998,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		this.#clearUserWaits(own);
 		delete own.awaitingRound;
 		delete own.roundInFlight;
-		delete own.checksOnlyEnd;
+		delete own.checksOnly;
 		this.#disarm(own);
 		if (own.drainTimer !== undefined) {
 			(this.deps.timers ?? REAL_TIMERS).clear(own.drainTimer);
