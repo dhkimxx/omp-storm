@@ -47,6 +47,7 @@ import type {
 	SpawnBlockCode,
 	SpawnRecord,
 	SpawnStop,
+	StatusView,
 	StormConfig,
 	UnplannedDelivery,
 	UiPort,
@@ -286,6 +287,11 @@ const liveWriters = sharedMap<string, () => void>("storm.controller.liveWriters"
  */
 const phaseWatchers = sharedMap<string, () => void>("storm.controller.phaseWatchers");
 /**
+ * A waiting run's recheck after a worker's turn ends, keyed by run id. A child session's extension instance cannot
+ * reach the controller that owns the run, so the notification is a module function over this shared map.
+ */
+const workerEndWatchers = sharedMap<string, () => void>("storm.controller.workerEndWatchers");
+/**
  * View-only keys of the host dialogs this process's live run is waiting on. A key exists only while its run has a
  * phase watcher, so an event that outlives its run cannot mark the next one as waiting.
  */
@@ -342,6 +348,15 @@ function unsettleDispatch(record: RunRecord, dispatch: string): void {
 export function touchRun(runId: string): void {
 	liveWriters.get(runId)?.();
 	phaseWatchers.get(runId)?.();
+}
+
+/**
+ * Tells the run that one of its workers' turns ended, so a wait can look again without a turn. A child session calls
+ * this from its own extension instance: only the watcher the owning controller registered for this exact run id hears
+ * it, and a run that has finished has none.
+ */
+export function noteWorkerEnd(runId: string): void {
+	workerEndWatchers.get(runId)?.();
 }
 
 /**
@@ -1455,14 +1470,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			: { results: own.record.results ?? [], unplanned: own.record.unplanned ?? [] };
 	}
 
-	/** This session's run with live spend from the ledger. */
-	active(): RunRecord | undefined {
+	/** This session's run with live spend from the ledger, and the round in flight for the status line. */
+	active(): (RunRecord & Pick<StatusView, "runRound">) | undefined {
 		const own = this.#own;
 		if (!own) return undefined;
 		if (own.paid !== undefined) this.#ingestPaid(own);
 		const live = getLedgerRun(own.record.runId);
 		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
-		const record: RunRecord = {
+		const record: RunRecord & Pick<StatusView, "runRound"> = {
 			...own.record,
 			costUsd: live?.costUsd ?? own.record.costUsd,
 			costByModel: { ...(live?.costByModel ?? own.record.costByModel) },
@@ -1472,6 +1487,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const spend = spendNote(live);
 		if (spend !== undefined) record.spend = spend;
 		if (own.checkEvidence?.length) record.checks = own.checkEvidence;
+		// The round Storm has sent and whose turn is still the run's: view-only, never a field of the record on disk.
+		if (own.roundInFlight !== undefined) record.runRound = (own.record.turns ?? 0) + 1;
 		return record;
 	}
 
@@ -2003,6 +2020,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#own = own;
 			userWaits.delete(runId);
 			phaseWatchers.set(runId, () => this.#emitPhase(own));
+			workerEndWatchers.set(runId, () => this.#recheckWaiting(own, own.ctx));
 			try {
 				startLedgerRun({
 					runId,
@@ -2035,7 +2053,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				await this.#stop(own, "start-failed", ctx).catch(() => undefined);
 				return refuse(`실행을 기록하지 못해 시작하지 않았습니다: ${errorText(error)}`);
 			}
-			liveWriters.set(runId, () => this.#scheduleFlush(own));
+			liveWriters.set(runId, () => {
+				// `touchRun` is the cheap notification a worker's start or end arrives through: a wait's pause follows it.
+				this.#syncPause(own);
+				this.#scheduleFlush(own);
+			});
 			own.shownPhase = this.#phaseOf(own);
 			this.#liveStatus(own.ctx, this.active());
 			if (handoff !== undefined) {
@@ -2847,6 +2869,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#scheduleFlush(own);
 		} finally {
 			own.settling.delete(prepared.lane);
+			this.#recheckWaiting(own, own.ctx);
 			// Queued before the settlement is reported done, so whoever awaited it (a `wait` result, a pushed delivery)
 			// finds the notice when it comes to deliver it. Never lets a failed read hide or break the settlement.
 			if (decided) await this.#noteLedgerChange(own, prepared, input.dispatch).catch(() => undefined);
@@ -4950,6 +4973,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 								delete own.jobUnproven;
 								own.lanes.releaseHolder("fence", holderKey);
 								this.#scheduleFlush(own);
+								// The fence no longer holds the run: a wait for it looks again.
+								this.#recheckWaiting(own, own.ctx);
 							});
 						}
 					}
@@ -4997,6 +5022,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			return { ok: true, text: lines.join("\n") || "정형 작업을 시작하기 전에 실행이 중단되었습니다." };
 		} finally {
 			delete own.jobBatch;
+			// The batch is no longer live work: a wait that was polling for it looks now.
+			this.#recheckWaiting(own, own.ctx);
 			// A fence stays for the run (the processes' end was not proven); otherwise the batch's end proved every group empty.
 			if (own.jobFence !== undefined) own.lanes.fenceHolder("job", holderKey);
 			else own.lanes.releaseHolder("job", holderKey);
@@ -5469,7 +5496,12 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			own.checking !== undefined || own.checksRunning === true || own.jobBatch === true || this.#held(ctx);
 		if (kind === "retry") {
 			const grant = own.retry;
-			if (grant === undefined || deferred) return;
+			if (grant === undefined) return;
+			if (deferred) {
+				// The grant itself rides the next round; a wait still looks again in case this adjustment is its progress.
+				this.#recheckWaiting(own, ctx);
+				return;
+			}
 			grant.nudged = true;
 			this.deps.pi.sendUserMessage(message).catch(() => {
 				if (this.#own !== own || own.retry !== grant) return;
@@ -5478,8 +5510,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			return;
 		}
 		if (deferred) {
-			(own.adjustNotes ??= []).push(message);
-			if (own.adjustNotes.length > 4) own.adjustNotes.shift();
+			// A wait has no round to carry the hint: the director's next request reads it, and the wait looks again.
+			own.notices.push(message);
+			this.#recheckWaiting(own, ctx);
 			return;
 		}
 		this.deps.pi.sendUserMessage(message).catch(() => {
@@ -6152,6 +6185,29 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// A held session is no round, and a tree read is two git processes: wait out the hold before deciding.
 		if (this.#held(ctx)) return this.#arm(own, ctx, this.#timings.holdMs);
 		const turns = own.record.turns ?? 0;
+		if (own.waiting !== undefined) {
+			// The recheck of a wait: live work is not a decision yet, and looking again costs only the work check.
+			if (this.#hasLiveWork(own)) return this.#arm(own, ctx, this.#timings.drainPollMs);
+			const { decision } = await this.#roundDecision(own, true);
+			if (!this.#live(own, turns)) return;
+			if (decision.action === "end") return this.#stop(own, decision.reason, ctx);
+			if (decision.action === "wait") {
+				const waiting = own.waiting;
+				if (waiting !== undefined && waiting.cause !== decision.cause) {
+					waiting.cause = decision.cause;
+					own.record.waiting = waiting;
+					this.#scheduleFlush(own);
+					this.#liveStatus(own.ctx, this.active());
+				}
+				// The work that kept the wait from pausing is gone: count this time as waiting, not as work.
+				this.#syncPause(own);
+				return;
+			}
+			// A turn opens this round, and the wait ends with it.
+			this.#exitWaiting(own);
+			this.#sendRound(own, ctx, decision);
+			return;
+		}
 		const checkOnly = own.checksOnly;
 		const { decision } = await this.#roundDecision(own, true);
 		if (!this.#live(own, turns)) return;
@@ -6175,6 +6231,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		return this.#own?.waiting;
 	}
 
+	/** Whether this session's run is draining: the end is decided and owned work still has to settle. Tools read it. */
+	ending(): boolean {
+		return this.#own?.ending !== undefined;
+	}
+
 	/**
 	 * Enters the wait for `cause`: fixes the baseline from the last decision, clears an adjustment, persists the wait
 	 * and starts the pause while no owned work runs. A wait is quiet: nothing is announced and nothing is sent.
@@ -6191,6 +6252,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		this.#scheduleFlush(own);
 		this.#liveStatus(own.ctx, this.active());
 		this.#emitPhase(own);
+		// A child on another thread and a bound host job produce none of the five events: look again while one runs.
+		if (cause !== "interrupt" && this.#hasLiveWork(own)) this.#arm(own, own.ctx, this.#timings.drainPollMs);
 	}
 
 	/** Leaves the wait at any turn start; the open pause closes with it. */
@@ -6229,6 +6292,16 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			return;
 		}
 		this.#closePause(own, waiting);
+	}
+
+	/**
+	 * Looks again after an event outside a turn (a settlement, a worker's end, a job's end, a released fence, a
+	 * deferred adjustment). Never from `touchRun`, an interrupt wait or inside a turn; nothing happens without a wait.
+	 */
+	#recheckWaiting(own: OwnRun, ctx: ExtensionContext): void {
+		if (this.#own !== own || own.waiting === undefined || own.waiting.cause === "interrupt") return;
+		if (own.inTurn || own.ending !== undefined || own.abort.signal.aborted) return;
+		this.#arm(own, ctx, this.#timings.roundDelayMs);
 	}
 
 	/**
@@ -6411,6 +6484,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// A stopping run is no longer waiting on a dialog: the host either answered it or dropped it.
 		this.#clearUserWaits(own);
 		this.#emitPhase(own);
+		// A closing run is no longer waiting for the user: the open pause goes into `pausedMs` and the record keeps none.
+		this.#syncPause(own);
+		this.#exitWaiting(own);
 		const ledger = getLedgerRun(own.record.runId);
 		if (ledger) ledger.closing = true;
 		// Never throw away scope, lease or accounting while owned work is alive. The stopped run keeps them and a
@@ -6995,6 +7071,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		clearWorkerSlots(own.record.runId);
 		// A late child event or dialog answer now finds no watcher for this run, so it cannot mark the next one.
 		phaseWatchers.delete(own.record.runId);
+		workerEndWatchers.delete(own.record.runId);
 		this.#clearUserWaits(own);
 		delete own.awaitingRound;
 		delete own.roundInFlight;
