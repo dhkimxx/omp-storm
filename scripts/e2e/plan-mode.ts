@@ -25,7 +25,7 @@
 import { PLAN_MODE_START_REFUSAL } from "../../src/runtime/controller.ts";
 import { PLAN_PREVIEW_HEAD, PLAN_PREVIEW_NEXT_AUTO } from "../../src/tool/storm-tool.ts";
 import { SUPERVISOR_REASONS } from "../../src/policy/supervisor.ts";
-import { focused, KEY, LlmCursor, prepare, startFakeLlm, type Step, StormFiles, Suite, Tui, until } from "./harness.ts";
+import { factsOf, focused, KEY, LlmCursor, prepare, startFakeLlm, type Step, StormFiles, Suite, Tui, until } from "./harness.ts";
 import { installProfile, MAIN, Sessions } from "./phase1-kit.ts";
 import { FACT_CLAIM, FACT_FILE, FACT_LINE, seedFact } from "./typed-fixture.ts";
 
@@ -129,6 +129,13 @@ async function main(): Promise<void> {
 				(reached.answer === undefined || !reached.answer.includes("[storm:auto]")) && !(reached.answer ?? "").includes(SUPERVISOR_REASONS.toolUnknown) && !(reached.answer ?? "").includes(SUPERVISOR_REASONS.toolRuns) && !(reached.answer ?? "").includes("not found"),
 				reached.answer ?? "(no answer: the plan review opened)",
 			);
+			// Plan mode holds the next turn: no handoff, round or facts turn is opened while it is on (4.11절, 5.4절).
+			const inPlanMode = directed.of("main");
+			check(
+				"plan mode opens no handoff, round or facts turn",
+				inPlanMode.every(entry => !entry.lastUser.includes("<storm-run id=") && !entry.lastUser.includes("<storm-facts")) && factsOf(inPlanMode).length === 0,
+				inPlanMode.map(entry => entry.lastUser.slice(0, 60)).join(" | "),
+			);
 
 			// 3. The user approves with the context kept; plan mode is off and the director's same `storm plan` opens the
 			// automatic run with that plan, which finishes.
@@ -144,6 +151,11 @@ async function main(): Promise<void> {
 				"that run has the previewed plan and finishes with its result accepted",
 				auto.plan?.lanes.some(lane => lane.name === "Probe0") === true && auto.results?.some(row => row.id === "probe-answer" && row.state === "accepted") === true,
 				JSON.stringify({ plan: auto.plan?.lanes.map(lane => lane.name), results: auto.results }),
+			);
+			check(
+				"the plan-mode scenario opened no facts turn and sent no round",
+				factsOf(directed.all()).length === 0 && auto.turns === 1,
+				`facts=${JSON.stringify(factsOf(directed.all()))} turns=${auto.turns}`,
 			);
 
 			// 4. Plan mode stays off: the same manual start now opens a run too.

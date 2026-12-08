@@ -35,7 +35,7 @@ import { roleTitle } from "../../src/roles.ts";
 import { USER_TURN_TAG, userStopDirectorNotice, userTurnDirectorNotice } from "../../src/runtime/user-turn.ts";
 import type { RunRecord } from "../../src/types.ts";
 import { FULL_VIEW } from "../../src/ui/common.ts";
-import { focused, KEY, laneSpawnKey, type LlmEntry, LlmCursor, prepare, startFakeLlm, type Step, StormFiles, Suite, TEAM_PROVIDERS, Tui, until } from "./harness.ts";
+import { endedRun, focused, KEY, laneSpawnKey, type LlmEntry, LlmCursor, prepare, startFakeLlm, type Step, StormFiles, Suite, TEAM_PROVIDERS, Tui, until } from "./harness.ts";
 import { installProfile, MAIN, Sessions } from "./phase1-kit.ts";
 
 const env = prepare("storm-e2e-hub-intervention", 18815);
@@ -83,6 +83,24 @@ async function answerDialog(tui: Tui, from: number, label: string): Promise<numb
 async function openHub(tui: Tui): Promise<void> {
 	tui.send("\x1ba");
 	await until(() => (tui.screen().viewport.some(row => row.includes("Agent Hub")) ? true : undefined), 30_000, "the Agent Hub to open");
+}
+
+/**
+ * The run opened after `before`, once it settles or waits, then closed with `/storm stop` when it still waits so its
+ * final record (with the agent ledger) is on disk. The waiting lifecycle no longer ends a quiet run by itself.
+ */
+async function settledRun(tui: Tui, files: StormFiles, before: ReadonlySet<string>): Promise<RunRecord> {
+	const current = await until(
+		() => {
+			const candidate = files.runs().find(run => !before.has(run.runId));
+			return candidate !== undefined && (candidate.endedAt !== undefined || candidate.waiting !== undefined) ? candidate : undefined;
+		},
+		180_000,
+		"the run to settle or wait",
+	);
+	if (current.status !== "running") return current;
+	await tui.submit("/storm stop");
+	return endedRun(files, current.runId, 120_000);
 }
 
 /** Moves the hub's selection (`❯`) down to the row of agent `id`. */
@@ -297,7 +315,7 @@ async function main(): Promise<void> {
 			} finally {
 				release("busy-one");
 			}
-			const run = await files.finishedRun(before, 180_000);
+			const run = await settledRun(tui, files, before);
 			const busy = laneSpawnKey(run, "Busy");
 			check("the ledger counts the user's stop", agentOf(run, busy)?.userStops === 1, JSON.stringify(agentOf(run, busy)));
 			check("the stopped attempt's result was not accepted", run.results?.find(row => row.id === "busy-change")?.state !== "accepted", JSON.stringify(run.results?.find(row => row.id === "busy-change")));
