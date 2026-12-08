@@ -6210,3 +6210,157 @@ describe("facts delivery", () => {
 		await h.controller.finish("interrupted");
 	});
 });
+
+describe("hidden progress channel", () => {
+	/** The custom messages the controller sent for the run's progress (not facts blocks). */
+	const progressMessages = (h: FakeSession): string[] =>
+		h.sentMessages.flatMap(entry => {
+			const message = entry.message;
+			if (typeof message !== "object" || message === null || !("customType" in message)) return [];
+			if (message.customType !== "storm-run" && message.customType !== "storm-adjust") return [];
+			return "content" in message ? [String(message.content)] : [];
+		});
+
+	test("a TUI handoff and round go as hidden custom messages that open a turn and are still counted", async () => {
+		const agents = [writer()];
+		const h = session({ agents, tree: () => treeAt(), mode: "tui" });
+		const runId = await h.start();
+		expect(h.sent).toEqual([]);
+		expect(h.sentMessages).toHaveLength(1);
+		expect(h.sentMessages[0]?.message).toMatchObject({
+			customType: "storm-run",
+			display: false,
+			excludeFromContext: false,
+			attribution: "agent",
+		});
+		expect(h.sentMessages[0]?.options).toEqual({ deliverAs: "nextTurn", triggerTurn: true });
+		expect(progressMessages(h)[0]).toStartWith(`<storm-run id="${runId}" config="`);
+		await h.turn();
+		h.timers.fire();
+		await until(() => progressMessages(h).length === 2);
+		expect(h.sent).toEqual([]);
+		expect(progressMessages(h)[1]).toStartWith(`<storm-run id="${runId}" round="2">`);
+		// The send is watched for the turn it should open; the turn's own start ends the watch.
+		expect(h.timers.delays()).toContain(10_000);
+		// The hidden round's turn is the run's round: the transcript does not draw it, but the count records it.
+		await h.turn();
+		expect(h.timers.delays()).not.toContain(10_000);
+		expect(h.controller.active()?.turns).toBe(2);
+		expect(await h.controller.finish("interrupted")).toMatchObject({ turns: 2 });
+	});
+
+	test("an RPC session and a fake without sendMessage keep the user-authored round path", async () => {
+		const rpc = session({ agents: [writer()], tree: () => treeAt() });
+		await rpc.start();
+		expect(rpc.sent).toHaveLength(1);
+		expect(rpc.sentMessages).toEqual([]);
+		expect(rpc.sent[0]).toStartWith("<storm-run ");
+		await rpc.turn();
+		rpc.timers.fire();
+		await until(() => rpc.sent.length === 2);
+		expect(rpc.sent[1]).toStartWith(`<storm-run id="${rpc.controller.runId()}" round="2">`);
+		await rpc.controller.finish("interrupted");
+
+		const bare = session({ agents: [writer()], tree: () => treeAt(), mode: "tui", noSendMessage: true });
+		await bare.start();
+		expect(bare.sent).toHaveLength(1);
+		expect(bare.sentMessages).toEqual([]);
+		await bare.turn();
+		bare.timers.fire();
+		await until(() => bare.sent.length === 2);
+		expect(bare.sent[1]).toStartWith(`<storm-run id="${bare.controller.runId()}" round="2">`);
+		await bare.controller.finish("interrupted");
+
+		// The product constant injected off turns the same TUI host back to the visible path.
+		const off = session({ agents: [writer()], tree: () => treeAt(), mode: "tui", hiddenRounds: false });
+		await off.start();
+		expect(off.sent).toHaveLength(1);
+		expect(off.sentMessages).toEqual([]);
+		await off.controller.finish("interrupted");
+	});
+
+	test("a hidden round with no agent_start keeps looking while the session is not idle, then fails into a send-failed wait", async () => {
+		const agents = [writer()];
+		const h = session({ agents, tree: () => treeAt(), mode: "tui" });
+		await h.start();
+		await h.turn();
+		h.timers.fire();
+		await until(() => progressMessages(h).length === 2);
+		expect(h.controller.active()?.turns).toBe(1);
+		// The host is compacting: the watch keeps looking instead of calling the send lost.
+		h.hold.idle = false;
+		h.timers.fire();
+		expect(h.timers.delays()).toContain(10_000);
+		expect(h.controller.waiting()).toBeUndefined();
+		h.hold.idle = true;
+		h.timers.fire();
+		await until(() => h.controller.waiting()?.cause === "send-failed");
+		// Nothing was counted, and the baseline was put back: the next round is the same round, sent visibly.
+		expect(h.controller.active()?.turns).toBe(1);
+		agents.push(writer({ id: "Impl2", lastChangeAt: T0 + 2 }));
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 1);
+		expect(h.sent[0]).toStartWith(`<storm-run id="${h.controller.runId()}" round="2">`);
+		expect(progressMessages(h)).toHaveLength(2);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a user turn opened before the watch fires is not counted as the dropped round; the baseline and briefed state go back", async () => {
+		const agents = [writer()];
+		const h = session({ agents, tree: () => treeAt(), mode: "tui" });
+		await h.start();
+		await h.turn();
+		h.timers.fire();
+		await until(() => progressMessages(h).length === 2);
+		// The user speaks within the watch window: its turn takes the awaiting round mark.
+		agents.push(writer({ id: "Impl2", lastChangeAt: T0 + 2 }));
+		h.controller.onAgentStart();
+		h.controller.roundSeen(false);
+		await h.controller.onAgentEnd({}, h.ctx);
+		expect(h.controller.active()?.turns).toBe(1);
+		h.timers.fire();
+		await until(() => h.sent.length === 1);
+		expect(h.sent[0]).toStartWith(`<storm-run id="${h.controller.runId()}" round="2">`);
+		// The dropped message is visible, not a second hidden one.
+		expect(progressMessages(h)).toHaveLength(2);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a round after the active tool list changed since the last prepared turn goes visibly once", async () => {
+		let tools = ["read"];
+		const agents = [writer()];
+		const h = session({ agents, tree: () => treeAt(), mode: "tui", activeTools: () => tools });
+		await h.start();
+		await h.turn();
+		// A user turn before the scheduled round is a prepared turn: it sees the tool list the hidden send compares with.
+		await h.turn();
+		tools = ["read", "write"];
+		h.timers.fire();
+		await until(() => h.sent.length === 1);
+		expect(h.sent[0]).toStartWith(`<storm-run id="${h.controller.runId()}" round="2">`);
+		expect(progressMessages(h)).toHaveLength(1);
+	});
+
+	test("a hidden handoff that opens no turn fails the start with the existing contract error", async () => {
+		const h = session({ agents: [], mode: "tui" });
+		const runId = await h.start();
+		h.timers.fire();
+		await until(async () => (await readRun(h.sessionDir, runId))?.endReason === "start-failed");
+		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "start-failed" });
+		expect(h.notices.some(notice => notice.text.includes("실행 계약을 보내지 못했습니다"))).toBe(true);
+	});
+
+	test("a manual hidden handoff carries the decision contract; the visible one does not", async () => {
+		const contract = "<storm-decision>\ndecide carefully\n</storm-decision>";
+		const tui = session({ agents: [], mode: "tui", handoffContract: () => contract });
+		await tui.start();
+		expect(progressMessages(tui)[0]).toEndWith(`\n\n${contract}`);
+		await tui.controller.finish("interrupted");
+
+		const rpc = session({ agents: [], handoffContract: () => contract });
+		await rpc.start();
+		expect(rpc.sent[0]).not.toContain("<storm-decision>");
+		await rpc.controller.finish("interrupted");
+	});
+});

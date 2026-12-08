@@ -1773,7 +1773,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	let liveRunId: string | undefined;
 	let announcedResultPlan: string | undefined;
 	const runs = new RunController({
-		pi: { sendUserMessage: pi.sendUserMessage, sendMessage: pi.sendMessage.bind(pi) },
+		pi: { sendUserMessage: pi.sendUserMessage, sendMessage: pi.sendMessage.bind(pi), getActiveTools: () => pi.getActiveTools?.() },
+		handoffContract: () => DECISION_INSTRUCTION,
 		integration: boundIntegrationRuntime,
 		// Esc revokes what the interrupted turn only placed: the extension frees each call's slot and spawn handles.
 		onRevoked: (runId, revoked) => {

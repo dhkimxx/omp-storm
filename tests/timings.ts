@@ -14,6 +14,7 @@ export const TEST_TIMINGS = timingsOf({
 	drainPollMs: 5,
 	holdMs: 5_000,
 	roundDelayMs: 800,
+	roundStartMs: 10_000,
 	settleWaitMs: 20,
 	writeWaitMs: 100,
 	writeWaitStepMs: 10,

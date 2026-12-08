@@ -367,3 +367,21 @@ describe("checkpoint continuation", () => {
 		await h.controller.finish("interrupted");
 	});
 });
+
+describe("hidden adjustment channel", () => {
+	test("in a TUI an exclusion with no round to ride goes through the hidden adjustment channel", async () => {
+		const h = fakeSession({ root, agents: [], config: TEAM, mode: "tui" });
+		await h.start();
+		expect(await h.controller.setPlan(h.ctx, planFor())).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting() !== undefined);
+		expect(h.timers.pending()).toBe(0);
+		expect(await h.controller.adjust(h.ctx, { kind: "exclude", target: "UI", source: "interactive" })).toMatchObject({ ok: true });
+		const hidden = h.sentMessages.at(-1);
+		expect(hidden?.message).toMatchObject({ customType: "storm-adjust", display: false, excludeFromContext: false, attribution: "agent" });
+		expect(hidden?.options).toEqual({ deliverAs: "nextTurn", triggerTurn: true });
+		// It is not a user-authored message and the boundary carries the same words as before.
+		expect(h.sent.some(message => message.includes("<storm-adjust"))).toBe(false);
+		await h.controller.finish("interrupted");
+	});
+});

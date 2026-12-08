@@ -5,6 +5,7 @@ import {
 	FACTS_MAX_BYTES,
 	factsDigest,
 	findFacts,
+	findStormRound,
 	openingBriefing,
 	officialLine,
 } from "../src/runtime/briefing.ts";
@@ -263,6 +264,33 @@ describe("findFacts", () => {
 		];
 		const before = JSON.stringify(messages);
 		findFacts(messages, "run-1");
+		expect(JSON.stringify(messages)).toBe(before);
+	});
+});
+
+describe("findStormRound", () => {
+	const round = (runId: string): string => `<storm-run id="${runId}" round="2">\nStorm checked the run.\n</storm-run>`;
+	const adjust = (runId: string): string => `<storm-adjust run="${runId}" action="exclude" result="r1" lane="l1">\nExcluded.\n</storm-adjust>`;
+
+	test("a round, handoff or adjustment of this run after the last answer is carried", () => {
+		expect(findStormRound([{ role: "user", content: round("run-1") }], "run-1")).toBe(true);
+		expect(findStormRound([{ role: "custom", customType: "storm-run", content: round("run-1") }], "run-1")).toBe(true);
+		expect(findStormRound([{ role: "custom", customType: "storm-adjust", content: adjust("run-1") }], "run-1")).toBe(true);
+		// A handoff has no round attribute; the run id alone identifies it.
+		expect(findStormRound([{ role: "user", content: '<storm-run id="run-1" config="abc">\nTask: x\n</storm-run>' }], "run-1")).toBe(true);
+	});
+
+	test("messages before the last answer and another run's message are not this turn's", () => {
+		expect(findStormRound([{ role: "user", content: round("run-1") }, { role: "assistant", content: "answer" }], "run-1")).toBe(false);
+		expect(findStormRound([{ role: "user", content: round("run-2") }], "run-1")).toBe(false);
+		expect(findStormRound([{ role: "user", content: adjust("run-2") }], "run-1")).toBe(false);
+		expect(findStormRound([{ role: "user", content: "just the user's words" }], "run-1")).toBe(false);
+	});
+
+	test("the messages are read, never changed", () => {
+		const messages = [{ role: "user", content: round("run-1") }];
+		const before = JSON.stringify(messages);
+		findStormRound(messages, "run-1");
 		expect(JSON.stringify(messages)).toBe(before);
 	});
 });

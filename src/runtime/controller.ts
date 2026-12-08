@@ -318,6 +318,14 @@ export const UNDELIVERED_CHANGE_REASON = "사용자가 허브에서 시작한 �
 export const PLAN_MODE_START_REFUSAL = "omp 계획 모드가 켜져 있어 시작하지 않았습니다. 계획 모드를 끝낸 뒤 다시 하세요.";
 
 /**
+ * Whether Storm's progress messages (the handoff, rounds and adjustment nudges) take the hidden channel in a TUI
+ * (6.5절). The host spike confirmed a hidden `nextTurn` message opens a turn and the model reads its text; the visible
+ * path stays for RPC/ACP/print, for a host or fake without `sendMessage`, for a run that already fell back, and for the
+ * one message after the active tool list changed since the last prepared turn (whose system block would be missing).
+ */
+export const HIDDEN_ROUNDS = true;
+
+/**
  * The fence a lane goes back to when a prepared dispatch is dropped: the newest attempt that is still real, whether it
  * is open or already settled (in any outcome). A dropped dispatch never ran, so it must not lower the fence below an
  * attempt that did.
@@ -1124,6 +1132,17 @@ type PaidAttemptBindOutcome =
 	| { readonly ok: true; readonly binding?: PaidAttemptBinding }
 	| { readonly ok: false; readonly reason: string };
 
+/** One hidden progress message: its kind, its pending watch timer and what a lost send must put back (6.5절). */
+interface HiddenDelivery {
+	kind: "handoff" | "round" | "adjust";
+	/** Armed while the sent message has not opened a turn. */
+	watch?: unknown;
+	/** Restores what the message consumed when it never opened a turn (or its turn was the user's). */
+	rollback?: () => void;
+	/** A lost round's baseline, the one its visible catch would keep instead of the decision's numbers. */
+	baseline?: TurnBaseline;
+}
+
 interface OwnRun {
 	record: RunRecord;
 	/** The exact native paid-attempt owner this run bound before its first covered provider send. */
@@ -1225,6 +1244,16 @@ interface OwnRun {
 	roundInFlight?: number;
 	/** A Storm round (or the initial handoff) was sent and its turn has not started yet. */
 	awaitingRound?: number;
+	/**
+	 * A Storm message went through the hidden channel and its turn is not confirmed yet (6.5절). The watch timer
+	 * fails it when no turn opens; `roundSeen` confirms it from the turn's first request and restores what it consumed
+	 * when the turn was the user's instead.
+	 */
+	delivery?: HiddenDelivery;
+	/** The active tool list the last prepared turn ran with; a different list sends one message visibly first. */
+	preparedTools?: readonly string[];
+	/** This run's remaining progress messages take the visible path after a hidden one was lost (6.5절). */
+	visibleRounds?: true;
 	/** Started inside a running turn as an automatic probe: it sends no handoff and keeps routine ends out of the transcript. */
 	auto?: boolean;
 	/** Opened by R9's plan-less automatic door (`startPlanless`), not the manual branch that also has no plan. */
@@ -1343,7 +1372,19 @@ export interface RunControllerDeps {
 	pi: Pick<ExtensionAPI, "sendUserMessage"> & {
 		/** Optional: with it a facts turn opens hidden; without it facts ride an attach and rounds stay visible (WP10). */
 		sendMessage?: ExtensionAPI["sendMessage"];
+		/**
+		 * The active tool list the host has right now. A hidden turn reuses the previous turn's system prompt, so a
+		 * list that changed since the last prepared turn sends one message visibly, letting preparation run again (6.5절).
+		 */
+		getActiveTools?: () => readonly string[] | undefined;
 	};
+	/** A test's switch for the hidden channel; the product's `HIDDEN_ROUNDS` when absent. */
+	hiddenRounds?: boolean;
+	/**
+	 * The decision-ask contract appended to a manual run's hidden handoff (DECISION_INSTRUCTION's text), so the
+	 * director keeps its rules even when no prepared turn carried them (6.5절).
+	 */
+	handoffContract?: () => string;
 	ui(ctx: ExtensionContext): UiPort;
 	loadState(ctx: ExtensionContext): Promise<ProjectState>;
 	now(): number;
@@ -2132,11 +2173,22 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#liveStatus(own.ctx, this.active());
 			if (handoff !== undefined) {
 				own.awaitingRound = 1;
-				this.deps.pi.sendUserMessage(handoff).catch((error: unknown) => {
-					delete own.awaitingRound;
-					ui.notify(`실행 계약을 보내지 못했습니다: ${errorText(error)}`, "error");
-					this.#stopSoon(own, "start-failed", ctx);
-				});
+				// A manual run may open with no prepared turn to carry the decision contract: the hidden text carries it.
+				const canHide = this.#canHide(own, ctx);
+				const contract = canHide && mode.kind === "manual" ? this.deps.handoffContract?.() : undefined;
+				const hidden = contract === undefined || contract === "" ? handoff : `${handoff}\n\n${contract}`;
+				const restore = (): void => {
+					if (own.awaitingRound === 1) delete own.awaitingRound;
+				};
+				if (canHide && this.#deliver(own, ctx, "handoff", hidden)) {
+					this.#watchDelivery(own, ctx, "handoff", restore);
+				} else {
+					this.deps.pi.sendUserMessage(handoff).catch((error: unknown) => {
+						restore();
+						ui.notify(`실행 계약을 보내지 못했습니다: ${errorText(error)}`, "error");
+						this.#stopSoon(own, "start-failed", ctx);
+					});
+				}
 			}
 			if (continuing !== undefined && continued !== undefined) {
 				if (handoffContinuation) {
@@ -2230,6 +2282,15 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		delete own.settleSince;
 		own.awaitingAsync = false;
 		delete own.checksOnly;
+		// A hidden send's watch ends at the turn it opens; its first request decides whether the turn carried the text.
+		if (own.delivery !== undefined) this.#disarmDelivery(own);
+		// Only a prepared turn carries the Storm system block: a hidden turn reuses the previous turn's prompt, so the
+		// list to compare a later hidden send against is the one the last prepared turn ran with (6.5절).
+		else if (own.factsOut === undefined) {
+			const prepared = this.deps.pi.getActiveTools?.();
+			if (prepared === undefined) delete own.preparedTools;
+			else own.preparedTools = prepared;
+		}
 		if (own.awaitingRound !== undefined) {
 			own.roundInFlight = own.awaitingRound;
 			delete own.awaitingRound;
@@ -2240,6 +2301,33 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		own.turnStarted = true;
 		own.inTurn = true;
 		this.#emitPhase(own);
+	}
+
+	/**
+	 * The context hook's answer for the first request of a turn that opened while a hidden round was pending (6.5절):
+	 * `found` confirms the request carried this run's message and the round stands. Otherwise the turn is the user's,
+	 * not the round: its round mark is dropped so it is not counted, and what the send consumed goes back.
+	 */
+	roundSeen(found: boolean): void {
+		const own = this.#own;
+		const delivery = own?.delivery;
+		if (own === undefined || delivery === undefined) return;
+		if (found) {
+			this.#clearDelivery(own);
+			return;
+		}
+		// An adjustment nudge is not a round: its turn is confirmed by starting and no round mark is at stake.
+		if (delivery.kind === "adjust") return;
+		this.#clearDelivery(own);
+		own.visibleRounds = true;
+		delete own.awaitingRound;
+		// The user's own turn must not become the round this message was meant to open.
+		delete own.roundInFlight;
+		delivery.rollback?.();
+		if (delivery.kind === "handoff") {
+			this.deps.ui(own.ctx).notify("실행 계약을 보내지 못했습니다: 보낸 메시지가 턴에 실리지 않았습니다.", "error");
+			this.#stopSoon(own, "start-failed", own.ctx);
+		}
 	}
 
 	/** True while this session runs Storm: the main session directs and does not change files itself. */
@@ -5663,7 +5751,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// A scheduled look, a turn, a running check or held async work already owns the next normal round. Deliver the
 		// hint with that round instead of injecting an extra user turn ahead of it.
 		const deferred =
-			own.inTurn || own.awaitingRound !== undefined || own.hold !== undefined || own.awaitingAsync ||
+			own.inTurn || own.awaitingRound !== undefined || own.delivery !== undefined || own.hold !== undefined || own.awaitingAsync ||
 			own.checking !== undefined || own.checksRunning === true || own.jobBatch === true || this.#held(ctx);
 		if (kind === "retry") {
 			const grant = own.retry;
@@ -5677,12 +5765,17 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			// The adjustment names the rows the user's retry changed: the request it starts carries this digest (5.2절).
 			const briefedBefore = own.briefed;
 			own.briefed = this.#factsDigest(own);
-			this.deps.pi.sendUserMessage(message).catch(() => {
+			const restore = (): void => {
 				if (this.#own !== own || own.retry !== grant) return;
 				if (briefedBefore === undefined) delete own.briefed;
 				else own.briefed = briefedBefore;
 				delete grant.nudged;
-			});
+			};
+			if (this.#deliver(own, ctx, "adjust", message)) {
+				this.#watchDelivery(own, ctx, "adjust", restore);
+				return;
+			}
+			this.deps.pi.sendUserMessage(message).catch(restore);
 			return;
 		}
 		if (deferred) {
@@ -5693,13 +5786,18 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		}
 		const briefedBefore = own.briefed;
 		own.briefed = this.#factsDigest(own);
-		this.deps.pi.sendUserMessage(message).catch(() => {
+		const restore = (): void => {
 			if (this.#own !== own) return;
 			if (briefedBefore === undefined) delete own.briefed;
 			else own.briefed = briefedBefore;
 			(own.adjustNotes ??= []).push(message);
 			if (own.adjustNotes.length > 4) own.adjustNotes.shift();
-		});
+		};
+		if (this.#deliver(own, ctx, "adjust", message)) {
+			this.#watchDelivery(own, ctx, "adjust", restore);
+			return;
+		}
+		this.deps.pi.sendUserMessage(message).catch(restore);
 	}
 
 
@@ -5759,6 +5857,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				this.#scheduleFlush(own);
 			}
 		}
+		// A hidden message whose turn ran was delivered; the next turn never inherits its watch.
+		if (own.delivery !== undefined) this.#clearDelivery(own);
 		if (own.awaitingRound !== undefined) delete own.awaitingRound;
 		if (own.ending !== undefined) return this.#stop(own, own.ending, ctx);
 		if (aborted) {
@@ -6591,6 +6691,103 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		delete own.hold;
 	}
 
+	/**
+	 * Whether this message may take the hidden channel (6.5절): only in a TUI, only with `sendMessage`, only before
+	 * the run fell back to visible rounds, and only while the active tool list still matches the last prepared turn's.
+	 */
+	#canHide(own: OwnRun, ctx: ExtensionContext): boolean {
+		if (!(this.deps.hiddenRounds ?? HIDDEN_ROUNDS)) return false;
+		if (ctx.mode !== "tui") return false;
+		if (this.deps.pi.sendMessage === undefined) return false;
+		if (own.visibleRounds === true) return false;
+		const tools = this.deps.pi.getActiveTools?.();
+		if (tools === undefined || own.preparedTools === undefined) return true;
+		return tools.length === own.preparedTools.length && tools.every((tool, at) => tool === own.preparedTools?.[at]);
+	}
+
+	/**
+	 * Sends one Storm message to the director: hidden as a custom message the TUI does not draw when the channel
+	 * allows, otherwise the user-authored message of today. Returns whether it went hidden. The caller arms the
+	 * watch timer and supplies the rollback for a send that opens no turn.
+	 */
+	#deliver(own: OwnRun, ctx: ExtensionContext, kind: HiddenDelivery["kind"], hiddenText: string): boolean {
+		if (!this.#canHide(own, ctx)) return false;
+		try {
+			this.deps.pi.sendMessage!(
+				{
+					customType: kind === "adjust" ? "storm-adjust" : "storm-run",
+					content: hiddenText,
+					display: false,
+					excludeFromContext: false,
+					attribution: "agent",
+				},
+				{ deliverAs: "nextTurn", triggerTurn: true },
+			);
+			return true;
+		} catch {
+			// The host refused the hidden send outright: this run's later messages stay visible.
+			own.visibleRounds = true;
+			return false;
+		}
+	}
+
+	/**
+	 * Watches a hidden send for a turn: `sendMessage` reports no rejection, so an idle session that never emits
+	 * `agent_start` within `roundStartMs` is a lost message. A session still compacting or preparing is looked at again.
+	 */
+	#watchDelivery(own: OwnRun, ctx: ExtensionContext, kind: HiddenDelivery["kind"], rollback: () => void, baseline?: TurnBaseline): void {
+		const timers = this.deps.timers ?? REAL_TIMERS;
+		const delivery: HiddenDelivery = { kind, rollback, ...(baseline === undefined ? {} : { baseline }) };
+		own.delivery = delivery;
+		const arm = (): void => {
+			let handle: unknown;
+			handle = timers.set(() => {
+				if (own.delivery !== delivery || delivery.watch !== handle) return;
+				delete delivery.watch;
+				if (this.#own !== own || own.ending !== undefined || own.abort.signal.aborted) return this.#clearDelivery(own);
+				if (!ctx.isIdle()) return arm();
+				this.#deliveryFailed(own, ctx);
+			}, this.#timings.roundStartMs);
+			delivery.watch = handle;
+		};
+		arm();
+	}
+
+	/** A hidden send never opened a turn: this run's later messages go visibly and what it consumed goes back (6.5절). */
+	#deliveryFailed(own: OwnRun, ctx: ExtensionContext): void {
+		const delivery = own.delivery;
+		if (delivery === undefined) return;
+		this.#clearDelivery(own);
+		own.visibleRounds = true;
+		delete own.awaitingRound;
+		delivery.rollback?.();
+		if (delivery.kind === "handoff") {
+			this.deps.ui(ctx).notify("실행 계약을 보내지 못했습니다: 보낸 메시지가 턴을 열지 않았습니다.", "error");
+			this.#stopSoon(own, "start-failed", ctx);
+			return;
+		}
+		this.#enterWaiting(own, "send-failed");
+		// The round did not go: the wait's own look sends the same round again instead of judging it against numbers
+		// no message moved (4.5절). An adjustment nudge has no round baseline to put back.
+		if (delivery.kind === "round") {
+			const baseline = delivery.baseline ?? own.lastSeen;
+			if (baseline !== undefined) own.progress = { ...baseline, from: "wait" };
+		}
+	}
+
+	/** Disarms the watch of the pending delivery, keeping it until the turn's first request confirms the text (6.5절). */
+	#disarmDelivery(own: OwnRun): void {
+		const delivery = own.delivery;
+		if (delivery?.watch === undefined) return;
+		(this.deps.timers ?? REAL_TIMERS).clear(delivery.watch);
+		delete delivery.watch;
+	}
+
+	#clearDelivery(own: OwnRun): void {
+		this.#disarmDelivery(own);
+		delete own.delivery;
+	}
+
 	/** The digest of the official facts as this run stands now; only a wait cause Storm owns enters it (5.2절). */
 	#factsDigest(own: OwnRun, cause?: WaitCause): string {
 		return factsDigest(own.record, {
@@ -6825,7 +7022,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			...(this.#directorReviewReady(own) ? { directorReview: true as const } : {}),
 		});
 		const extra = [...notes, ...(retryNote === undefined ? [] : [retryNote])].join("\n\n");
-		this.deps.pi.sendUserMessage(extra === "" ? base : `${base}\n\n${extra}`).catch((error: unknown) => {
+		const text = extra === "" ? base : `${base}\n\n${extra}`;
+		// A send that starts no turn is no round: whatever this message consumed goes back to what it was (4.5절).
+		const restore = (): void => {
 			// No turn started from this message: a later user turn must not be mistaken for the scheduled round.
 			if (own.awaitingRound === round) delete own.awaitingRound;
 			// Nothing was sent, so the call that changes the tree never happened: judge the same round next time.
@@ -6839,6 +7038,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			delete own.reviewTask;
 			if (reviewAsksBefore === undefined) delete own.reviewAsks;
 			else own.reviewAsks = reviewAsksBefore;
+		};
+		if (this.#deliver(own, ctx, "round", text)) {
+			this.#watchDelivery(own, ctx, "round", restore, progressBefore);
+			return;
+		}
+		this.deps.pi.sendUserMessage(text).catch((error: unknown) => {
+			restore();
 			// The user interrupted the prompt's setup: no round started, so nothing about it is unverified progress, and
 			// Storm opens no turn of its own after it (4.6절).
 			if (promptDropped(error)) {
@@ -7568,6 +7774,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		phaseWatchers.delete(own.record.runId);
 		workerEndWatchers.delete(own.record.runId);
 		this.#clearUserWaits(own);
+		this.#clearDelivery(own);
 		delete own.awaitingRound;
 		delete own.roundInFlight;
 		delete own.checksOnly;
