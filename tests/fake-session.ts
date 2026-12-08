@@ -1,5 +1,5 @@
 /** A main session as the run controller sees it: omp's session modes, a scripted UI and a fake ctx. */
-import type { AsyncJobSnapshot, ExtensionContext, SessionModeRequest, SessionModeResult, SessionModeState } from "@oh-my-pi/pi-coding-agent";
+import type { AsyncJobSnapshot, CustomMessagePayload, ExtensionContext, SessionModeRequest, SessionModeResult, SessionModeState } from "@oh-my-pi/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import type { RunControllerDeps, RunTimers } from "../src/runtime/controller.ts";
@@ -384,6 +384,12 @@ export interface SessionOptions {
 	integration?: RunControllerDeps["integration"];
 }
 
+/** One custom message the controller sent (a hidden round, adjustment or facts block), with its delivery options. */
+export interface SentCustom {
+	message: CustomMessagePayload;
+	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" };
+}
+
 /** A run controller over a fake main session. */
 export interface FakeSession {
 	controller: RunController;
@@ -399,6 +405,8 @@ export interface FakeSession {
 	ui: ScriptedUi;
 	/** Messages sent to the session. */
 	sent: string[];
+	/** Custom messages sent with `pi.sendMessage`, in order (the hidden facts channel). */
+	sentMessages: SentCustom[];
 	notices: ScriptedUi["notices"];
 	/** What the fake ctx reports while Storm decides whether the next round may start. */
 	hold: SessionHold;
@@ -429,6 +437,7 @@ export function fakeSession(opts: SessionOptions): FakeSession {
 	const modes = opts.modes === null ? undefined : (opts.modes ?? fakeModes());
 	const ui = scriptedUi(opts.answers ?? []);
 	const sent: string[] = [];
+	const sentMessages: SentCustom[] = [];
 	const hold: SessionHold = { idle: opts.hold?.idle ?? true, pending: opts.hold?.pending ?? false, editor: opts.hold?.editor ?? "" };
 	const timers = fakeTimers();
 	let aborts = 0;
@@ -470,6 +479,9 @@ export function fakeSession(opts: SessionOptions): FakeSession {
 				sent.push(text);
 				ui.events.push("send");
 				await opts.send?.(text);
+			},
+			sendMessage: (message, options) => {
+				sentMessages.push({ message, ...(options === undefined ? {} : { options }) });
 			},
 		},
 		ui: () => ui.ui,
@@ -532,6 +544,7 @@ export function fakeSession(opts: SessionOptions): FakeSession {
 		modes,
 		ui,
 		sent,
+		sentMessages,
 		notices: ui.notices,
 		hold,
 		timers,
