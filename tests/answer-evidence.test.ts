@@ -10,7 +10,7 @@
  *   moved source settles nothing, and the reviewer receives the verbatim answer through Storm's packet;
  * - a resumed run cannot rebind an earlier run's answer review: the answer reopens to its producer, which resubmits and
  *   is reviewed under the new run's receipt;
- * - a source edited before a drained verified recheck still leaves the accepted answer marked revoked;
+ * - a source edited while a verified end waits for settlement reopens the accepted answer;
  * - length never makes an answer unmet: a long answer is checked and digested whole, and one no check decides goes to
  *   review under the receipt of its whole text;
  * - every reviewable answer of a round gets a packet, split over reviewer turns, each handed out exactly once, and a
@@ -385,7 +385,7 @@ describe("answer receipts through the run", () => {
 		// The consumer started from the revoked version: its own accepted evidence is reopened too.
 		expect(row(h, "summary")?.state).toBe("unmet");
 
-		const final = await h.controller.finish("verified");
+		const final = await h.controller.finish("interrupted");
 		expect(final?.endReason).not.toBe("verified");
 	});
 
@@ -399,12 +399,14 @@ describe("answer receipts through the run", () => {
 		expect(row(h, "total")?.state).toBe("accepted");
 
 		await rm(path.join(root, REPORT));
-		const final = await h.controller.finish("verified");
-		expect(final).toMatchObject({ status: "stopped", endReason: "no-progress" });
-		const settled = final?.results?.find(item => item.id === "total");
-		expect(settled).toMatchObject({ state: "unmet", finalized: "revoked" });
+		// The decision looks passed, but the confirm's re-read finds the cited bytes gone: no verified record appears.
+		await h.turn();
+		expect((await readRun(h.sessionDir, runId))?.endedAt).toBeUndefined();
+		expect(h.controller.directing()).toBe(true);
+		const settled = h.controller.active()?.results?.find(item => item.id === "total");
+		expect(settled).toMatchObject({ state: "unmet" });
 		expect(settled?.reason).toContain("삭제");
-		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "total")?.state).toBe("unmet");
+		await h.controller.finish("interrupted");
 	});
 });
 
@@ -665,7 +667,7 @@ describe("answer review bound to the current submission", () => {
 		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "auth")).toMatchObject({ state: "accepted", origin: "review" });
 	});
 
-	test("a source edited before a drained verified recheck keeps the accepted answer marked revoked", async () => {
+	test("a source edited while a verified end waits for settlement reopens the accepted answer", async () => {
 		const agents: AgentEntry[] = [];
 		const h = fakeSession({ root, agents, tree });
 		const runId = await h.start();
@@ -674,18 +676,19 @@ describe("answer review bound to the current submission", () => {
 		await answerAttempt(h, runId, "read", await admit(h, plan, agents, "read"), "p1", "42", totalLine);
 		expect(row(h, "total")?.state).toBe("accepted");
 
-		// Owned work is still live: a verified finish drains instead of finalizing now.
+		// Owned work is still live: the gate's verified end waits for it instead of finalizing now.
 		const live = agentEntry({ id: "Late", name: "storm-explorer", role: "explorer", state: "running", requests: 1, lastActivityAt: T0 + 2 });
 		agents.push(live);
-		expect(await h.controller.finish("verified")).toBeUndefined();
+		await h.turn();
+		expect((await readRun(h.sessionDir, runId))?.endedAt).toBeUndefined();
 		await writeFile(path.join(root, REPORT), '{\n  "total": 43,\n  "offset": -42\n}\n');
 		live.state = "idle";
 		h.timers.fire();
-		await until(async () => (await readRun(h.sessionDir, runId))?.endedAt !== undefined);
-
-		const final = await readRun(h.sessionDir, runId);
-		expect(final?.endReason).not.toBe("verified");
-		expect(final?.results?.find(item => item.id === "total")).toMatchObject({ state: "unmet", finalized: "revoked" });
+		// The settlement wait judges the rows again: the edited source reopens the answer and no verified record appears.
+		await until(() => h.controller.waiting() !== undefined || h.sent.length > 1);
+		expect((await readRun(h.sessionDir, runId))?.endedAt).toBeUndefined();
+		expect(h.controller.active()?.results?.find(item => item.id === "total")).toMatchObject({ state: "unmet" });
+		await h.controller.finish("interrupted");
 	});
 });
 
