@@ -1,4 +1,4 @@
-import type { InfoSpan, RunRecord, WaitCause } from "../types.ts";
+import type { InfoSpan, RunRecord, StatusView, WaitCause } from "../types.ts";
 import { resultProgress } from "./results.ts";
 
 /** One narrow, still-readable wind mark, shared by the status line and Storm panels. */
@@ -70,6 +70,19 @@ export function waitingLook(run: Pick<RunRecord, "waiting" | "results"> | undefi
 		return { label: cause === undefined ? WAITING_APPEARANCE.label : `${WAITING_APPEARANCE.label} · ${cause}`, tone: WAITING_APPEARANCE.tone };
 	}
 	return { label: `${RUN_APPEARANCE[phase].label} · ${WAITING_APPEARANCE.label}`, tone: RUN_APPEARANCE[phase].tone };
+}
+
+/**
+ * The status line's look for a gate end waiting on owned work past its own patience: the phase's place names what
+ * still holds the end (3.4절 8번). The controller only fills `settling` after that wait, so no clock is read here.
+ */
+export function settlingLook(
+	run: (RunRecord & { settling?: StatusView["settling"] }) | undefined,
+	phase: RunPhase | undefined,
+): { label: string; tone: Tone } | undefined {
+	const settling = run?.settling;
+	if (settling === undefined || phase === undefined || phase === "stopping") return undefined;
+	return { label: `마무리 대기 · 워커 ${Math.max(1, Math.floor(settling.workers))}`, tone: "muted" };
 }
 
 /** The round Storm has in flight: from the second round on, the status line says which one. */

@@ -133,9 +133,9 @@ import { parseAdjustCommand, parseAdjustment } from "./runtime/adjust.ts";
 import { AttemptCollector, type AttemptHostJob } from "./runtime/attempt-collector.ts";
 import { DirectorDeliveryIndex, withHostExecutionProofs } from "./runtime/director-delivery.ts";
 import { projectDirectorContext, type DirectorContextProjection } from "./runtime/director-context.ts";
-import { lastRunEndAt, noteRunNotice, noteRunRan, noteRunSpawn, noteRunStopped, noteRunUserWait, RunController, runSpawns, touchRun } from "./runtime/controller.ts";
+import { lastRunEndAt, noteRunNotice, noteRunRan, noteRunSpawn, noteRunStopped, noteRunUserWait, noteWorkerEnd, RunController, runSpawns, touchRun, type StopOutcome } from "./runtime/controller.ts";
 import { RefusedCalls, refusedTaskInput, refusedTaskResult } from "./runtime/task-refusal.ts";
-import { batchWriteNeed, broadcastBlock, isolationApplies, isolationOff, noteLaneAgentEnd, noteLaneAgentStart, onLaneReservationEnd, replanConflict, spawnKeyMismatchReason, type LaneReadinessView, type ReservationEnd, type RunLanes, type TaskIsolationHost } from "./runtime/lanes.ts";
+import { batchWriteNeed, broadcastBlock, CALL_INTERRUPTED, isolationApplies, isolationOff, noteLaneAgentEnd, noteLaneAgentStart, onLaneReservationEnd, replanConflict, spawnKeyMismatchReason, type LaneReadinessView, type ReservationEnd, type RunLanes, type TaskIsolationHost } from "./runtime/lanes.ts";
 import { hostJobRows } from "./runtime/host-jobs.ts";
 import { bindLedgerChild, anyLedgerRun, getLedgerRun, ledgerRunForChild, ledgerRunForLineage, ledgerRunForTree, paidNativeAccounting, recordCost, type LedgerRun } from "./runtime/ledger.ts";
 import { mayMakeSideCalls, settleSideSpend } from "./runtime/side-spend.ts";
@@ -160,16 +160,17 @@ import {
 	type UserTurnEnd,
 	type UserTurnRequest,
 } from "./runtime/user-turn.ts";
+import { findFacts, findStormRound } from "./runtime/briefing.ts";
 import { stopDeadRuns } from "./runtime/janitor.ts";
 import { sharedMap } from "./runtime/thread-state.ts";
-import { closeoutHandoff, closeoutSessionId, resetCloseoutChoices, takeCloseoutChoice } from "./runtime/closeout.ts";
+import { closeoutHandoff, closeoutSessionId, resetCloseoutChoices } from "./runtime/closeout.ts";
 import { DecisionRequests, decisionAsk } from "./runtime/decisions.ts";
 import { credentialNotice, fallbackQuotaMark, quotaNotice } from "./runtime/quota-auto.ts";
 import { verdictOf } from "./runtime/review.ts";
 import { addQuotaMark, readQuotaMarks, readTrialStates, updateTrialState } from "./runtime/state-files.ts";
 import { markTrialStop, noteTrialSpawn, trialCharge } from "./runtime/trials.ts";
 import { PLANLESS_DEADLINE, planlessOpen } from "./runtime/planless.ts";
-import { findResumeCandidate, resumeSpec, trustedResume } from "./runtime/resume.ts";
+import { findResumeCandidate, trustedResume } from "./runtime/resume.ts";
 import { isRunId, readRun, runRecordRef } from "./runtime/run.ts";
 import { TREE_READ_TIMEOUT_MS, treeAgainst, type TreeReading } from "./runtime/tree.ts";
 import { timingsOf, type TimingOverrides } from "./runtime/timings.ts";
@@ -204,9 +205,9 @@ import type {
 import { createUiPort, registerReportRenderer } from "./ui.ts";
 import { REPORT_TYPE } from "./ui/common.ts";
 import { isLiveTui, LiveStatus } from "./view/live.ts";
-import { idleAppearance, RUN_APPEARANCE, STORM_MARK, type RunPhase } from "./view/appearance.ts";
+import { idleAppearance, RUN_APPEARANCE, settlingLook, STORM_MARK, waitingLook, type RunPhase } from "./view/appearance.ts";
+import { settledStatusText } from "./view/closeout.ts";
 import { boundedHandoff, runStatusText } from "./view/render.ts";
-import { plannedResultLabels } from "./view/results.ts";
 import {
 	activeWorkerRunInTree,
 	admissionKey,
@@ -314,6 +315,7 @@ const PLUGIN_AGENTS_DIR = fileURLToPath(new URL("../agents/", import.meta.url));
  */
 const SHORTCUTS = [
 	{ value: "status", label: "status", description: "현황만 보기(메뉴 없음)" },
+	{ value: "stop", label: "stop", description: "지금 실행 끝내기" },
 	{ value: "agents", label: "agents", description: "워커 목록(레인, 허브에서 보이는 이름)" },
 	{ value: "auto", label: "auto", description: "자동 위임 켜기/끄기(이 세션)" },
 	{ value: "view", label: "view", description: "레인 뷰 켜기/끄기(이 세션)" },
@@ -358,6 +360,22 @@ async function pause(ms: number): Promise<void> {
 	return promise;
 }
 
+/** What `/storm stop` (or the hub's stop row) tells the user: one line per outcome (9.1절). */
+function stopOutcomeText(outcome: StopOutcome): string {
+	switch (outcome.kind) {
+		case "stopped":
+			return `Storm 실행(${outcome.runId})을 끝냈습니다.`;
+		case "draining":
+			return `Storm 실행(${outcome.runId})을 끝내는 중입니다. 워커 ${outcome.workers}개가 멈추면 닫힙니다.`;
+		case "cancelled-pending":
+			return `예약한 Storm 실행(${outcome.runId})을 취소했습니다.`;
+		case "cancelled-start":
+			return "시작 중이던 Storm 실행을 취소했습니다.";
+		case "none":
+			return "끝낼 Storm 실행이 없습니다.";
+	}
+}
+
 /** One Storm worker's approved write authority; the root is the shared tree (or its claimed private checkout). */
 interface AgentAuthority {
 	policy: LanePolicy;
@@ -390,8 +408,8 @@ const followWakeCalls = new Map<string, string>();
  * by run and call id: set when the call is admitted, read by that call's own result, dropped if the call fails.
  */
 const startNotes = new Map<string, string[]>();
-/** What Storm's own generated user messages start with: a round message and an adjustment nudge. Never the user's words. */
-const STORM_MESSAGE_TAGS = ["<storm-run ", "<storm-adjust "] as const;
+/** What Storm's own generated user messages start with: a round message, an adjustment nudge and its facts blocks. Never the user's words. */
+const STORM_MESSAGE_TAGS = ["<storm-run ", "<storm-adjust ", "<storm-facts "] as const;
 
 /** OMP agent ids are unique inside one artifact tree, not across profiles or sessions. */
 function authorityKey(artifacts: string | undefined, agentId: string): string {
@@ -529,7 +547,7 @@ interface AutoStatus {
 const AUTO_INSTRUCTION = `<storm-auto>
 This session delegates project work automatically.
 - General conversation needs no tools: answer directly.
-- Inspection, verification and larger changes belong to the approved team: a task opens this request's run; a plan only adds result rows. Use storm execute for approved jobs. While workers run, end your turn: their results wake you. Do not ask the user whom to spawn.
+- Inspection, verification and larger changes belong to the approved team: a task opens a run or continues the open one; a plan adds result rows. Use storm execute for approved jobs. While workers run, end your turn: their results wake you. Do not ask the user whom to spawn.
 - Read and search yourself; once the run is open, edit/write files. Shell, eval and MCP are the team's; notes go to local://<name>.md, messages to agent://<id> (?progress for a quiet note).
 - Finish every declared result, even without edits. With a reviewer, verification needs the reviewer to accept the current tree.
 - A resent refused call is refused again: read its reason. Run questions go to storm status, not a new plan.
@@ -1076,7 +1094,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			return;
 		}
 		if (!ctx.hasUI) return;
-		const look = RUN_APPEARANCE[phase];
+		const look = waitingLook(run, phase) ?? settlingLook(run, phase) ?? RUN_APPEARANCE[phase];
 		const label = isLiveTui(ctx) ? ctx.ui.theme.fg(look.tone, look.label) : look.label;
 		ctx.ui.setStatus("storm", `${runStatusText(run, Date.now())} · ${label}`);
 	};
@@ -1195,6 +1213,13 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		 * arrives while paused is a new user message, not a continuation of the paused request.
 		 */
 		paused?: boolean;
+		/** The turn's first ordinary prompt was handled; cleared with the request at every turn end (4.11절 2번). */
+		turnOpen?: boolean;
+		/**
+		 * A turn of this session is open (set by the main `agent_start`, cleared at its end). A prompt that arrives
+		 * while it is set is a steer inside Storm's turn, not a new user request: it never bumps `request`.
+		 */
+		turnLive?: boolean;
 		settling?: Promise<void>;
 		epoch: number;
 	}
@@ -1208,6 +1233,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	function resetAutoRequest(entry: AutoEntry): void {
 		entry.task = undefined;
 		delete entry.turnStartedAt;
+		delete entry.turnOpen;
+		delete entry.turnLive;
 		entry.request = ++autoRequestSerial;
 	}
 	const autoFor = (sessionId: string): AutoEntry => {
@@ -1771,7 +1798,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 
 	/** The last run shown live; its child admissions close when finalization reports no run. */
 	let liveRunId: string | undefined;
-	let announcedResultPlan: string | undefined;
+	/** A main turn opened and its first request has not yet confirmed the hidden round it was sent for (6.5절). */
+	let roundCheckDue = false;
 	const runs = new RunController({
 		pi: { sendUserMessage: pi.sendUserMessage, sendMessage: pi.sendMessage.bind(pi), getActiveTools: () => pi.getActiveTools?.() },
 		handoffContract: () => DECISION_INSTRUCTION,
@@ -1841,21 +1869,11 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			if (run) {
 				liveRunId = run.runId;
 				showRunStatus(ctx, run, runs.phase(), integration);
-				if (announcedResultPlan !== run.runId && run.plan !== undefined) {
-					const labels = plannedResultLabels(run);
-					if (labels.length > 0) {
-						announcedResultPlan = run.runId;
-						const shown = labels.slice(0, 5);
-						const rest = labels.length > shown.length ? ` · 외 ${labels.length - shown.length}개` : "";
-						createUiPort(pi, ctx).notify(`이번에 만들 결과: ${shown.join(" · ")}${rest}`);
-					}
-				}
 				return;
 			}
 			const ended = liveRunId;
 			liveRunId = undefined;
 			desiredProof = undefined;
-			announcedResultPlan = undefined;
 			if (ended !== undefined) {
 				managedGrants.delete(ended);
 				for (const [callId, proposal] of wakeProposals) {
@@ -2110,6 +2128,9 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	pi.on("tool_execution_end", (event, ctx) => {
 		if (event.toolName === "ask") closeWait(ctx, "ask", event.toolCallId);
 		if (event.toolName === "task") refusedCalls.forget(event.toolCallId);
+		// A reviewer call that carried this round's tree review task never started: the round's next reviewer call
+		// carries it again (9.2절).
+		if (event.toolName === "task" && event.isError && ctx.agent.kind === "main") runs.reviewAttachmentFailed(event.toolCallId);
 		// The end of the director's call, whatever its result: it is the receipt for a worker that settled inside it (omp has
 		// by then cancelled and reaped what the worker left), and the end of a command of the director's own. A command omp
 		// moved to the background stays held through the host's job rows.
@@ -2414,6 +2435,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				executeJobs: (lanes, signal) => runs.executeJobs(ctx, lanes, stillOwner, signal),
 				activeRunId: () => (stillOwner() ? runs.runId() : undefined),
 				runActive: () => stillOwner() && runs.runId() !== undefined,
+				runEnding: () => stillOwner() && runs.ending(),
 				startWithPlan: (spec, plan, validatedHash, turnStartedAt) =>
 					startAutomatic(() => runs.startWithPlan(ctx, spec, plan, validatedHash, turnStartedAt, authorize)),
 				continueRun: (said, turnStartedAt) => startAutomatic(() => runs.continueInTurn(ctx, said, turnStartedAt, authorize)),
@@ -2532,6 +2554,13 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			if (capturedLanes.isAdmitted(event.spawnKey) || (owner !== undefined && owner !== event.agent)) {
 				return { block: true, reason: blockText({ code: "internal", reason: spawnKeyMismatchReason(event.spawnKey) }) };
 			}
+		}
+		// Esc revoked this key's placement before the item started: its late hook must not start the worker and must
+		// name the interrupt rather than an internal correlation failure (4.6절, G4).
+		if (ctx.agent.kind === "main" && event.spawnKey !== undefined && capturedLanes !== undefined &&
+			!capturedLanes.isAdmitted(event.spawnKey) && capturedLanes.placementOf(event.spawnKey) === undefined &&
+			capturedLanes.wasRevoked(event.spawnKey)) {
+			return { block: true, reason: blockText({ code: "internal", reason: CALL_INTERRUPTED }) };
 		}
 		// The host resolved the item's definition before this hook. When the task item omitted `agent`, omp can
 		// resolve a session restricted-list default that is not the definition Storm placed; classify and dispatch
@@ -3571,17 +3600,32 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 						if (runs.runId() === undefined) resetAutoRequest(auto);
 						return undefined;
 					}
-					// The first ordinary prompt of a turn is its task. Later synthetic continuations, tool-loop
-					// reminders and steers must not replace it; a prompt while this session directs is run context.
-					if (runs.runId() === undefined && auto.task === undefined) {
-						auto.task = prompt;
-						auto.turnStartedAt = Date.now();
-						auto.request = ++autoRequestSerial;
-						// The first prompt of a user turn starts its request; decisions never inherit from the last one.
-						decisions.nextRequest(sessionId, sessionGeneration);
-					} else if (integrationCapable && runs.runId() !== undefined) {
-						auto.turnStartedAt = Date.now();
-						auto.request = ++autoRequestSerial;
+					// The first ordinary prompt of a turn is the only one that is the user's ask. Later synthetic
+					// continuations, tool-loop reminders and steers must not replace it; a prompt while this session
+					// directs is run context. Storm's own turns open no `before_agent_start` (hidden round, facts turn)
+					// or start with its tag (visible round), so their text never becomes the request.
+					if (auto.turnOpen !== true) {
+						auto.turnOpen = true;
+						const runId = runs.runId();
+						if (runId !== undefined) {
+							// A steer inside a turn Storm opened is not a new request (`turnLive`): raising it would make
+							// every running task call look like it lost its request and be refused (4.11절 2번).
+							if (auto.turnLive !== true) {
+								auto.turnStartedAt = Date.now();
+								auto.request = ++autoRequestSerial;
+								decisions.nextRequest(sessionId, sessionGeneration);
+							}
+							await runs.onUserPrompt(ctx);
+						} else if (auto.task === undefined) {
+							auto.task = prompt;
+							auto.turnStartedAt = Date.now();
+							auto.request = ++autoRequestSerial;
+							// The first prompt of a user turn starts its request; decisions never inherit from the last one.
+							decisions.nextRequest(sessionId, sessionGeneration);
+						}
+						// The past-tense status line speaks for the silence between runs, not for this prompt; it is dropped
+						// whether or not a run is open, or the line would outlive the next user message (6.1절).
+						runs.clearSettled(sessionId);
 					}
 					await refreshAuto(ctx, () => stateCache.get(projectEnv(ctx)));
 				}
@@ -5791,9 +5835,22 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		}
 		offerUserTurns(ctx);
 		const runId = runs.runId();
+		// What this request carries and what it must carry: the attachment is chosen once per turn and is then the same
+		// text on every request of it. Read before the no-run return, because a closed run's facts arrive this way too.
+		const seen = runId === undefined ? undefined : findFacts(event.messages, runId);
+		const facts = runs.factsForDirector(seen);
+		const factsMessage = facts === undefined
+			? undefined
+			: { role: "developer" as const, content: [{ type: "text" as const, text: facts }], attribution: "agent" as const, timestamp: Date.now() };
+		// The turn's first request decides whether a hidden round this run sent actually reached it; a request that does
+		// not carry it makes the turn the user's, not the round's (6.5절).
+		if (roundCheckDue) {
+			roundCheckDue = false;
+			if (runId !== undefined) runs.roundSeen(findStormRound(event.messages, runId));
+		}
 		if (runId === undefined) {
 			directorDeliveries.reset();
-			if (captureOwner(ctx) === undefined) return undefined;
+			if (captureOwner(ctx) === undefined) return factsMessage === undefined ? undefined : { messages: [...event.messages, factsMessage] };
 		} else directorDeliveries.beginRun(runId);
 		// The deliveries this request carries: the `async-result` messages after the director's last turn.
 		const arrived: Promise<void>[] = [];
@@ -5805,7 +5862,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				arrived.push(observeDelivery(ctx, runId, message));
 			}
 		}
-		if (runId === undefined) return undefined;
+		if (runId === undefined) return factsMessage === undefined ? undefined : { messages: [...event.messages, factsMessage] };
 		if (arrived.length > 0) {
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			const limit = new Promise<void>(resolve => {
@@ -5826,8 +5883,10 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		// The projection runs on the original request, after every delivery was observed and evaluated. A message it
 		// cannot confirm stays the exact source object; only a confirmed delivery is replaced by the bounded summary.
 		const projected = projectDirectorMessages(ctx, runId, event.messages);
-		if (projected === undefined) return noticeMessage === undefined ? undefined : { messages: [...event.messages, noticeMessage] };
-		return { messages: noticeMessage === undefined ? projected : [...projected, noticeMessage] };
+		// Append-only: neither the attachment nor the notice patches a message the request already carries.
+		const tail = [...(noticeMessage === undefined ? [] : [noticeMessage]), ...(factsMessage === undefined ? [] : [factsMessage])];
+		if (projected === undefined) return tail.length === 0 ? undefined : { messages: [...event.messages, ...tail] };
+		return { messages: tail.length === 0 ? projected : [...projected, ...tail] };
 	});
 
 	pi.on("agent_start", (_event, ctx) => {
@@ -5836,8 +5895,14 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		// A loop that starts with no prompt of its own (background results woke the paused director) is the paused
 		// request's continuation: it no longer counts as paused, so a steer inside it cannot replace the request.
 		else {
+			roundCheckDue = true;
 			const woken = autoOf(ctx);
-			if (woken !== undefined) woken.paused = false;
+			if (woken !== undefined) {
+				woken.paused = false;
+				// A turn is open: a prompt inside it is a steer of Storm's own turn (hidden round, facts turn, round),
+				// never a new user request (4.11절 2번).
+				woken.turnLive = true;
+			}
 		}
 		runs.onAgentStart();
 	});
@@ -5883,6 +5948,9 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				// After the ledger says settled: the run's phase reads it, so touching the run before the update would
 				// leave the last worker or reviewer looking active until another event.
 				touchRun(ledger.runId);
+				// A child session's own controller has no run; the run id reaches the supervising controller's wait
+				// recheck through this module function (WP6b, 4.5절).
+				noteWorkerEnd(ledger.runId);
 				// I4: Storm aborts and a hub stop share the same interrupt label. Only the user's interrupt counts.
 				if (settled && isUserStop(event.messages ?? [], stoppedChildren.has(childKey) || modelStops.has(childKey) || userTurn?.closed !== undefined)) {
 					noteAgentUserStop(ctx.agent.id, ledger.sessionDir);
@@ -6125,34 +6193,6 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	};
 
 	/**
-	 * A numbered resume continues exactly the run its card named, through the same resume spec /storm uses. Every
-	 * fact is read again after the pick: the conversation and its generation are unchanged, the session is idle, the
-	 * team is approved, and this machine's trusted candidate for the current target is that very run. A different or
-	 * newer candidate is never substituted, and nothing is retargeted.
-	 */
-	const startCloseoutResume = async (ctx: ExtensionContext, runId: string): Promise<RunRequestResult> => {
-		const stale: RunRequestResult = { ok: false, reason: "대화가 바뀌어 이전 카드의 실행을 이어 가지 않았습니다." };
-		const sessionId = mainSessionId(ctx);
-		if (sessionId === undefined) return stale;
-		const generation = sessionGeneration;
-		const current = (): boolean => generation === sessionGeneration && mainSessionId(ctx) === sessionId;
-		const state = await loadProjectState(projectEnv(ctx));
-		if (!current()) return stale;
-		if (!isApproved(state)) {
-			return { ok: false, reason: "팀 설정이 승인되지 않았거나 승인 뒤에 바뀌어 이어 가지 않았습니다. /storm 에서 확인하세요." };
-		}
-		const candidate = await findResumeCandidate(state.sessionDir, { repoId: state.repo.repoId, root: state.repo.root });
-		if (!current()) return stale;
-		if (candidate === undefined || candidate.runId !== runId) {
-			return { ok: false, reason: "카드의 실행은 지금 이 작업 대상에서 이어 갈 실행이 아닙니다. /storm 에서 현황을 확인하세요." };
-		}
-		if (!ctx.isIdle()) return { ok: false, reason: "세션이 응답 중이라 이어 가지 않았습니다. 응답이 끝난 뒤 /storm 에서 이어 가세요." };
-		const spec = resumeSpec(candidate);
-		if (!spec.ok) return { ok: false, reason: spec.error };
-		return startUserRun(ctx, spec.spec);
-	};
-
-	/**
 	 * `/storm reconcile`: the one accountable operator path for a target fence. It is direct user confirmation in
 	 * this TUI, not a model call: an explicit window describes the exact fence and C/B prove end and pre/post state.
 	 * A clear or unknown target is left alone; release adds no receipt and restores no bytes.
@@ -6239,51 +6279,23 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	};
 
 	/**
-	 * A closeout action is chosen by the user typing its number, not by a model tool. Only direct interactive text
-	 * from this main session's terminal UI can reach it; the runtime accepts an exact number once, while one
-	 * just-finished run still offers it, and invalidates the offer on any other real input. Another host's input never
-	 * reads, and so never consumes, the offer. The pick starts asynchronously through the same user-authorized path as
-	 * /storm: a new direction carries the settled run only as its follow-up context, a resume is the native resume.
+	 * A direct scope/retry adjustment is a native action at submission. The input event carries a source but no
+	 * delivery id, and a later model call is not delivery proof; only this exact interactive submission can apply it.
+	 * Unmatched instructions, questions, quotes, code and complex turns fall through untouched to OMP's ordinary queue.
+	 * A finished run offers no numbered pick: the text is the user's ordinary input.
 	 */
 	pi.on("input", (event, ctx) => {
-		// A host with no UI never showed the menu; its text is not a choice, even if a stale card was recorded.
 		if (event.source !== "interactive" || ctx.agent.kind !== "main" || !ctx.hasUI) return undefined;
-		const choice = ctx.mode === "tui" ? takeCloseoutChoice(ctx, event.text) : undefined;
-		if (choice === undefined) {
-			// A direct scope/retry adjustment is a native action at submission, like the closeout pick above. The input
-			// event carries a source but no delivery id, and a later model call is not delivery proof; only this exact
-			// interactive submission can apply it. Unmatched instructions, questions, quotes, code and complex turns
-			// fall through untouched to OMP's ordinary queue.
-			if (event.images?.length) return undefined;
-			const adjustment = parseAdjustment(event.text);
-			if (adjustment === undefined || runs.active() === undefined) return undefined;
-			void runs.adjust(ctx, { ...adjustment, source: "interactive" }).then(
-				outcome => {
-					if (!ctx.hasUI) return;
-					ctx.ui.notify(outcome.ok ? outcome.text : `Storm 실행 조정을 적용하지 않았습니다: ${outcome.reason}`, outcome.ok ? "info" : "warning");
-				},
-				(error: unknown) => {
-					if (ctx.hasUI) ctx.ui.notify(`Storm 실행 조정을 적용하지 않았습니다: ${error instanceof Error ? error.message : String(error)}`, "error");
-				},
-			);
-			return { handled: true };
-		}
-		// An image or a busy session cannot be a numbered pick: the input keeps its normal path, and the offer is gone.
-		if (event.images?.length || !ctx.isIdle()) return undefined;
-		const refusal = runs.refusal();
-		if (refusal !== undefined) {
-			if (ctx.hasUI) ctx.ui.notify(`Storm 실행을 시작하지 못했습니다: ${refusal}`, "warning");
-			return { handled: true };
-		}
-		const { runId, action } = choice;
-		const started =
-			action.kind === "resume" ? startCloseoutResume(ctx, runId) : startUserRun(ctx, { task: action.task, followUpOf: runId });
-		void started.then(
-			result => {
-				if (!result.ok && ctx.hasUI) ctx.ui.notify(`Storm 실행을 시작하지 못했습니다: ${result.reason}`, "warning");
+		if (event.images?.length) return undefined;
+		const adjustment = parseAdjustment(event.text);
+		if (adjustment === undefined || runs.active() === undefined) return undefined;
+		void runs.adjust(ctx, { ...adjustment, source: "interactive" }).then(
+			outcome => {
+				if (!ctx.hasUI) return;
+				ctx.ui.notify(outcome.ok ? outcome.text : `Storm 실행 조정을 적용하지 않았습니다: ${outcome.reason}`, outcome.ok ? "info" : "warning");
 			},
 			(error: unknown) => {
-				if (ctx.hasUI) ctx.ui.notify(`Storm 실행을 시작하지 못했습니다: ${error instanceof Error ? error.message : String(error)}`, "error");
+				if (ctx.hasUI) ctx.ui.notify(`Storm 실행 조정을 적용하지 않았습니다: ${error instanceof Error ? error.message : String(error)}`, "error");
 			},
 		);
 		return { handled: true };
@@ -6338,7 +6350,19 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		}
 		if (!liveStatus.settleIdle()) return;
 		const consent = auto ?? { enabled: false, problem: undefined };
-		ctx.ui.setStatus("storm", idleStatusText(ctx, state, resumable, consent));
+		const idle = idleStatusText(ctx, state, resumable, consent);
+		const settled = runs.settledBrief(sessionId);
+		if (settled === undefined) {
+			ctx.ui.setStatus("storm", idle);
+			return;
+		}
+		// Between runs the status line speaks for the run that just ended, until the next prompt, start or session
+		// change drops it. A team that needs the user first keeps its own idle label and the past-tense piece follows.
+		const line = settledStatusText(settled);
+		const piece = isLiveTui(ctx) ? ctx.ui.theme.fg(line.tone, line.text) : line.text;
+		const teamAhead = idle !== undefined && (state.config.status === "missing" || state.config.status === "invalid" || !isApproved(state));
+		const head = teamAhead ? idle : isLiveTui(ctx) ? ctx.ui.theme.fg("accent", STORM_MARK) : STORM_MARK;
+		ctx.ui.setStatus("storm", `${head} · ${piece}`);
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -6414,6 +6438,16 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			};
 			const input = args.trim();
 			/**
+			 * `/storm stop` and the hub's stop row: the one way the user ends a run. The run's worker admissions are
+			 * revoked first, so a follow-up of that run cannot be woken after the stop; the controller then decides the
+			 * end and its message (4.6절, 9.1절).
+			 */
+			const stopRun = async (): Promise<void> => {
+				const runId = runs.runId();
+				if (runId !== undefined) await revokeWorkerAdmissionsFor({ runId });
+				ui.notify(stopOutcomeText(await runs.stopByUser(ctx)));
+			};
+			/**
 			 * The one door of a direct result adjustment from this command, shared by the exact `/storm adjust` and the
 			 * hub's adjustment pick: only this main session's own terminal may steer, and a dialog that outlived its
 			 * conversation steers nothing. The controller re-checks run ownership either way.
@@ -6440,7 +6474,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 					ui.notify(outcome.ok ? outcome.text : `Storm 실행 조정을 적용하지 않았습니다: ${outcome.reason}`, outcome.ok ? "info" : "warning");
 					return;
 				}
-				const base = flowEnv(ctx, startRun);
+				const base: FlowEnv = { ...flowEnv(ctx, startRun), stopRun };
 				/** `/storm view` and the hub's lane view row: this session's lane view on or off; a live run changes its picture at once. */
 				const toggleLaneView = (): void => {
 					if (!isLiveTui(ctx)) {
@@ -6483,6 +6517,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				};
 				if (input === "") await menu();
 				else if (input === "status") await statusFlow(env, ui);
+				else if (input === "stop") await stopRun();
 				else if (input === "models") await modelsFlow(env, ui);
 				else if (input === "agents") await agentsFlow(env, ui);
 				else if (input === "auto") await autoDelegationFlow(env, ui);

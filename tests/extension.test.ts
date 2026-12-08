@@ -40,8 +40,9 @@ import { activeLedgerRun, bindLedgerChild, getLedgerRun, resetLedger, spendNote 
 import { DISCARDED_TURN_PURPOSE } from "../src/runtime/side-spend.ts";
 import { type PaidAttemptDecider, type PaidAttemptPendingView, type PaidAttemptReceiptView, type PaidAttemptsSurface } from "../src/runtime/paid-attempt-adapter.ts";
 import { processKey } from "../src/runtime/janitor.ts";
-import { LEDGER_READY_LEAD, noteLaneAgentEnd, onLaneReservationEnd, type ReservationEnd, WRITER_FREED_LEAD } from "../src/runtime/lanes.ts";
+import { CALL_INTERRUPTED, LEDGER_READY_LEAD, noteLaneAgentEnd, onLaneReservationEnd, type ReservationEnd, WRITER_FREED_LEAD } from "../src/runtime/lanes.ts";
 import { PLANLESS_SAME_TURN } from "../src/runtime/planless.ts";
+import { DecisionRequests } from "../src/runtime/decisions.ts";
 import { endLabel, ROUND_DELAY_MS } from "../src/runtime/rounds.ts";
 import { SPEND_CLOSED_LEAD, SPEND_SEND_REASON, SPEND_TAG } from "../src/policy/spend-close.ts";
 import { DIRECTOR_EDIT_RULE, lastRun, readRun, writeRun } from "../src/runtime/run.ts";
@@ -57,7 +58,7 @@ import { loadProjectState } from "../src/state.ts";
 import { STORM_MARK } from "../src/view/appearance.ts";
 import * as admissionModule from "../src/worker-admission.ts";
 import { persistWorkerAdmission, readWorkerAdmission, revokeWorkerAdmissions, workerAdmissionKey } from "../src/worker-admission.ts";
-import type { CloseoutAction, RunPlan, RunRecord, RunSpec, StormConfig, TrialConfig } from "../src/types.ts";
+import type { RunPlan, RunRecord, StormConfig, TrialConfig } from "../src/types.ts";
 import { refusedCodeOf } from "../src/runtime/task-refusal.ts";
 import { until } from "./fake-session.ts";
 import { TEST_TIMINGS } from "./timings.ts";
@@ -1408,7 +1409,7 @@ describe("a run through the hooks", () => {
 		expect(String(review.input.name)).toMatch(/^run-.*-lane-\d+$/);
 	});
 
-	test("the status line shows the live run, then the idle label again when it ends", async () => {
+	test("the status line shows the live run, then the past-tense line until the next prompt", async () => {
 		await approve(TEAM);
 		const omp = fakeOmp(project);
 		const main = omp.ctx(MAIN);
@@ -1423,6 +1424,15 @@ describe("a run through the hooks", () => {
 		// The default team has no rounds limit, so the live round shows no maximum.
 		expect(live).not.toMatch(/\d+\/\d+/);
 
+		// The run ends after its first turn; the status line keeps the past-tense judgment until the user speaks again.
+		await omp.emit("agent_start", {}, main);
+		await omp.emit("agent_end", {}, main);
+		await until(() => omp.statuses.at(-1)?.includes("직전 실행") === true);
+		const settled = omp.statuses.at(-1);
+		expect(settled?.startsWith(STORM_MARK)).toBe(true);
+		expect(settled).toContain("직전 실행");
+
+		await omp.emit("before_agent_start", { reason: "prompt", prompt: "next", systemPrompt: [] }, main);
 		await omp.emit("agent_start", {}, main);
 		await omp.emit("agent_end", {}, main);
 		await until(() => omp.statuses.at(-1) === idle);
@@ -1646,10 +1656,11 @@ describe("a run through the hooks", () => {
 		expect(activeLedgerRun(project.sessionDir)).toBeUndefined();
 
 		// The idle label now says a run can be continued; it said nothing of the sort before.
+		// The line speaks for the run that just stopped; the resume hint returns with the next idle refresh.
 		const hinted = omp.statuses.at(-1);
 		expect(hinted).not.toBe(idle);
 		expect(hinted?.startsWith(STORM_MARK)).toBe(true);
-		expect(hinted).toContain("이어가기 가능");
+		expect(hinted).toContain("직전 실행");
 
 		// The menu's first option resumes the old request under a new run record.
 		omp.answers.push(options => options[0]);
@@ -1677,7 +1688,8 @@ describe("a run through the hooks", () => {
 		await child.emit("agent_end", {}, impl);
 		await omp.emit("agent_start", {}, main);
 		await omp.emit("agent_end", {}, main);
-		await until(() => omp.statuses.at(-1) === idle);
+		await until(() => omp.statuses.at(-1)?.includes("직전 실행") === true);
+		expect(omp.statuses.at(-1)).toContain("직전 실행");
 		expect(await readRun(project.sessionDir, second as string)).toMatchObject({ status: "done", endReason: "verified" });
 	});
 
@@ -3133,32 +3145,7 @@ describe("automatic delegation", () => {
 	});
 });
 
-describe("closeout action input", () => {
-	/** The runtime's one-shot offer, modeled: an exact "1" takes it once; any other input consumes it. */
-	let offered: { runId: string; action: CloseoutAction } | undefined;
-	let take: ReturnType<typeof spyOn>;
-	let start: ReturnType<typeof spyOn>;
-	let handoff: ReturnType<typeof spyOn>;
-	beforeEach(() => {
-		offered = undefined;
-		take = spyOn(closeoutModule, "takeCloseoutChoice").mockImplementation((_ctx: ExtensionContext, text: string) => {
-			const pick = offered;
-			offered = undefined;
-			return pick !== undefined && text.trim() === "1" ? pick : undefined;
-		});
-		start = spyOn(RunController.prototype, "start");
-		handoff = spyOn(closeoutModule, "closeoutHandoff").mockImplementation(
-			(run: RunRecord) => `${run.runId} 결과: 문서 수정 · 근거 /Users/someone/repo/src/api.ts`,
-		);
-	});
-	afterEach(() => {
-		take.mockRestore();
-		start.mockRestore();
-		handoff.mockRestore();
-	});
-
-	const tui = (omp: ReturnType<typeof fakeOmp>): ExtensionContext => ({ ...omp.ctx(MAIN), mode: "tui" }) as ExtensionContext;
-	const one = { type: "input", text: "1", source: "interactive" };
+describe("input after a run settles", () => {
 	/** A settled run this machine started in this session on the current target, as the runtime's pointer records it. */
 	const settledRun = async (runId: string, over: Partial<RunRecord> = {}): Promise<RunRecord> => {
 		const state = await loadProjectState(project.env);
@@ -3176,159 +3163,74 @@ describe("closeout action input", () => {
 		await noteResumePointer(state.sessionDir, { repoId: state.repo.repoId, root: state.repo.root }, run);
 		return run;
 	};
-	const specOf = (call = 0): RunSpec | undefined => start.mock.calls[call]?.[1] as RunSpec | undefined;
-	/** The handoff text the director received, hidden in a TUI and a user message elsewhere. */
-	const handedOff = (omp: ReturnType<typeof fakeOmp>): string[] => [
-		...omp.sent,
-		...omp.transcript.flatMap(message =>
-			typeof message === "object" && message !== null && "content" in message ? [String(message.content)] : []),
-	].filter(text => text.includes("<storm-run "));
 
-	test("a numbered new direction starts the user run with the settled run only as its follow-up source", async () => {
+	test("a number typed at a settled run is the user's ordinary input, not a pick", async () => {
 		await approve(TEAM);
-		const prior = await settledRun("run-20261120-000000-prev", { status: "ended", endReason: "round-limit" });
+		await settledRun("run-20261120-000000-prev");
 		const omp = fakeOmp(project);
-		const main = tui(omp);
-		offered = { runId: prior.runId, action: { kind: "run", label: "응답 계약", task: "응답 계약만 다시 맞추기" } };
-		expect(await omp.emit("input", one, main)).toEqual({ handled: true });
-		await until(() => handedOff(omp).length === 1);
-		expect(specOf()).toEqual({ task: "응답 계약만 다시 맞추기", followUpOf: prior.runId });
-		expect(specOf()?.resumeOf).toBeUndefined();
-		// A TUI handoff is hidden: the transcript carries the text and the decision contract; no user message is drawn.
-		expect(omp.sent).toEqual([]);
-		expect(handedOff(omp)[0]).toContain("응답 계약만 다시 맞추기");
-		expect(handedOff(omp)[0]).toContain("<storm-decision>");
-		expect(omp.activeTools()).toContain("storm");
-		await omp.emit("session_shutdown", {}, main);
-	});
-
-	test("a numbered resume starts the native resume of exactly the card's run", async () => {
-		await approve(TEAM);
-		const prior = await settledRun("run-20261120-000000-prev");
-		const omp = fakeOmp(project);
-		const main = tui(omp);
-		offered = { runId: prior.runId, action: { kind: "resume", label: "이어 가기" } };
-		expect(await omp.emit("input", one, main)).toEqual({ handled: true });
-		await until(() => handedOff(omp).length === 1);
-		expect(specOf()).toMatchObject({ resumeOf: prior.runId });
-		expect(specOf()?.followUpOf).toBeUndefined();
-		const resumed = activeLedgerRun(project.sessionDir)?.runId;
-		expect(await readRun(project.sessionDir, resumed as string)).toMatchObject({ resumeOf: prior.runId, request: prior.request });
-		await omp.emit("session_shutdown", {}, main);
-	});
-
-	test("a resume whose run is no longer this target's exact candidate starts nothing and never falls back", async () => {
-		await approve(TEAM);
-		const offeredRun = await settledRun("run-20261120-000000-oldr");
-		// A newer unfinished run became the candidate after the card was shown: it is not a substitute.
-		await settledRun("run-20261120-010000-newr", { startedAt: "2026-11-20T01:00:00.000Z" });
-		// A run with no pointer for this target was never this session's to continue.
-		const state = await loadProjectState(project.env);
-		const foreign = runRecord({ runId: "run-20261120-020000-frgn", startedAt: "2026-11-20T02:00:00.000Z", status: "stopped", endReason: "interrupted", request: "foreign" });
-		await writeRun(state.sessionDir, foreign);
-		const omp = fakeOmp(project);
-		const main = tui(omp);
-		for (const runId of [offeredRun.runId, foreign.runId]) {
-			const before = omp.notices.length;
-			offered = { runId, action: { kind: "resume", label: "이어 가기" } };
-			expect(await omp.emit("input", one, main)).toEqual({ handled: true });
-			await until(() => omp.notices.length > before);
-			expect(omp.notices.at(-1)).toMatchObject({ level: "warning" });
-			expect(omp.notices.at(-1)?.text).toContain("이어 갈 실행이 아닙니다");
+		const main = omp.ctx(MAIN);
+		await omp.emit("session_start", {}, main);
+		const start = spyOn(RunController.prototype, "start");
+		try {
+			expect(await omp.emit("input", { type: "input", text: "1", source: "interactive" }, main)).toBeUndefined();
+			expect(start).not.toHaveBeenCalled();
+			expect(omp.sent).toHaveLength(0);
+			expect(omp.notices).toEqual([]);
+		} finally {
+			start.mockRestore();
 		}
-		expect(start).not.toHaveBeenCalled();
-		expect(omp.sent).toHaveLength(0);
+		await omp.emit("session_shutdown", {}, main);
 	});
 
-	test("a resume needs an approved team and a conversation that did not change while it was checked", async () => {
-		const prior = await settledRun("run-20261120-000000-prev");
-		const omp = fakeOmp(project);
-		const main = tui(omp);
-		offered = { runId: prior.runId, action: { kind: "resume", label: "이어 가기" } };
-		expect(await omp.emit("input", one, main)).toEqual({ handled: true });
-		await until(() => omp.notices.length === 1);
-		expect(omp.notices[0]?.text).toContain("승인");
-
-		await approve(TEAM);
-		offered = { runId: prior.runId, action: { kind: "resume", label: "이어 가기" } };
-		expect(await omp.emit("input", one, main)).toEqual({ handled: true });
-		// The conversation changes before the candidate is read back: the pick belongs to the old one.
-		await omp.emit("session_switch", { reason: "new" }, main);
-		await until(() => omp.notices.some(notice => notice.text.includes("대화가 바뀌어")));
-		expect(start).not.toHaveBeenCalled();
-		expect(omp.sent).toHaveLength(0);
-	});
-
-	test("only direct TUI input of this main session reads the offer; images and a busy turn consume it unstarted", async () => {
+	test("an adjustment sentence still reaches the controller at submission", async () => {
 		await approve(TEAM);
 		const omp = fakeOmp(project);
-		const main = tui(omp);
-		const action: CloseoutAction = { kind: "run", label: "다음", task: "다음 작업" };
-		offered = { runId: "run-20261120-000000-prev", action };
-		// Another host's ordinary input, extension text, a subagent and a host without UI never read it at all.
-		expect(await omp.emit("input", one, omp.ctx(MAIN))).toBeUndefined();
-		expect(await omp.emit("input", { ...one, source: "extension" }, main)).toBeUndefined();
-		expect(await omp.emit("input", one, { ...omp.ctx(sub("Other")), mode: "tui" } as ExtensionContext)).toBeUndefined();
-		expect(await omp.emit("input", one, { ...main, hasUI: false } as ExtensionContext)).toBeUndefined();
-		expect(take).not.toHaveBeenCalled();
-		expect(offered).toBeDefined();
-
-		// An image is not a pick: the offer is consumed and nothing starts.
-		const image = { ...one, images: [{ type: "image", data: "AA==", mimeType: "image/png" }] };
-		expect(await omp.emit("input", image, main)).toBeUndefined();
-		expect(offered).toBeUndefined();
-		// A busy session also consumes without starting.
-		offered = { runId: "run-20261120-000000-prev", action };
-		omp.idle.value = false;
-		expect(await omp.emit("input", one, main)).toBeUndefined();
-		omp.idle.value = true;
-		// Any other real input consumes it too, and the next number misses.
-		offered = { runId: "run-20261120-000000-prev", action };
-		expect(await omp.emit("input", { ...one, text: "hello" }, main)).toBeUndefined();
-		expect(await omp.emit("input", one, main)).toBeUndefined();
-		expect(start).not.toHaveBeenCalled();
-		expect(omp.sent).toHaveLength(0);
-	});
-
-	test("a pick while a run is active is refused, not queued", async () => {
-		await approve(TEAM);
-		const omp = fakeOmp(project);
-		const main = tui(omp);
-		await omp.command("first work", omp.ctx(MAIN));
-		expect(omp.sent).toHaveLength(1);
-		offered = { runId: "run-20261120-000000-prev", action: { kind: "run", label: "다음", task: "다음 작업" } };
-		const before = omp.notices.length;
-		expect(await omp.emit("input", one, main)).toEqual({ handled: true });
-		expect(omp.sent).toHaveLength(1);
-		expect(omp.notices.length).toBe(before + 1);
-		expect(omp.notices.at(-1)?.text).toContain("이미 Storm 실행");
+		const main = omp.ctx(MAIN);
+		await omp.emit("session_start", {}, main);
+		await omp.command("fix it", main);
+		const adjust = spyOn(RunController.prototype, "adjust").mockResolvedValue({ ok: true, text: "ok" });
+		try {
+			expect(await omp.emit("input", { type: "input", text: "문서 빼줘", source: "interactive" }, main)).toEqual({ handled: true });
+			expect(adjust).toHaveBeenCalledTimes(1);
+			expect(adjust.mock.calls[0]?.[1]).toMatchObject({ kind: "exclude", target: "문서", source: "interactive" });
+		} finally {
+			adjust.mockRestore();
+		}
 		await omp.emit("session_shutdown", {}, main);
 	});
 
 	test("compaction restores the bounded handoff only for the active run's own trusted follow-up source", async () => {
 		await approve(TEAM);
-		const prior = await settledRun("run-20261120-000000-prev", { status: "ended", endReason: "round-limit" });
+		const prior = await settledRun("run-20261120-000000-prev", { endReason: "round-limit" });
 		const omp = fakeOmp(project);
-		const main = tui(omp);
-		// Idle: no run, no recap of the settled one.
-		expect(await omp.emit("session.compacting", { type: "session.compacting", sessionId: project.sessionId, messages: [] }, main)).toBeUndefined();
-		expect(handoff).not.toHaveBeenCalled();
+		const main = omp.ctx(MAIN);
+		const handoff = spyOn(closeoutModule, "closeoutHandoff").mockImplementation(
+			(run: RunRecord) => `${run.runId} 결과: 문서 수정 · 근거 /Users/someone/repo/src/api.ts`,
+		);
+		try {
+			// Idle: no run, no recap of the settled one.
+			expect(await omp.emit("session.compacting", { type: "session.compacting", sessionId: project.sessionId, messages: [] }, main)).toBeUndefined();
+			expect(handoff).not.toHaveBeenCalled();
 
-		offered = { runId: prior.runId, action: { kind: "run", label: "다음", task: "응답 계약만 다시 맞추기" } };
-		expect(await omp.emit("input", one, main)).toEqual({ handled: true });
-		await until(() => handedOff(omp).length === 1);
-		const compacted = (await omp.emit("session.compacting", { type: "session.compacting", sessionId: project.sessionId, messages: [] }, main)) as { context: string[] };
-		const text = compacted.context.join("\n");
-		expect(text).toContain("Storm 실행");
-		expect(text.match(/Storm 이전 실행 인수인계/g)).toHaveLength(1);
-		expect(text).toContain(`${prior.runId} 결과: 문서 수정`);
-		expect(text).not.toContain("/Users/someone");
+			// The menu's first option resumes it; the new run names exactly that settled run as its source.
+			omp.answers.push(options => options[0]);
+			await omp.command("", main);
+			expect(omp.sent.at(-1)).toContain(prior.runId);
+			const compacted = (await omp.emit("session.compacting", { type: "session.compacting", sessionId: project.sessionId, messages: [] }, main)) as { context: string[] };
+			const text = compacted.context.join("\n");
+			expect(text).toContain("Storm 실행");
+			expect(text.match(/Storm 이전 실행 인수인계/g)).toHaveLength(1);
+			expect(text).toContain(`${prior.runId} 결과: 문서 수정`);
+			expect(text).not.toContain("/Users/someone");
 
-		// A source record that no longer matches its pointer is not trusted: the working state stays, the handoff does not.
-		await writeRun(project.sessionDir, { ...prior, request: "rewritten elsewhere" });
-		const untrusted = (await omp.emit("session.compacting", { type: "session.compacting", sessionId: project.sessionId, messages: [] }, main)) as { context: string[] };
-		expect(untrusted.context.join("\n")).toContain("Storm 실행");
-		expect(untrusted.context.join("\n")).not.toContain("인수인계");
+			// A source record that no longer matches its pointer is not trusted: the working state stays, the handoff does not.
+			await writeRun(project.sessionDir, { ...prior, request: "rewritten elsewhere" });
+			const untrusted = (await omp.emit("session.compacting", { type: "session.compacting", sessionId: project.sessionId, messages: [] }, main)) as { context: string[] };
+			expect(untrusted.context.join("\n")).toContain("Storm 실행");
+			expect(untrusted.context.join("\n")).not.toContain("인수인계");
+		} finally {
+			handoff.mockRestore();
+		}
 		await omp.emit("session_shutdown", {}, main);
 	});
 
@@ -3337,11 +3239,16 @@ describe("closeout action input", () => {
 		await settledRun("run-20261120-000000-prev", { status: "ended", endReason: "round-limit" });
 		const omp = fakeOmp(project);
 		const main = omp.ctx(MAIN);
-		await omp.command("unrelated work", main);
-		const compacted = (await omp.emit("session.compacting", { type: "session.compacting", sessionId: project.sessionId, messages: [] }, main)) as { context: string[] };
-		expect(compacted.context.join("\n")).toContain("unrelated work");
-		expect(compacted.context.join("\n")).not.toContain("인수인계");
-		expect(handoff).not.toHaveBeenCalled();
+		const handoff = spyOn(closeoutModule, "closeoutHandoff");
+		try {
+			await omp.command("unrelated work", main);
+			const compacted = (await omp.emit("session.compacting", { type: "session.compacting", sessionId: project.sessionId, messages: [] }, main)) as { context: string[] };
+			expect(compacted.context.join("\n")).toContain("unrelated work");
+			expect(compacted.context.join("\n")).not.toContain("인수인계");
+			expect(handoff).not.toHaveBeenCalled();
+		} finally {
+			handoff.mockRestore();
+		}
 		await omp.emit("session_shutdown", {}, main);
 	});
 });
@@ -4372,8 +4279,8 @@ describe("native ask decisions", () => {
 
 test("/storm offers only the everyday shortcuts, status first; the retired adopt command is gone", () => {
 	const omp = fakeOmp(project);
-	expect((omp.completions("") ?? []).map(entry => entry.value)).toEqual(["status", "agents", "auto", "view"]);
-	expect(omp.completions("s")?.map(entry => entry.value)).toEqual(["status"]);
+	expect((omp.completions("") ?? []).map(entry => entry.value)).toEqual(["status", "stop", "agents", "auto", "view"]);
+	expect(omp.completions("s")?.map(entry => entry.value)).toEqual(["status", "stop"]);
 	// The exact commands the hub leads to are not suggested, not even by their own full word.
 	for (const prefix of ["models", "setup", "reset", "adjust", "reconcile", "adopt"]) expect(omp.completions(prefix)).toBeNull();
 });
@@ -5307,7 +5214,11 @@ describe("phase 1: what the slices changed, proven through the hooks", () => {
 	afterEach(() => AgentRegistry.resetGlobalForTests());
 
 	/** Opens a manual run with this plan and returns its id. */
-	const openRun = async (omp: ReturnType<typeof fakeOmp>, main: ExtensionContext, plan: object): Promise<string> => {
+	const openRun = async (
+		omp: { command: (args: string, on: ExtensionContext) => Promise<void>; tool: (params: unknown, on: ExtensionContext) => Promise<string> },
+		main: ExtensionContext,
+		plan: object,
+	): Promise<string> => {
 		await omp.command("manual task", main);
 		expect(await omp.tool({ action: "plan", plan }, main)).toBe("ok");
 		return activeLedgerRun(project.sessionDir)?.runId as string;
@@ -9842,5 +9753,173 @@ describe("direct user intervention through the hooks (I2, I4)", () => {
 			await omp.emit("session_shutdown", {}, main);
 			expect(directors.has(runId)).toBe(false);
 		});
+	});
+});
+
+/**
+ * WP12's wiring of the run lifecycle into the extension's hooks: the facts attachment, the revoked placement, the
+ * child's own `agent_end`, a steer inside Storm's turn, and `/storm stop`.
+ */
+describe("run-lifecycle wiring", () => {
+	type ContextAnswer = { messages: Array<{ role: string; content: Array<{ type: string; text: string }> }> };
+	const laneA = { name: "A", kind: "code" as const, role: "implementer", files: ["a.txt"], goal: "Write a.txt", results: changeFor("A-change") };
+	/** Opens a manual run with this plan and returns its id, as a request does. */
+	const openRun = async (omp: ReturnType<typeof fakeOmp>, main: ExtensionContext, plan: object): Promise<string> => {
+		await omp.command("manual task", main);
+		expect(await omp.tool({ action: "plan", plan }, main)).toBe("ok");
+		return activeLedgerRun(project.sessionDir)?.runId as string;
+	};
+
+	test("the context hook carries one attachment on every request of the turn and never edits the request", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		const runId = await openRun(omp, main, { lanes: [laneA], workers: { implementer: 1 } });
+		await omp.emit("agent_start", {}, main);
+		const messages = [{ role: "user", content: `<storm-facts run="${runId}" seq="1" digest="ffffffff"></storm-facts>` }];
+		const before = JSON.stringify(messages);
+		const first = (await omp.emit("context", { messages }, main)) as ContextAnswer | undefined;
+		// The request is the same bytes: the attachment is appended, never patched into a message.
+		expect(JSON.stringify(messages)).toBe(before);
+		expect(first?.messages).toHaveLength(2);
+		const attachment = first?.messages.at(-1);
+		expect(attachment?.role).toBe("developer");
+		const text = attachment?.content[0]?.text ?? "";
+		expect(text).toContain("These supersede the earlier storm-facts block seq 1.");
+		// The turn's second request carries the identical text, not a second block.
+		const second = (await omp.emit("context", { messages: [{ role: "user", content: messages[0]!.content }] }, main)) as ContextAnswer | undefined;
+		expect(second?.messages.at(-1)?.content[0]?.text).toBe(text);
+		await omp.emit("agent_end", {}, main);
+		await omp.emit("session_shutdown", {}, main);
+	});
+
+	test("a spawn hook for the key Esc revoked answers CALL_INTERRUPTED, not a correlation refusal", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		await openRun(omp, main, { lanes: [laneA], workers: { implementer: 1 } });
+		await omp.emit("agent_start", {}, main);
+		const placed = await omp.emit("tool_call", { toolName: "task", toolCallId: "call-A", input: { agent: "storm-implementer", name: "A", task: "work A" } }, main);
+		expect(verdict(placed)).toBe("pass");
+		const handle = placedName(placed, "A");
+		// The user's Esc interrupted the turn before the item started; the host still reports its spawn hook.
+		await omp.emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] }, main);
+		const blocked = await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", handle), main);
+		expect(verdict(blocked)).toBe("internal");
+		expect((blocked as { reason?: string } | undefined)?.reason).toContain(CALL_INTERRUPTED);
+		await omp.emit("session_shutdown", {}, main);
+	});
+
+	test("a separate child session's agent_end makes the supervising controller decide again", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const child = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		const runId = await openRun(omp, main, { lanes: [laneA], workers: { implementer: 1 } });
+		// The director's call places the lane and the host starts the worker on its own extension instance.
+		const placed = await omp.emit("tool_call", { toolName: "task", toolCallId: "call-A", input: { agent: "storm-implementer", name: "A", task: "work A" } }, main);
+		expect(verdict(placed)).toBe("pass");
+		const handle = placedName(placed, "A");
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", handle), main))).toMatch(/^route:/);
+		const worker = child.ctx(sub(handle, "storm-implementer"));
+		await child.emit("before_agent_start", { systemPrompt: [] }, worker);
+		// The director's turn ends with nothing of its own: the run waits on the running worker.
+		await omp.emit("agent_start", {}, main);
+		await omp.emit("agent_end", {}, main);
+		await until(async () => (await readRun(project.sessionDir, runId))?.waiting !== undefined);
+		// The worker changes the tree and its own turn settles on its own instance: only `noteWorkerEnd` says so.
+		await writeFile(path.join(project.root, "a.txt"), "changed\n");
+		await child.emit("tool_result", { toolName: "edit", input: { path: "a.txt" }, isError: false, content: [] }, worker);
+		await child.emit("agent_end", {}, worker);
+		await until(() => omp.sent.some(text => text.includes(`<storm-run id="${runId}" round="2">`)));
+		expect(getLedgerRun(runId)?.runId).toBe(runId);
+		await omp.emit("session_shutdown", {}, main);
+	});
+
+	test("a turn's first prompt raises one request; a steer inside Storm's turn raises none", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		await openRun(omp, main, { lanes: [laneA], workers: { implementer: 1 } });
+		const bump = spyOn(DecisionRequests.prototype, "nextRequest");
+		try {
+			// A user prompt outside a turn is the request; the same turn's next prompt is not (4.11절 2번).
+			await omp.emit("before_agent_start", { reason: "prompt", prompt: "start the work", systemPrompt: [] }, main);
+			expect(bump).toHaveBeenCalledTimes(1);
+			await omp.emit("before_agent_start", { reason: "prompt", prompt: "and keep going", systemPrompt: [] }, main);
+			expect(bump).toHaveBeenCalledTimes(1);
+			await omp.emit("agent_end", {}, main);
+			// A turn Storm opened (hidden round, facts turn): `agent_start` is the only prompt-less signal that it is live.
+			await omp.emit("agent_start", {}, main);
+			bump.mockClear();
+			await omp.emit("before_agent_start", { reason: "prompt", prompt: "빨리 마무리해", systemPrompt: [] }, main);
+			expect(bump).not.toHaveBeenCalled();
+			// The running task call still belongs to that request: it is placed, not refused as lost.
+			const placed = await omp.emit("tool_call", { toolName: "task", toolCallId: "call-steer", input: { agent: "storm-implementer", name: "A", task: "work A" } }, main);
+			expect(verdict(placed)).toBe("pass");
+		} finally {
+			bump.mockRestore();
+		}
+		await omp.emit("session_shutdown", {}, main);
+	});
+
+	test("/storm stop ends the open run and says so; with none it says nothing was ended", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		await omp.command("fix it", main);
+		const runId = activeLedgerRun(project.sessionDir)?.runId as string;
+		expect(runId).toBeDefined();
+		await omp.command("stop", main);
+		expect(JSON.stringify(omp.transcript.at(-1))).toContain(`Storm 실행(${runId})을 끝냈습니다.`);
+		expect(await readRun(project.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "interrupted" });
+		await omp.command("stop", main);
+		expect(JSON.stringify(omp.transcript.at(-1))).toContain("끝낼 Storm 실행이 없습니다.");
+		await omp.emit("session_shutdown", {}, main);
+	});
+
+	test("a stored wait keeps the reason it named", async () => {
+		const runId = "run-20261120-000000-wait";
+		const waiting = { since: "2026-11-20T00:01:00.000Z", cause: "config" as const, round: 1, reason: "계획의 A 레인이 새 설정에 없다" };
+		await writeRun(project.sessionDir, runRecord({
+			runId,
+			startedAt: "2026-11-20T00:00:00.000Z",
+			status: "running",
+			request: "wait on config",
+			waiting,
+		}));
+		expect((await readRun(project.sessionDir, runId))?.waiting).toEqual(waiting);
+	});
+
+	test("a task call that failed returns the review task it carried", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		await openRun(omp, main, { lanes: [laneA], workers: { implementer: 1 } });
+		const failed = spyOn(RunController.prototype, "reviewAttachmentFailed");
+		try {
+			await omp.emit("tool_execution_end", { toolName: "task", toolCallId: "review-call", isError: true }, main);
+			expect(failed).toHaveBeenCalledWith("review-call");
+		} finally {
+			failed.mockRestore();
+		}
+		await omp.emit("session_shutdown", {}, main);
+	});
+
+	test("storm continue on a draining run answers that it is ending", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		await openRun(omp, main, { lanes: [laneA], workers: { implementer: 1 } });
+		const ending = spyOn(RunController.prototype, "ending").mockReturnValue(true);
+		try {
+			const reply = await omp.toolReply({ action: "continue" }, main);
+			expect(reply.outcome).not.toBe("ok");
+			expect(reply.text).toContain("끝나는 중입니다");
+			expect(reply.text).not.toContain("그대로 이어집니다");
+		} finally {
+			ending.mockRestore();
+		}
+		await omp.emit("session_shutdown", {}, main);
 	});
 });
