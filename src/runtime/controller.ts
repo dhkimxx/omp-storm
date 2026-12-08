@@ -24,6 +24,7 @@ import type { ContinuedRun, RunRequestResult } from "../tool/host.ts";
 import type {
 	AgentEntry,
 	BudgetConfig,
+	CloseoutBrief,
 	CloseoutFacts,
 	DispatchRecord,
 	LiveCheck,
@@ -81,20 +82,15 @@ import { runRequiredChecks, trackUnprovenCheck, uncertainCheckBlock, type CheckR
 import { forgetTrialSpawns } from "./trials.ts";
 import { runConfiguredJob, targetJobBlock } from "./job-executor.ts";
 import {
-	CLOSEOUT_TITLE,
 	closeoutBrief,
-	type CloseoutDraft,
 	closeoutHandoff,
 	closeoutSessionId,
 	closeoutTargetName,
 	isSubstantiveRun,
-	parseCloseout,
-	rememberCloseoutReport,
-	resetCloseoutChoices,
 	stormStopNotice,
 	WORKER_STOP_LABEL,
 } from "./closeout.ts";
-import { renderCloseout } from "../view/closeout.ts";
+import { buildStormFacts, closeoutBriefing, FACTS_TYPE, factsDigest, officialLine, openingBriefing, type SeenFacts } from "./briefing.ts";
 import { buildReviewBrief, type ReviewBriefLane, type ReviewBriefRow } from "./review-brief.ts";
 import { checkpointGuidance, shouldCheckpoint } from "./checkpoint.ts";
 import {
@@ -1212,8 +1208,6 @@ interface OwnRun {
 	jobUnproven?: { open: number; hard: boolean };
 	/** The compact evidence of the latest check report, written with every live and final record. */
 	checkEvidence?: RunCheckEvidence[];
-	/** The last valid closeout brief submitted for this run; the final record only, never a status change. */
-	closeout?: CloseoutDraft;
 	/** The context of the first stop, reused when the run finalizes after a deferred drain. */
 	finishCtx?: ExtensionContext;
 	/** A stopping run's detached recheck timer; it never blocks a shutdown or an agent_end handler. */
@@ -1263,8 +1257,20 @@ interface OwnRun {
 	reviewTask?: { text: string; handed?: string };
 	/** Review rounds in a row sent without a new verdict: the ask cap counts these (4.3절 (다)). */
 	reviewAsks?: number;
-	/** The review-ask cap put the run in this wait; the facts digest tells that wait apart (4.3절 (다), WP10 reads it). */
+	/** The review-ask cap put the run in this wait; the facts digest tells that wait apart (4.3절 (다)). */
 	reviewCapped?: true;
+	/** The digest of the official facts the director's last request carried (5.2절). Memory only. */
+	briefed?: string;
+	/** The wait decided to owe a facts turn; the look sends it through the hold gate (5.4절). */
+	factsDue?: true;
+	/** A facts block sent but not yet seen in a request; its digest and seq are matched when it is seen. */
+	factsOut?: SeenFacts;
+	/** The last facts block sequence this run sent; a later block supersedes an earlier one. */
+	factsSeq?: number;
+	/** The wait was left: this turn's request decides whether a facts block is already stale (5.3절 (2)). */
+	attachCheck?: true;
+	/** The attachment this turn chose: every request of the turn sees the same text, cleared at its end. */
+	attach?: string;
 	/** Open rows the user came back from a wait without touching: rounds do not restart them (4.11절). Memory only. */
 	setAside?: Set<string>;
 	/** The wait the run is in for the user; `record.waiting` is its persisted copy. */
@@ -1334,7 +1340,10 @@ const REAL_TIMERS: RunTimers = {
 };
 
 export interface RunControllerDeps {
-	pi: Pick<ExtensionAPI, "sendUserMessage">;
+	pi: Pick<ExtensionAPI, "sendUserMessage"> & {
+		/** Optional: with it a facts turn opens hidden; without it facts ride an attach and rounds stay visible (WP10). */
+		sendMessage?: ExtensionAPI["sendMessage"];
+	};
 	ui(ctx: ExtensionContext): UiPort;
 	loadState(ctx: ExtensionContext): Promise<ProjectState>;
 	now(): number;
@@ -1434,6 +1443,12 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	#recentIntegration: { sessionDir: string; runId: string; state: IntegrationRunState; rows?: readonly RunResult[] } | undefined;
 	/** The last exact projection C computed for the live run; views never read the journal themselves. */
 	#lastProjection: { runId: string; projection: CandidateProjection } | undefined;
+	/** The projection of the last run this session finished: the status line's past-tense brief (5.3절). */
+	#settled: { sessionId: string; brief: CloseoutBrief } | undefined;
+	/** A closed run's facts block, kept until it is sent or the user's turn carries it (5.4절). */
+	#closingFacts: { sessionId: string; ctx: ExtensionContext; content: string; attached?: true } | undefined;
+	/** The closing facts timer: it belongs to the controller, not to the run that ended. */
+	#closingTimer: unknown;
 
 	constructor(private readonly deps: RunControllerDeps) {
 		this.#timings = deps.timings ?? DEFAULT_TIMINGS;
@@ -2066,6 +2081,12 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			own.lease = lease;
 			lease = undefined;
 			if (mode.authorize !== undefined) own.provisional = true;
+			// A new run ends the previous one's past-tense line and any facts block it had not sent yet (5.4절).
+			this.#settled = undefined;
+			this.#disarmClosing();
+			this.#closingFacts = undefined;
+			// The director knows the state it inherited from the handoff or the resume answer: the start digest is its baseline.
+			own.briefed = this.#factsDigest(own);
 			this.#own = own;
 			userWaits.delete(runId);
 			phaseWatchers.set(runId, () => this.#emitPhase(own));
@@ -2192,9 +2213,18 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 
 	onAgentStart(): void {
 		const own = this.#own;
+		// A turn that opens first supersedes a closing facts timer, even after the run closed: its request carries the block.
+		if (this.#closingFacts !== undefined) {
+			this.#disarmClosing();
+			this.#closingFacts.attached = true;
+		}
 		if (!own) return;
 		this.#disarm(own);
 		this.#exitWaiting(own);
+		// A pending facts turn gives way to the user's own turn; the request attachment covers what it would have said.
+		delete own.factsDue;
+		// The attachment belongs to the turn that chose it: this one decides anew.
+		delete own.attach;
 		// A new turn owns the run before the gate's end was final: that end is judged again when this turn settles (3.4절 6번).
 		delete own.settleEnd;
 		delete own.settleSince;
@@ -5644,8 +5674,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				return;
 			}
 			grant.nudged = true;
+			// The adjustment names the rows the user's retry changed: the request it starts carries this digest (5.2절).
+			const briefedBefore = own.briefed;
+			own.briefed = this.#factsDigest(own);
 			this.deps.pi.sendUserMessage(message).catch(() => {
 				if (this.#own !== own || own.retry !== grant) return;
+				if (briefedBefore === undefined) delete own.briefed;
+				else own.briefed = briefedBefore;
 				delete grant.nudged;
 			});
 			return;
@@ -5656,35 +5691,17 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#recheckWaiting(own, ctx);
 			return;
 		}
+		const briefedBefore = own.briefed;
+		own.briefed = this.#factsDigest(own);
 		this.deps.pi.sendUserMessage(message).catch(() => {
 			if (this.#own !== own) return;
+			if (briefedBefore === undefined) delete own.briefed;
+			else own.briefed = briefedBefore;
 			(own.adjustNotes ??= []).push(message);
 			if (own.adjustNotes.length > 4) own.adjustNotes.shift();
 		});
 	}
 
-
-	/**
-	 * Stages the director's closeout brief for this session's run. It is presentation data only: no status, review,
-	 * stop or start is touched and no transcript record is written here. A later valid submission replaces it; the
-	 * final record keeps exactly the last one.
-	 */
-	submitCloseout(ctx: ExtensionContext, draft: CloseoutDraft): { ok: true } | { ok: false; reason: string } {
-		const own = this.#own;
-		if (!own) return { ok: false, reason: "진행 중인 Storm 실행이 없어 결과 브리프를 저장하지 않았습니다." };
-		if (closeoutSessionId(ctx) !== own.sessionId) {
-			return { ok: false, reason: "다른 세션이 시작한 실행에는 결과 브리프를 저장할 수 없습니다." };
-		}
-		const parsed = parseCloseout(draft);
-		if (parsed === undefined) {
-			return {
-				ok: false,
-				reason: "결과 브리프가 올바르지 않습니다. 결과·검증은 비어 있지 않은 한 줄, next는 서로 다른 0~3개 방향(resume, run, user)이어야 합니다.",
-			};
-		}
-		own.closeout = parsed;
-		return { ok: true };
-	}
 
 	/**
 	 * The main session's agent loop ended. A `willContinue` end is no round: omp itself resumes the loop, and a paused
@@ -5714,6 +5731,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#clearUserWaits(own);
 		}
 		if (own?.turnStarted) await this.#turnSettled(own, ctx, stoppedWait || turnAborted(event.messages));
+		// The attachment is the turn's own: the next turn decides again, and a closing block it carried is spent.
+		if (own) delete own.attach;
+		if (this.#closingFacts?.attached === true) this.#closingFacts = undefined;
 		const pending = this.#pending;
 		if (!pending) return;
 		this.#pending = undefined;
@@ -6375,6 +6395,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 					this.#scheduleFlush(own);
 					this.#liveStatus(own.ctx, this.active());
 				}
+				// The facts turn is decided only once the recheck has ended in a wait: a round must not race it (5.3절).
+				this.#factsAfterWait(own, ctx, wait);
 				this.#syncPause(own);
 				return;
 			}
@@ -6387,6 +6409,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 					this.#scheduleFlush(own);
 					this.#liveStatus(own.ctx, this.active());
 				}
+				// The recheck's own wait decides whether this wait now owes a facts turn (5.3절 (1), 5.4절).
+				this.#factsAfterWait(own, ctx, decision.cause);
 				// The work that kept the wait from pausing is gone: count this time as waiting, not as work.
 				this.#syncPause(own);
 				return;
@@ -6478,7 +6502,12 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		this.#liveStatus(own.ctx, this.active());
 		this.#emitPhase(own);
 		// A child on another thread and a bound host job produce none of the five events: look again while one runs.
-		if (cause !== "interrupt" && this.#hasLiveWork(own)) this.#arm(own, own.ctx, this.#timings.drainPollMs);
+		if (cause !== "interrupt" && this.#hasLiveWork(own)) {
+			delete own.factsDue;
+			this.#arm(own, own.ctx, this.#timings.drainPollMs);
+			return;
+		}
+		this.#scheduleFacts(own, cause);
 	}
 
 	/** Leaves the wait at any turn start; the open pause closes with it. */
@@ -6489,6 +6518,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		delete own.record.waiting;
 		this.#closePause(own, waiting);
 		this.#scheduleFlush(own);
+		// This turn's request may carry a block the wait never sent, or one that went stale while it waited (5.3절 (2)).
+		own.attachCheck = true;
 	}
 
 	/** Closes the open pause `waiting` carries into `pausedMs`, if one is open. */
@@ -6560,6 +6591,148 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		delete own.hold;
 	}
 
+	/** The digest of the official facts as this run stands now; only a wait cause Storm owns enters it (5.2절). */
+	#factsDigest(own: OwnRun, cause?: WaitCause): string {
+		return factsDigest(own.record, {
+			...(own.lastGate === undefined ? {} : { gate: own.lastGate }),
+			...(cause === undefined ? {} : { cause }),
+			...(own.reviewCapped === true ? { reviewCapped: true } : {}),
+		});
+	}
+
+	/** Whether a wait owes a turn-opening facts block; never after an interrupt or a failed send (5.3절 (1)). */
+	#factsOpening(own: OwnRun, cause: WaitCause): boolean {
+		if (this.deps.pi.sendMessage === undefined) return false;
+		return openingBriefing(cause, this.#factsDigest(own, cause), own.briefed, own.factsOut);
+	}
+
+	/** Enters a wait: a due facts turn is armed, never sent from inside an `agent_end` handler (5.4절). */
+	#scheduleFacts(own: OwnRun, cause: WaitCause): void {
+		if (!this.#factsOpening(own, cause)) {
+			delete own.factsDue;
+			return;
+		}
+		own.factsDue = true;
+		this.#arm(own, own.ctx, this.#timings.roundDelayMs);
+	}
+
+	/** After a recheck ended in a wait: send its facts turn through the hold gate, or arm another look (5.3절 (1)). */
+	#factsAfterWait(own: OwnRun, ctx: ExtensionContext, cause: WaitCause): void {
+		if (!this.#factsOpening(own, cause)) {
+			delete own.factsDue;
+			return;
+		}
+		own.factsDue = true;
+		if (this.#held(ctx)) return this.#arm(own, ctx, this.#timings.holdMs);
+		this.#sendFactsTurn(own, cause);
+	}
+
+	/** Sends the wait's `<storm-facts>` as a hidden turn, remembering the block until a request carries it (5.4절). */
+	#sendFactsTurn(own: OwnRun, cause: WaitCause): void {
+		const send = this.deps.pi.sendMessage;
+		delete own.factsDue;
+		if (send === undefined || this.#own !== own || own.ending !== undefined) return;
+		const digest = this.#factsDigest(own, cause);
+		const seq = (own.factsSeq ?? 0) + 1;
+		const content = buildStormFacts({ run: own.record, mode: "wait", seq, digest, cause });
+		own.factsSeq = seq;
+		own.factsOut = { seq, digest };
+		try {
+			send(
+				{ customType: FACTS_TYPE, content, display: false, excludeFromContext: false, attribution: "agent" },
+				{ deliverAs: "nextTurn", triggerTurn: true },
+			);
+		} catch (error) {
+			delete own.factsOut;
+			throw error;
+		}
+	}
+
+	/**
+	 * The attachment a request should carry, decided when the request is read: the turn's one attachment once chosen,
+	 * a fresh `attach` block when the facts the director has are stale, and the closed run's block while it is pending.
+	 */
+	factsForDirector(seen?: SeenFacts): string | undefined {
+		const own = this.#own;
+		if (own === undefined) return this.#closingFacts?.content;
+		// A new run started after the old one closed: its facts never reach the new director.
+		if (this.#closingFacts !== undefined) {
+			this.#disarmClosing();
+			this.#closingFacts = undefined;
+		}
+		if (own.attach !== undefined) return own.attach;
+		if (own.attachCheck !== true && seen === undefined) return undefined;
+		const digest = this.#factsDigest(own, own.waiting?.cause);
+		let text: string | undefined;
+		// A block the request carries is current when its digest is: it is the latch, even if the last round's digest was
+		// older. A request without one compares with what the director was last told. Stale either way: attach a fresh block.
+		const stale = seen === undefined ? digest !== own.briefed : seen.digest !== digest;
+		if (stale) {
+			const seq = (own.factsSeq ?? 0) + 1;
+			own.factsSeq = seq;
+			text = buildStormFacts({
+				run: own.record,
+				mode: "attach",
+				seq,
+				digest,
+				...(seen === undefined ? {} : { supersedes: seen.seq }),
+				...(own.waiting === undefined ? {} : { cause: own.waiting.cause }),
+			});
+			own.attach = text;
+		}
+		own.briefed = digest;
+		delete own.attachCheck;
+		delete own.factsOut;
+		return text;
+	}
+
+	/** The past-tense brief of the last run this session finished; views read it between runs (WP12 draws it). */
+	settledBrief(sessionId: string): CloseoutBrief | undefined {
+		return this.#settled?.sessionId === sessionId ? this.#settled.brief : undefined;
+	}
+
+	/** The next user prompt, a start or a session change drops the past-tense line. */
+	clearSettled(sessionId: string): void {
+		if (this.#settled?.sessionId === sessionId) this.#settled = undefined;
+	}
+
+	/** Arms the closing facts timer; it belongs to the controller, not to the run that ended (5.4절). */
+	#scheduleClosingFacts(sessionId: string, ctx: ExtensionContext, content: string): void {
+		this.#disarmClosing();
+		this.#closingFacts = { sessionId, ctx, content };
+		if (this.deps.pi.sendMessage === undefined) return;
+		this.#armClosing(this.#timings.roundDelayMs);
+	}
+
+	#armClosing(ms: number): void {
+		this.#disarmClosing();
+		const closing = this.#closingFacts;
+		if (closing === undefined) return;
+		this.#closingTimer = (this.deps.timers ?? REAL_TIMERS).set(() => {
+			this.#closingTimer = undefined;
+			if (this.#closingFacts !== closing) return;
+			if (this.#held(closing.ctx)) return this.#armClosing(this.#timings.holdMs);
+			this.#sendClosingFacts();
+		}, ms);
+	}
+
+	#disarmClosing(): void {
+		if (this.#closingTimer === undefined) return;
+		(this.deps.timers ?? REAL_TIMERS).clear(this.#closingTimer);
+		this.#closingTimer = undefined;
+	}
+
+	/** Sends the closed run's block once; sending it spends the block, so a later turn never repeats it. */
+	#sendClosingFacts(): void {
+		const closing = this.#closingFacts;
+		if (closing === undefined) return;
+		this.#closingFacts = undefined;
+		this.deps.pi.sendMessage?.(
+			{ customType: FACTS_TYPE, content: closing.content, display: false, excludeFromContext: false, attribution: "agent" },
+			{ deliverAs: "nextTurn", triggerTurn: true },
+		);
+	}
+
 	/** Ends the run from a timer or a rejected send: a failure to record it is reported, not left unhandled. */
 	#stopSoon(own: OwnRun, reason: RunEndReason, ctx: ExtensionContext): void {
 		void this.#stop(own, reason, ctx).catch((error: unknown) =>
@@ -6581,6 +6754,10 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// what they were, so the next decision still sends this round (4.5절).
 		const progressBefore = own.progress;
 		const adjustedBefore = own.adjusted;
+		// The round message names the official counts (and the rows the user set aside): the request that carries it is
+		// briefed with this digest. A send that starts no turn restores both (5.2절).
+		const briefedBefore = own.briefed;
+		own.briefed = this.#factsDigest(own);
 		// The decision's own numbers become the baseline this round is judged from; the witness carries across a round
 		// that named none, so a later result gate counts only a genuinely changed one.
 		const seen = own.lastSeen ?? own.progress;
@@ -6639,6 +6816,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			round,
 			...(own.maxRounds === undefined ? {} : { maxRounds: own.maxRounds }),
 			gate,
+			official: officialLine(own.record),
+			...(own.setAside === undefined || own.setAside.size === 0 ? {} : { setAside: [...own.setAside] }),
 			...(reviewer !== undefined ? { reviewer } : {}),
 			...(review !== undefined ? { review } : {}),
 			...(reviewer !== undefined && load.answers > 0 ? { answerReviews: { ...load, slots: this.#reviewerSlots(own) } } : {}),
@@ -6652,6 +6831,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			// Nothing was sent, so the call that changes the tree never happened: judge the same round next time.
 			if (progressBefore === undefined) delete own.progress;
 			else own.progress = progressBefore;
+			if (briefedBefore === undefined) delete own.briefed;
+			else own.briefed = briefedBefore;
 			if (adjustedBefore === true) own.adjusted = true;
 			else delete own.adjusted;
 			// The review round did not go: its task was never attached and its ask is not counted.
@@ -6807,7 +6988,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	/** Ends this session's run (if any), writes its record and reports the summary. */
 	async finish(reason: RunEndReason, ctx?: ExtensionContext, confirmed = false): Promise<RunRecord | undefined> {
 		// A queued run belongs to the session that shut down or switched; the next one starts clean.
-		if (reason === "shutdown") this.#pending = undefined;
+		if (reason === "shutdown") {
+			this.#pending = undefined;
+			// The session that owned the past-tense line and any unsent closing block is going away (5.4절).
+			this.#settled = undefined;
+			this.#disarmClosing();
+			this.#closingFacts = undefined;
+		}
 		const running = this.#finishing;
 		if (running !== undefined) return running;
 		// A start still awaiting must not continue in the session this run belonged to.
@@ -7372,11 +7559,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#deferFinalize(own);
 			return undefined;
 		}
-		let integrationProjection: CandidateProjection | undefined;
-		if (own.integration !== undefined && this.deps.integration?.(own.sessionDir) !== undefined) {
-			own.finalizing = true;
-			integrationProjection = await this.project({ kind: "overview" }, this.#readWindow(), own.sessionDir).catch(() => undefined);
-		}
+		// The closing block is the last place the director notices can be read: the record and its stores go next (5.5절).
+		const notices = this.takeNotices();
 		const integrationState = own.integration;
 		this.#own = undefined;
 		clearWorkerSlots(own.record.runId);
@@ -7473,7 +7657,6 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			costByModel: { ...(ledger?.costByModel ?? own.record.costByModel) },
 			spawns,
 			...(agents.length ? { agents } : {}),
-			...(own.closeout !== undefined ? { closeout: own.closeout } : {}),
 			// The run's own target and team snapshot: a later status or closeout must not read today's settings.
 			closeoutFacts: {
 				target: closeoutTargetName(own.root),
@@ -7491,7 +7674,6 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			own.auto === true &&
 			(record.endReason === "no-changes" || record.endReason === "verified") &&
 			!record.spawns.some(spawn => spawn.outcome === "blocked");
-		let resumable = false;
 		try {
 			await this.#liveWrite;
 			// Only runs this session recorded are ever cleaned later: its own store is not another session's.
@@ -7513,41 +7695,32 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			const protect = await protectedResumeRunIds(own.sessionDir).catch(() => []);
 			await pruneRuns(own.sessionDir, RUN_KEEP, protect);
 			if (cleaned.length) markAgentsCleaned(cleaned, this.deps.now(), own.sessionDir);
-			// A resume is offered only for the exact run the session's own trusted candidate search returns now, with
-			// the same ordering the resume path validates against. Read while the record and pointers are settled.
-			if (ctx !== undefined && !quietAuto && reason !== "shutdown" && resumableRun(record)) {
-				const candidate = await findResumeCandidate(own.sessionDir, { repoId: own.repoId, root: own.root }).catch(() => undefined);
-				resumable = candidate?.runId === record.runId;
-			}
 		} finally {
 			if (own.lease !== undefined) await this.#releaseLease(own.lease, ctx);
 		}
-		// The transcript record is the last word of a settled run: the record is on disk and no lease is held. A shutdown
-		// (or a switch, which ends as one) opens no new UI: the transcript it belonged to is already gone. A stable
-		// identity that differs from the one that directed the run is the same case even when the reason was not shutdown.
+		// The transcript record is the last word of a settled run: the record is on disk and no lease is held. The
+		// status line keeps the projection; a run that did not end cleanly owes one final facts turn (5.3절 (3), 5.4절).
+		const brief = closeoutBrief(record);
 		const showingSession = ctx === undefined ? undefined : closeoutSessionId(ctx);
 		const sameSession = own.sessionId === showingSession;
-		if (ctx !== undefined && reason !== "shutdown" && sameSession && !quietAuto) {
-			const brief = closeoutBrief(record, {
-				resumable,
-				...(integrationProjection === undefined || integrationProjection.kind === "not-recorded"
-					? {}
-					: { integration: integrationProjection }),
-			} as unknown as Parameters<typeof closeoutBrief>[1]);
-			if (brief.tier !== "none") {
-				// Numbers are offered only where this host can actually take a typed pick from this session's owner.
-				const interactive = ctx.mode === "tui" && ctx.hasUI;
-				const registered = interactive && brief.actions.length > 0 && rememberCloseoutReport(ctx, record.runId, brief.actions);
-				// A newer record without numbers must not leave an older card's numbers answerable.
-				if (!registered) resetCloseoutChoices(ctx);
-				try {
-					const view = renderCloseout(brief, registered);
-					this.deps.ui(ctx).record(CLOSEOUT_TITLE, view.markdown, { kind: "closeout", runId: record.runId, info: view.info });
-				} catch (error) {
-					if (registered) resetCloseoutChoices(ctx);
-					throw error;
-				}
-			}
+		// The past-tense line is what this session reads between runs; a quiet automatic probe leaves no line, and a
+		// shutdown or switch ends the session whose line it would be.
+		if (!quietAuto && reason !== "shutdown") this.#settled = { sessionId: own.sessionId, brief };
+		if (
+			ctx !== undefined &&
+			reason !== "shutdown" &&
+			sameSession &&
+			closeoutBriefing(record, brief, { deliverable: true, quiet: quietAuto }) === 1
+		) {
+			const seq = (own.factsSeq ?? 0) + 1;
+			const content = buildStormFacts({
+				run: record,
+				mode: "closeout",
+				seq,
+				digest: factsDigest(record, { ...(own.lastGate === undefined ? {} : { gate: own.lastGate }) }),
+				...(notices === undefined ? {} : { notices: notices.split("\n") }),
+			});
+			this.#scheduleClosingFacts(own.sessionId, ctx, content);
 		}
 		// What the run's shared entries described has ended with its record: they must not outlive it in a long-lived host.
 		// Agent rows are process state a later run may still write to, so only the session shutdown removes them.

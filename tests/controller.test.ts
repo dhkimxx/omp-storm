@@ -10,14 +10,8 @@ import type { AttemptReport } from "../src/runtime/attempt-report.ts";
 import { tokens } from "../src/report/agents.ts";
 import { directorRead, noteChildRead } from "../src/policy/reads.ts";
 import { listAgents, noteAgentParked, noteAgentStart, resetAgents } from "../src/runtime/agents.ts";
-import {
-	CLOSEOUT_TITLE,
-	closeoutBrief,
-	type CloseoutDraft,
-	resetCloseoutChoices,
-	takeCloseoutChoice,
-	UNKNOWN_CHANGE_RISK,
-} from "../src/runtime/closeout.ts";
+import { resetCloseoutChoices, takeCloseoutChoice } from "../src/runtime/closeout.ts";
+import { FACTS_TYPE } from "../src/runtime/briefing.ts";
 import { fenceAfterDiscard, noteRunSpawn, noteRunUserWait, noteWorkerEnd, runSpawns, summarizeRun, touchRun } from "../src/runtime/controller.ts";
 import { activeMs } from "../src/runtime/goal.ts";
 import { processKey, readTrustedRuns, recordTrustedRun } from "../src/runtime/janitor.ts";
@@ -32,12 +26,10 @@ import { resultContractIdentity } from "../src/runtime/result-evidence.ts";
 import { readTrialStates, updateTrialState } from "../src/runtime/state-files.ts";
 import type { TreeReading, TreeState } from "../src/runtime/tree.ts";
 import type { RunPhase } from "../src/view/appearance.ts";
-import { CLOSEOUT_CHOICE_HINT, renderCloseout } from "../src/view/closeout.ts";
 import { ON_EXCEED } from "../src/view/render.ts";
 import type { ProjectState } from "../src/state.ts";
 import type {
 	AgentEntry,
-	CloseoutRecordStyle,
 	RunPlan,
 	RunRecord,
 	RunResult,
@@ -108,6 +100,23 @@ function completeLane(h: FakeSession, plan: RunPlan, agents: AgentEntry[], at = 
 	if (typeof name !== "string") throw new Error("the lane binding has no task name");
 	lanes.admit({ spawnKey: name, agent, outcome: "routed" });
 	agents.push(agentEntry({ id: name, name: agent, role: lane.role, state: "idle", requests: 1, lastActivityAt: at }));
+}
+
+/** The `<storm-facts>` blocks the controller sent, in order. */
+function factsOf(h: FakeSession): string[] {
+	return h.sentMessages
+		.map(entry => entry.message)
+		.filter((message): message is { customType?: string; content: string } => typeof message === "object" && message !== null && "content" in message)
+		.filter(message => message.customType === FACTS_TYPE)
+		.map(message => message.content);
+}
+
+/** The seq and digest a facts block carries, as the context hook would report finding it. */
+function seenOf(block: string): { seq: number; digest: string } {
+	const seq = /seq="(\d+)"/.exec(block)?.[1];
+	const digest = /digest="([^"]+)"/.exec(block)?.[1];
+	if (seq === undefined || digest === undefined) throw new Error(`not a facts block: ${block.slice(0, 80)}`);
+	return { seq: Number(seq), digest };
 }
 
 /** A report the adapter would accept for this run; tests override only the host facts they exercise. */
@@ -1282,7 +1291,7 @@ describe("start with plan", () => {
 		expect(await runIds(h.sessionDir)).toEqual([]);
 	});
 
-	test("a routine automatic end stays out of the transcript, but a blocked spawn is reported", async () => {
+	test("a routine automatic end stays out of the transcript, and a clean no-changes end owes no facts even after a blocked spawn", async () => {
 		const quietAgents: AgentEntry[] = [];
 		const quiet = session({ agents: quietAgents });
 		await quiet.controller.startWithPlan(quiet.ctx, ask("probe"), plan);
@@ -1297,7 +1306,10 @@ describe("start with plan", () => {
 		completeLane(loud, plan, loudAgents);
 		noteRunSpawn(started.runId, { ...spawn, outcome: "blocked", code: "budget", reason: "no budget" });
 		await loud.controller.onAgentEnd({}, loud.ctx);
-		expect(loud.summaries()).toBe(1);
+		// No transcript record; the run's own end is clean, so it owes no closing facts turn either.
+		expect(loud.summaries()).toBe(0);
+		expect(factsOf(loud)).toEqual([]);
+		expect((await readRun(loud.sessionDir, started.runId))?.spawns?.some(entry => entry.outcome === "blocked")).toBe(true);
 	});
 });
 
@@ -1587,25 +1599,25 @@ describe("run end", () => {
 		expect(await readRunIndex(h.sessionDir)).toMatchObject([{ runId, turns: 1, endReason: "no-changes" }]);
 	});
 
-	test("a run ends once: one summary, one index line, the ledger closed, and later events change nothing", async () => {
+	test("a run ends once: one record, one index line, the ledger closed, and later events change nothing", async () => {
 		const h = session();
 		const runId = await h.start();
 		noteRunSpawn(runId, spawn);
 		await h.turn();
-		expect(h.summaries()).toBe(1);
-		// A plan-less placement carries its placement qualification, so even a short clean end is a card; the ledger detail
-		// stays in status.
-		const settled = (await readRun(h.sessionDir, runId)) as RunRecord;
-		expect(closeoutBrief(settled).tier).toBe("card");
-		expect(h.ui.records[0]?.title).toBe(CLOSEOUT_TITLE);
-		expect(h.ui.records[0]?.markdown).toBe(renderCloseout(closeoutBrief(settled), false).markdown);
+		// A clean end writes its record and leaves the transcript alone: no card, no closing facts turn.
+		expect(h.summaries()).toBe(0);
+		expect(h.ui.records).toEqual([]);
+		expect(h.sentMessages).toEqual([]);
+		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "ended", endReason: "no-changes" });
+		expect(h.controller.settledBrief(h.sessionId)).toBeDefined();
 		expect(activeLedgerRun(h.sessionDir)).toBeUndefined();
 		const ended = (await readRun(h.sessionDir, runId))?.endedAt;
 
 		await h.turn();
 		await h.controller.onAgentEnd({}, h.ctx);
 		expect(await h.controller.finish("shutdown")).toBeUndefined();
-		expect(h.summaries()).toBe(1);
+		expect(h.summaries()).toBe(0);
+		expect(h.controller.settledBrief(h.sessionId)).toBeUndefined();
 		expect(await readRunIndex(h.sessionDir)).toHaveLength(1);
 		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "ended", endReason: "no-changes", endedAt: ended as string });
 		// The session is free again: the next request is taken.
@@ -1663,6 +1675,9 @@ describe("run end", () => {
 		recordCost(runId, "a/i", 0.5);
 		expect(activeLedgerRun(h.sessionDir)?.exceeded).toBe(true);
 		expect(await h.controller.finish("no-changes")).toMatchObject({ status: "budget-exceeded", endReason: "no-changes", costUsd: 1 });
+		// An exceeded budget owes no final turn: the status line and the existing budget notice say it.
+		expect(factsOf(h)).toEqual([]);
+		expect(h.timers.pending()).toBe(0);
 	});
 
 	test("a team with doc consistency off records no doc findings", async () => {
@@ -1697,6 +1712,8 @@ describe("round loop", () => {
 		h.timers.fire();
 		await until(() => h.sent.length === 2);
 		expect(h.sent[1]?.split("\n")[0]).toBe(`<storm-run id="${runId}" round="2">`);
+		// Every round carries the one official line, the same counts the facts block and status use.
+		expect(h.sent[1]).toContain("accepted 0/0 · awaiting review 0 · unmet 0 · blocked 0 · not started 0 · excluded 0");
 
 		agents.push(verdict(T0 + 1, true, F0));
 		await h.turn();
@@ -3687,54 +3704,7 @@ describe("run plan", () => {
 });
 
 describe("closeout brief", () => {
-	const brief = (over: Partial<CloseoutDraft> = {}): CloseoutDraft => ({
-		result: "API를 추가했습니다.",
-		verification: "unit 체크를 통과했습니다.",
-		remaining: "문서 반영이 남았습니다.",
-		next: [
-			{ kind: "run", task: "문서 반영을 새 Storm 작업으로 맡기기" },
-			{ kind: "run", task: "API 경계를 다시 점검하는 좁은 작업", why: "리뷰가 경계를 보지 않았습니다" },
-			{ kind: "user", text: "변경 기록을 직접 확인하기" },
-		],
-		...over,
-	});
-	type Recorded = { title: string; markdown: string; style?: CloseoutRecordStyle; released: number };
-	/** Captures each transcript record with its presentation style and how many leases were released before it. */
-	const capture = (h: FakeSession): Recorded[] => {
-		const seen: Recorded[] = [];
-		const original = h.ui.ui.record.bind(h.ui.ui);
-		h.ui.ui.record = (title, markdown, style) => {
-			seen.push({ title, markdown, ...(style === undefined ? {} : { style }), released: h.leases.released.length });
-			original(title, markdown, style);
-		};
-		return seen;
-	};
-
-	test("stages on the active run without completing it and persists only the latest valid brief", async () => {
-		const h = session({ agents: [writer()] });
-		expect(h.controller.submitCloseout(h.ctx, brief())).toMatchObject({ ok: false });
-		const runId = await h.start();
-		expect(h.controller.submitCloseout(h.ctx, brief())).toEqual({ ok: true });
-		const active = h.controller.active();
-		expect(active).toMatchObject({ status: "running" });
-		expect(active !== undefined && "endReason" in active).toBe(false);
-		expect(h.controller.directing()).toBe(true);
-		expect(h.summaries()).toBe(0);
-		const rejected = brief({ next: [{ kind: "run", task: "같은 방향" }, { kind: "run", task: " 같은 방향 " }] });
-		expect(h.controller.submitCloseout(h.ctx, rejected)).toMatchObject({ ok: false });
-		// Older three-string drafts are read from stored records only; a new submission must be typed.
-		expect(h.controller.submitCloseout(h.ctx, { ...brief(), next: ["a", "b", "c"] } as unknown as CloseoutDraft)).toMatchObject({ ok: false });
-		const latest = brief({ result: "최신 결과입니다." });
-		expect(h.controller.submitCloseout(h.ctx, latest)).toEqual({ ok: true });
-		const record = await h.controller.finish("interrupted", h.ctx);
-		expect(record).toMatchObject({ status: "stopped", endReason: "interrupted", closeout: latest });
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ closeout: latest });
-		expect(h.summaries()).toBe(1);
-		expect(h.ui.records[0]?.markdown).toContain("최신 결과입니다.");
-		expect(h.ui.records[0]?.markdown).not.toContain("API를 추가했습니다.");
-		// Verification is detail: it stays in the record, never on the card.
-		expect(h.ui.records[0]?.markdown).not.toContain("unit 체크를 통과했습니다.");
-	});
+	const tui = (h: FakeSession): ExtensionContext => ({ ...h.ctx, mode: "tui" }) as ExtensionContext;
 
 	test("the record snapshots its own target and team facts at finish", async () => {
 		const h = session({ config: { ...SESSION_TEAM, requiredChecks: [{ name: "unit", argv: ["true"] }] } });
@@ -3745,154 +3715,75 @@ describe("closeout brief", () => {
 		expect(stored?.closeoutFacts?.target).not.toContain("/");
 	});
 
-	test("a card comes after the lease release, carries its style, and a non-interactive host registers no number", async () => {
+	test("finishing writes no transcript record and leaves no numbered choice, and the settled brief is per session", async () => {
 		const h = session({ artifactsDir: root, sessionId: "session-closeout", agents: [writer()] });
 		const runId = await h.start();
-		const draft = brief();
-		expect(h.controller.submitCloseout(h.ctx, draft)).toEqual({ ok: true });
-		const seen = capture(h);
-		expect(await h.controller.finish("interrupted", h.ctx)).toMatchObject({ status: "stopped", endReason: "interrupted" });
-		expect(seen).toHaveLength(1);
-		expect(seen[0]?.title).toBe(CLOSEOUT_TITLE);
-		expect(seen[0]?.released).toBe(1);
-		expect(seen[0]?.style).toMatchObject({ kind: "closeout", runId });
-		expect(Array.isArray(seen[0]?.style?.info)).toBe(true);
-		const stored = (await readRun(h.sessionDir, runId)) as RunRecord;
-		const shown = closeoutBrief(stored, { resumable: true });
-		expect(shown.tier).toBe("card");
-		expect(seen[0]?.markdown).toBe(renderCloseout(shown, false).markdown);
-		expect(seen[0]?.markdown).not.toContain(CLOSEOUT_CHOICE_HINT);
-		// The fake host has a UI but is not the interactive TUI: nothing is answerable by number.
-		expect(takeCloseoutChoice(h.ctx, "1")).toBeUndefined();
-		expect(h.controller.runId()).toBeUndefined();
-		await h.controller.finish("verified", h.ctx);
-		expect(h.summaries()).toBe(1);
-		expect(await readRunIndex(h.sessionDir)).toHaveLength(1);
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ closeout: draft });
-	});
-
-	test("an interactive TUI card numbers the director's runs, then the exact trusted resume, once and same-session only", async () => {
-		const h = session({ artifactsDir: root, sessionId: "session-tui", agents: [writer()] });
-		const tui: ExtensionContext = { ...h.ctx, mode: "tui" };
-		const runId = await h.start();
-		const draft = brief();
-		expect(h.controller.submitCloseout(h.ctx, draft)).toEqual({ ok: true });
-		expect(await h.controller.finish("interrupted", tui)).toMatchObject({ status: "stopped" });
-		const stored = (await readRun(h.sessionDir, runId)) as RunRecord;
-		expect(h.ui.records[0]?.markdown).toBe(renderCloseout(closeoutBrief(stored, { resumable: true }), true).markdown);
-		// Another session cannot consume this one's settled choice.
-		const other = { ...tui, sessionManager: { getSessionId: () => "session-other" } } as unknown as ExtensionContext;
-		expect(takeCloseoutChoice(other, "1")).toBeUndefined();
-		expect(takeCloseoutChoice(tui, "3")).toEqual({ runId, action: expect.objectContaining({ kind: "resume" }) });
-		expect(takeCloseoutChoice(tui, "1")).toBeUndefined();
-	});
-
-	test("the first numbered pick is the director's first run direction; user-owned work is never numbered", async () => {
-		const h = session({ artifactsDir: root, sessionId: "session-pick", agents: [writer()] });
-		const tui: ExtensionContext = { ...h.ctx, mode: "tui" };
-		const runId = await h.start();
-		expect(h.controller.submitCloseout(h.ctx, brief())).toEqual({ ok: true });
-		await h.controller.finish("interrupted", tui);
-		expect(takeCloseoutChoice(tui, "1")).toEqual({
-			runId,
-			action: { kind: "run", label: "문서 반영을 새 Storm 작업으로 맡기기", task: "문서 반영을 새 Storm 작업으로 맡기기" },
-		});
-		const stored = (await readRun(h.sessionDir, runId)) as RunRecord;
-		const shown = closeoutBrief(stored, { resumable: true });
-		expect(shown.actions.map(action => action.kind)).toEqual(["run", "run", "resume"]);
-		expect(shown.userActions).toEqual(["변경 기록을 직접 확인하기"]);
-	});
-
-	test("a draft's resume is dropped when this run is not the session's trusted resume candidate", async () => {
-		const h = session({ artifactsDir: root, sessionId: "session-no-pointer", agents: [writer()] });
-		const tui: ExtensionContext = { ...h.ctx, mode: "tui" };
-		// The pointer cannot be written, so nothing proves this machine may continue the run.
-		await mkdir(resumePointerFile(h.sessionDir), { recursive: true });
-		const runId = await h.start();
-		const draft = brief({ next: [{ kind: "resume" }, { kind: "run", task: "좁게 다시 맡기기" }] });
-		expect(h.controller.submitCloseout(h.ctx, draft)).toEqual({ ok: true });
-		await h.controller.finish("interrupted", tui);
-		expect(takeCloseoutChoice(tui, "1")).toEqual({ runId, action: expect.objectContaining({ kind: "run", task: "좁게 다시 맡기기" }) });
-	});
-
-	test("a substantive run without a brief has no director prose and offers only the exact resume", async () => {
-		const h = session({ artifactsDir: root, sessionId: "session-nobrief", agents: [writer()] });
-		const tui: ExtensionContext = { ...h.ctx, mode: "tui" };
-		const runId = await h.start();
-		expect(await h.controller.finish("interrupted", tui)).toMatchObject({ status: "stopped", endReason: "interrupted" });
-		expect(h.summaries()).toBe(1);
-		const stored = (await readRun(h.sessionDir, runId)) as RunRecord;
-		const shown = closeoutBrief(stored, { resumable: true });
-		expect(shown.tier).toBe("card");
-		expect(shown.director).toBeUndefined();
-		expect(shown.actions).toHaveLength(1);
-		expect(shown.residual.some(text => text.includes(UNKNOWN_CHANGE_RISK))).toBe(true);
-		expect(takeCloseoutChoice(tui, "2")).toBeUndefined();
-	});
-
-	test("a short clean run leaves one line, no director prose and no numbers, even on the TUI", async () => {
-		const h = session({ artifactsDir: root, sessionId: "session-line" });
-		const tui: ExtensionContext = { ...h.ctx, mode: "tui" };
-		const runId = await h.start();
-		expect(h.controller.submitCloseout(h.ctx, brief())).toEqual({ ok: true });
-		await h.controller.finish("no-changes", tui);
-		expect(h.summaries()).toBe(1);
-		const stored = (await readRun(h.sessionDir, runId)) as RunRecord;
-		const shown = closeoutBrief(stored);
-		expect(shown.tier).toBe("line");
-		expect(shown.actions).toEqual([]);
-		expect(h.ui.records[0]?.markdown).not.toContain("API를 추가했습니다.");
-		expect(takeCloseoutChoice(tui, "1")).toBeUndefined();
-	});
-
-	test("a shutdown without a context writes the brief but opens no card", async () => {
-		const h = session();
-		const runId = await h.start();
-		const draft = brief();
-		expect(h.controller.submitCloseout(h.ctx, draft)).toEqual({ ok: true });
-		expect(await h.controller.finish("shutdown")).toMatchObject({ status: "stopped", endReason: "shutdown" });
+		expect(await h.controller.finish("interrupted", tui(h))).toMatchObject({ status: "stopped", endReason: "interrupted" });
+		// The card and its numbers are gone: the record is the last word, and the status line reads the projection.
 		expect(h.summaries()).toBe(0);
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ closeout: draft });
+		expect(h.ui.records).toEqual([]);
+		expect(takeCloseoutChoice(tui(h), "1")).toBeUndefined();
+		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "interrupted" });
+		expect(h.controller.settledBrief(h.sessionId)).toBeDefined();
+		expect(h.controller.settledBrief("session-other")).toBeUndefined();
+		h.controller.clearSettled(h.sessionId);
+		expect(h.controller.settledBrief(h.sessionId)).toBeUndefined();
 	});
 
-	test("a session switch ends as shutdown and opens no card even though a context is available", async () => {
+	test("a round-limit end owes one closing facts turn after the lease is released, and a new run drops it", async () => {
 		const h = session({ agents: [writer()] });
-		const runId = await h.start();
-		const draft = brief();
-		expect(h.controller.submitCloseout(h.ctx, draft)).toEqual({ ok: true });
-		expect(await h.controller.finish("shutdown", h.ctx)).toMatchObject({ status: "stopped", endReason: "shutdown" });
-		expect(h.summaries()).toBe(0);
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ closeout: draft });
+		const runId = await h.start({ task: "t", rounds: 1 });
+		await h.turn();
+		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "round-limit" });
+		// The run and its lease are gone before the block goes; the timer belongs to the controller, not the run.
+		expect(h.leases.held).toHaveLength(0);
+		expect(factsOf(h)).toEqual([]);
+		expect(h.timers.pending()).toBe(1);
+		h.timers.fire();
+		await until(() => factsOf(h).length === 1);
+		expect(factsOf(h)[0]).toContain('mode="closeout"');
+		expect(factsOf(h)[0]).toContain("The run is closed.");
+		// Sent once: a later turn is not told again.
+		h.timers.fire();
+		expect(factsOf(h)).toHaveLength(1);
+
+		// A fresh run starts before the timer fires: the closed run's facts are discarded with it.
+		const second = session({ agents: [writer()] });
+		await second.start({ task: "t", rounds: 1 });
+		await second.turn();
+		expect(second.timers.pending()).toBe(1);
+		await second.start({ task: "next" });
+		second.timers.fire();
+		expect(factsOf(second)).toEqual([]);
+		await second.controller.finish("interrupted");
 	});
 
-	test("a stable session identity that differs from the directing session publishes no card or choice", async () => {
-		const h = session({ artifactsDir: root, sessionId: "session-old" });
-		const runId = await h.start();
-		const draft = brief();
-		expect(h.controller.submitCloseout(h.ctx, draft)).toEqual({ ok: true });
-		const other: ExtensionContext = Object.assign({}, h.ctx, {
-			mode: "tui",
-			sessionManager: { getSessionId: () => "session-new" },
-		});
-		expect(await h.controller.finish("interrupted", other)).toMatchObject({ status: "stopped", endReason: "interrupted" });
-		expect(h.summaries()).toBe(0);
-		expect(takeCloseoutChoice(h.ctx, "1")).toBeUndefined();
-		expect(takeCloseoutChoice(other, "1")).toBeUndefined();
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ closeout: draft });
+	test("a user's turn before the closing timer carries the block once and then drops it", async () => {
+		const h = session({ agents: [writer()] });
+		await h.start({ task: "t", rounds: 1 });
+		await h.turn();
+		expect(factsOf(h)).toEqual([]);
+		expect(h.timers.pending()).toBe(1);
+		// The user speaks first: the timer is dropped, the request carries the block, and the turn's end spends it.
+		h.controller.onAgentStart();
+		expect(h.timers.pending()).toBe(0);
+		const closing = h.controller.factsForDirector();
+		expect(closing).toContain('mode="closeout"');
+		await h.controller.onAgentEnd({}, h.ctx);
+		expect(h.controller.factsForDirector()).toBeUndefined();
+		h.timers.fire();
+		expect(factsOf(h)).toEqual([]);
 	});
 
-	test("a session manager changing in place cannot open a closeout in the new conversation", async () => {
-		const h = session({ artifactsDir: root, sessionId: "session-original" });
-		let active = "session-original";
-		Object.assign(h.ctx, { mode: "tui", sessionManager: { ...h.ctx.sessionManager, getSessionId: () => active, getArtifactsDir: () => root } });
-		const runId = await h.start();
-		const draft = brief();
-		expect(h.controller.submitCloseout(h.ctx, draft)).toEqual({ ok: true });
-		active = "session-switched";
-		await h.controller.finish("interrupted", h.ctx);
-		expect(h.summaries()).toBe(0);
-		expect(takeCloseoutChoice(h.ctx, "1")).toBeUndefined();
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ closeout: draft });
+	test("a quiet automatic end leaves no settled brief", async () => {
+		const agents: AgentEntry[] = [];
+		const quiet = session({ agents });
+		const quietPlan = planFor([{ name: "probe", kind: "code", role: "implementer" }], { implementer: 1 });
+		expect((await quiet.controller.startWithPlan(quiet.ctx, ask("probe"), quietPlan)).ok).toBe(true);
+		completeLane(quiet, quietPlan, agents);
+		await quiet.controller.onAgentEnd({}, quiet.ctx);
+		expect(quiet.summaries()).toBe(0);
+		expect(quiet.controller.settledBrief(quiet.sessionId)).toBeUndefined();
 	});
 });
 
@@ -5584,6 +5475,8 @@ describe("the director's path edit and the run", () => {
 			expect(h.controller.ending()).toBe(false);
 			// The OS proves the group empty: the fence lifts, the wait looks again, and the next round goes.
 			stuck = false;
+			// The OS proves the group empty before the look: the fence reservation is gone when the wait is judged again.
+			await until(() => lanes.liveHolders(["fence", "job"]) === 0);
 			await until(() => h.timers.pending() > 0);
 			h.timers.fire();
 			// The wait is judged again without the fence: the unfinished lane is what it now waits on.
@@ -6135,7 +6028,9 @@ describe("review rounds and the user's most recent request", () => {
 		h.timers.fire();
 		await until(() => h.sent.length === 2);
 		expect(h.sent[1]).toContain("fresh-row");
-		expect(h.sent[1]).not.toContain("legacy-row");
+		// The set-aside row is named only by the directive that keeps it aside, never as an open result to restart.
+		expect(h.sent[1]).toContain("Set aside until the user asks: legacy-row.");
+		expect(h.sent[1]).not.toContain("Open required result `legacy-row`");
 
 		// The director goes back to the old lane: every set-aside row is released, and the next round names the old one.
 		const legacyKey = admit(h, widened, agents, "legacy");
@@ -6156,6 +6051,162 @@ describe("review rounds and the user's most recent request", () => {
 		h.timers.fire();
 		await until(() => h.sent.length === 3);
 		expect(h.sent[2]).toContain("legacy-row");
+		await h.controller.finish("interrupted");
+	});
+});
+
+describe("facts delivery", () => {
+	/** A read lease whose write upgrade is refused, as another session's run holding the target would refuse it. */
+	const lockedLease = (input: AcquireRunLeaseInput): AcquireRunLeaseResult => {
+		const owner = { token: "owner", pid: 1, host: "test", processStart: 1 };
+		const record: LeaseRecord = {
+			schema: "storm.lease/v2", kind: "read", key: input.root, root: input.root, runId: input.runId,
+			sessionId: input.sessionId, sessionDir: input.sessionDir, owner, acquiredAt: new Date(0).toISOString(), acquiredAtMs: 0,
+		};
+		return {
+			ok: true,
+			lease: {
+				runId: input.runId, sessionId: input.sessionId, sessionDir: input.sessionDir, root: input.root,
+				mode: "read", paths: undefined, epoch: 0, owner, record, path: "read.lock", sessionPath: "session.lock",
+				snapshot: () => ({ ...input, mode: "read" as const, paths: undefined, epoch: 0 }),
+				assertCurrent: () => undefined,
+				upgrade: async () => ({ ok: false as const, reason: "다른 Storm 실행이 이 작업 트리를 쓰고 있습니다." }),
+				setWritePaths: async () => ({ ok: false as const, reason: "읽기 잠금은 경로를 바꾸지 않습니다." }),
+				release: async () => undefined,
+			} as unknown as RunLease,
+		};
+	};
+
+	/** A run that moved files but never got a review asks twice, then waits at the cap: the facts digest names it. */
+	const enterReviewCap = async (h: FakeSession): Promise<string> => {
+		const runId = await h.start();
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 3);
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		return runId;
+	};
+
+	test("a capped review wait opens one facts turn; a seen block and an unseen one are never resent", async () => {
+		const h = session({ agents: [writer()] });
+		await h.start();
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 3);
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		// The cap is a fact Storm observed, so the wait owes one turn-opening block.
+		h.timers.fire();
+		await until(() => factsOf(h).length === 1);
+		const block = factsOf(h)[0]!;
+		expect(block).toContain('mode="wait"');
+		expect(block).toContain('cause="stalled"');
+		// The turn the block opened sees it as current: no attachment, and the next turns send nothing.
+		const seen = seenOf(block);
+		h.controller.onAgentStart();
+		expect(h.controller.factsForDirector(seen)).toBeUndefined();
+		await h.controller.onAgentEnd({}, h.ctx);
+		for (let turn = 0; turn < 2; turn++) {
+			h.controller.onAgentStart();
+			expect(h.controller.factsForDirector(undefined)).toBeUndefined();
+			await h.controller.onAgentEnd({}, h.ctx);
+		}
+		expect(factsOf(h)).toHaveLength(1);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a recheck while the block is unseen sends no second block", async () => {
+		const h = session({ agents: [writer()] });
+		const runId = await enterReviewCap(h);
+		h.timers.fire();
+		await until(() => factsOf(h).length === 1);
+		// A worker's end looks again at the wait, but the block it already sent was never seen: no second block.
+		noteWorkerEnd(runId);
+		await until(() => h.timers.pending() > 0);
+		h.timers.fire();
+		await until(() => h.controller.waiting() !== undefined);
+		expect(factsOf(h)).toHaveLength(1);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a block the host never delivered rides the user's turn once and is spent at its end", async () => {
+		const h = session({ agents: [writer()] });
+		await enterReviewCap(h);
+		h.timers.fire();
+		await until(() => factsOf(h).length === 1);
+		// The user speaks before the block's turn opens: the timer is dropped and the request carries an attachment.
+		h.controller.onAgentStart();
+		const attached = h.controller.factsForDirector(undefined);
+		expect(attached).toContain('mode="attach"');
+		expect(h.controller.factsForDirector(undefined)).toBe(attached);
+		await h.controller.onAgentEnd({}, h.ctx);
+		expect(factsOf(h)).toHaveLength(1);
+		h.controller.onAgentStart();
+		expect(h.controller.factsForDirector(undefined)).toBeUndefined();
+		await h.controller.onAgentEnd({}, h.ctx);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a held session sends no facts block; the user's turn carries the attachment instead", async () => {
+		const h = session({ agents: [writer()] });
+		await enterReviewCap(h);
+		// The user has a draft in the editor: the facts look waits without sending.
+		h.hold.editor = "draft";
+		h.timers.fire();
+		expect(factsOf(h)).toEqual([]);
+		expect(h.timers.delays()).toEqual([HOLD_MS]);
+		// The user's own turn takes the wait and carries the facts as an attachment.
+		h.hold.editor = "";
+		h.controller.onAgentStart();
+		const attached = h.controller.factsForDirector(undefined);
+		expect(attached).toContain('mode="attach"');
+		expect(h.controller.factsForDirector(undefined)).toBe(attached);
+		await h.controller.onAgentEnd({}, h.ctx);
+		h.controller.onAgentStart();
+		expect(h.controller.factsForDirector(undefined)).toBeUndefined();
+		await h.controller.onAgentEnd({}, h.ctx);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a stale block gets the same attachment on every request of the turn and none after it", async () => {
+		let tree = treeOf("d0", "f0");
+		const h = session({
+			config: { ...SESSION_TEAM, requiredChecks: [{ name: "unit", argv: ["/bin/sh", "-c", "exit 0"] }] },
+			agents: [writer(), verdict(T0 + 1, true, "d1:f0")],
+			tree: () => treeAt(tree),
+			lease: async input => lockedLease(input),
+		});
+		await h.start();
+		tree = treeOf("d1", "f0");
+		await h.turn();
+		h.timers.fire();
+		// The required check cannot take the write claim: the run waits on the lease and the wait owes its facts.
+		await until(() => h.controller.waiting()?.cause === "lease");
+		h.timers.fire();
+		await until(() => factsOf(h).length === 1);
+		const block = factsOf(h)[0]!;
+		expect(block).toContain('cause="lease"');
+		// The user's turn ends the wait, so the block that named the lease is stale; every request sees the same attach.
+		h.controller.onAgentStart();
+		const seen = seenOf(block);
+		const first = h.controller.factsForDirector(seen);
+		expect(first).toContain('mode="attach"');
+		expect(first).toContain(`These supersede the earlier storm-facts block seq ${seen.seq}.`);
+		expect(h.controller.factsForDirector(seen)).toBe(first);
+		// The request's block is never patched.
+		expect(factsOf(h)[0]).toBe(block);
+		await h.controller.onAgentEnd({}, h.ctx);
+		// The next turn starts from the attached digest: no block and no attachment.
+		h.controller.onAgentStart();
+		expect(h.controller.factsForDirector(undefined)).toBeUndefined();
+		await h.controller.onAgentEnd({}, h.ctx);
 		await h.controller.finish("interrupted");
 	});
 });
