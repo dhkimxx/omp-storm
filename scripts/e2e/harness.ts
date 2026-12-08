@@ -16,7 +16,7 @@ import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { APPROVE } from "../../src/proposals/present.ts";
 import { CLOSEOUT_TITLE } from "../../src/runtime/closeout.ts";
 import { sessionStoreDir } from "../../src/session-scope.ts";
-import type { Effort, RunSummary, RunRecord, StormConfig } from "../../src/types.ts";
+import type { Effort, RunSummary, RunRecord, StormConfig, WaitCause } from "../../src/types.ts";
 import { STORM_MARK } from "../../src/view/appearance.ts";
 import { CLOSEOUT_CHOICE_HINT, CLOSEOUT_STATUS_COMMAND } from "../../src/view/closeout.ts";
 import type { LlmEntry, ScriptedTask, Step } from "./fake-llm.ts";
@@ -31,8 +31,11 @@ export interface Frame {
 	title?: string;
 	options?: string[];
 	/** A session message on message frames, the text on a notice. */
-	message?: { customType?: string; content?: unknown; details?: unknown } | string;
+	message?: { customType?: string; content?: unknown; details?: unknown; display?: boolean } | string;
 	notifyType?: string;
+	/** A `setStatus` frame's line: the key and text the host drew (Storm uses `storm`). */
+	statusKey?: string;
+	statusText?: string;
 	sessionSettled?: boolean;
 	toolName?: string;
 	toolCallId?: string;
@@ -49,6 +52,11 @@ export interface Frame {
 /** The custom type of a finished session message (`storm-report`, `async-result`), else undefined. */
 export function customMessage(frame: Frame): string | undefined {
 	return frame.type === "message_end" && typeof frame.message === "object" ? frame.message.customType : undefined;
+}
+
+/** The text a host last set for `key` through `setStatus`; Storm's own line is keyed `storm`. */
+export function statusText(frames: readonly Frame[], key = "storm"): string | undefined {
+	return frames.filter(frame => frame.type === "extension_ui_request" && frame.method === "setStatus" && frame.statusKey === key).at(-1)?.statusText;
 }
 
 // ── settled-run records (the closeout) ─────────────────────────────────────────────────────
@@ -104,6 +112,15 @@ export function closeoutBody(text: string): string[] {
 	const at = text.lastIndexOf(CLOSEOUT_HEADING);
 	const body = at < 0 ? text : text.slice(at + CLOSEOUT_HEADING.length);
 	return body.split("\n").map(line => line.trim()).filter(line => line !== "" && !/^#+$/.test(line));
+}
+
+/**
+ * Every closeout record after frame `from`, oldest first. A run's end is no longer drawn in the conversation, but a
+ * host may still record one; a scenario asserting "no closeout was posted" counts these, not every `storm-report`
+ * (notices share that custom type).
+ */
+export function closeoutRecords(frames: readonly Frame[], from = 0): StormRecord[] {
+	return stormRecords(frames, from).filter(record => record.details?.kind === "closeout");
 }
 
 /** Numbered offers (`1. …`, `- 2. …`) in a record body; the user-owned line is never numbered. */
@@ -487,6 +504,39 @@ export class LlmCursor {
 	of(who: LlmEntry["who"]): LlmEntry[] {
 		return this.all().filter(entry => entry.who === who);
 	}
+}
+
+/** One `<storm-facts>` block a scripted model received, as its header says. */
+export interface FactsBlock {
+	run: string;
+	seq: number;
+	mode: string;
+	cause?: string;
+}
+
+/**
+ * The official-facts blocks the scripted model's requests carried, one per (run, seq), in the order first seen. A sent
+ * block stays in the conversation, so every later request of the run carries it too; the mode and cause are the
+ * block's own, which is what a scenario counts.
+ */
+export function factsOf(entries: readonly LlmEntry[]): FactsBlock[] {
+	const seen = new Map<string, FactsBlock>();
+	for (const entry of entries) {
+		for (const user of entry.users) {
+			for (const found of user.matchAll(/<storm-facts\b([^>]*)>/gu)) {
+				const attrs = new Map([...(found[1] ?? "").matchAll(/([\w-]+)="([^"]*)"/gu)].map(match => [match[1]!, match[2]!]));
+				const run = attrs.get("run");
+				if (run === undefined) continue;
+				const seq = Number(attrs.get("seq") ?? 0);
+				const key = `${run}:${seq}`;
+				if (seen.has(key)) continue;
+				const mode = attrs.get("mode") ?? "";
+				const cause = attrs.get("cause");
+				seen.set(key, { run, seq, mode, ...(cause === undefined ? {} : { cause }) });
+			}
+		}
+	}
+	return [...seen.values()];
 }
 
 // ── RPC driver ──────────────────────────────────────────────────────────────────────────
@@ -1213,6 +1263,38 @@ export class StormFiles {
 	runIds(): Set<string> {
 		return new Set(this.runs().map(run => run.runId));
 	}
+}
+
+/**
+ * Waits for `runId` to end and returns its final record from disk. The index line is written last, so when it is there
+ * everything a run's end writes is on disk; the suite's one-line record is written as well.
+ */
+export function endedRun(files: StormFiles, runId: string, timeoutMs = 120_000): Promise<RunRecord> {
+	return until(
+		() => {
+			const run = files.run(runId);
+			if (run === undefined || run.status === "running" || run.endedAt === undefined) return undefined;
+			if (!files.index().some(line => line.runId === runId)) return undefined;
+			recordFinishedRun(files.runsFile, run);
+			return run;
+		},
+		timeoutMs,
+		`run ${runId} to end`,
+	);
+}
+
+/** Waits until `runId` is a running record in a wait (of `cause` when given), and returns it. */
+export function waitingRun(files: StormFiles, runId: string, cause?: WaitCause, timeoutMs = 60_000): Promise<RunRecord> {
+	return until(
+		() => {
+			const run = files.run(runId);
+			if (run?.status !== "running" || run.endedAt !== undefined || run.waiting === undefined) return undefined;
+			if (cause !== undefined && run.waiting.cause !== cause) return undefined;
+			return run;
+		},
+		timeoutMs,
+		`run ${runId} to wait${cause === undefined ? "" : ` (${cause})`}`,
+	);
 }
 
 /** `provider/id[:effort]` → the id the provider is asked for. */

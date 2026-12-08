@@ -4,11 +4,14 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readAutoDelegationChoice } from "../../src/approval/auto.ts";
 import { APPROVE, CANCEL } from "../../src/proposals/present.ts";
+import type { RunRecord } from "../../src/types.ts";
 import {
 	approveTeam,
 	cancelAll,
 	choose,
+	closeoutRecords,
 	customMessage,
+	endedRun,
 	type Frame,
 	linkPlugin,
 	LlmCursor,
@@ -19,16 +22,14 @@ import {
 	Rpc,
 	type Answer,
 	type Step,
+	statusText,
 	StormFiles,
 	Suite,
 	startFakeLlm,
+	stormRecords,
 	TEAM_PROVIDERS,
 	TRACKED_FILE,
 	until,
-	CLOSEOUT_DETAIL,
-	closeoutBody,
-	closeoutOf,
-	isOneLineCloseout,
 } from "./harness.ts";
 import { FACT_CLAIM, FACT_FILE, FACT_LINE, seedFact } from "./typed-fixture.ts";
 
@@ -92,6 +93,16 @@ async function session<T>(answer: Answer, exercise: (rpc: Rpc, files: StormFiles
 function ownedFiles(): StormFiles {
 	if (owned === undefined) throw new Error("the auto fixture session was not created");
 	return new StormFiles(env, owned.id);
+}
+
+/**
+ * Waits for a run that cannot verify to come to rest in a wait, then ends it with `/storm stop`. The final record
+ * still carries the check evidence the checks read; the wait is when that evidence is complete.
+ */
+async function stopWaitingRun(rpc: Rpc, files: StormFiles, before: ReadonlySet<string>, timeoutMs = 60_000): Promise<RunRecord> {
+	const run = await until(() => files.runs().find(candidate => !before.has(candidate.runId) && candidate.status === "running" && candidate.waiting !== undefined), timeoutMs, "the run to wait");
+	await rpc.prompt("/storm stop");
+	return endedRun(files, run.runId, 60_000);
 }
 
 /** The durable choice through the storage API, not through whether the guard happens to be on. */
@@ -290,10 +301,14 @@ try {
 			const run = await files.finishedRun(before, 20_000);
 			suite.check("first plan opens one run and dispatches one approved worker", run.request === prompt && run.plan?.lanes[0]?.name === "Probe0" && run.spawns.filter(spawn => spawn.outcome !== "blocked").length === 1 && dispatch.of("child").length > 0);
 			suite.check("routing used the original user turn, not a classifier or a duplicated handoff", dispatch.of("route").length === 0 && dispatch.of("main").some(entry => entry.lastUser.includes(prompt)) && dispatch.of("main").every(entry => !entry.lastUser.includes("<storm-run id=")));
-			const outcome = await until(() => closeoutOf(rpc.frames, run.runId), 5_000, "read-only result closeout");
+			const outcome = closeoutRecords(rpc.frames);
 			suite.check("a source-backed answer closes as a result even without a repo change", run.endReason === "verified" && run.results?.some(row => row.id === "probe-answer" && row.state === "accepted") === true, JSON.stringify(run.results));
-			// Short and clean: one factual line, no rich card, no numbered offer. The accepted row id is ledger detail.
-			suite.check("the short clean automatic run leaves one factual line without a menu", isOneLineCloseout(outcome), outcome.text.slice(-400));
+			// Short and clean: no card, no numbered offer; the status line speaks for the run that just ended.
+			suite.check("the short clean automatic run draws no closeout in the conversation", outcome.length === 0, `${outcome.length} closeout record(s)`);
+			await suite.eventually("the status line speaks for the run that just ended", () => {
+				const text = statusText(rpc.frames);
+				return text?.includes("직전 실행") === true && text.includes("완료");
+			}, () => statusText(rpc.frames) ?? "no status line", 10_000);
 			suite.check("a fresh small automatic run needs no checkpoint", dispatch.of("compaction").length === 0 && !run.checkpoints?.length);
 			const child = dispatch.of("child")[0];
 			if (child) console.log(`     scripted auto: first worker ${Math.max(0, child.ts - receivedAt)}ms · main requests ${dispatch.of("main").length} · compactions ${dispatch.of("compaction").length}`);
@@ -420,7 +435,7 @@ try {
 			await approveTeam(successor, "on");
 			const successorFiles = new StormFiles(env, successor.sessionId);
 			const surviving = successorFiles.runIds();
-			await successor.turn(scripted(writePlan("e2e-lease-successor.txt"), { task: ["storm-implementer"], as: "Lease", say: "E2E-CHILD-WRITE e2e-lease-successor.txt" }));
+			await successor.turn(scripted(writePlan("e2e-lease-successor.txt"), { task: ["storm-implementer"], as: "Lease", say: "E2E-CHILD-WRITE e2e-lease-successor.txt" }, { task: ["storm-reviewer"], as: "Review", say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' }));
 			const next = await successorFiles.finishedRun(surviving, 45_000);
 			suite.check("after confirmed owner death another process can write", next.spawns.some(spawn => spawn.outcome !== "blocked") && next.runId !== live.runId);
 		} finally {
@@ -451,7 +466,7 @@ try {
 						{ task: ["storm-reviewer"], as: "Review", say: "E2E-CHILD-VERDICT correct", afterResult: 'agent="storm-implementer" status="completed"' },
 					];
 					await rpc.prompt(scripted(...steps));
-					const run = await files.finishedRun(before, 30_000);
+					const run = shouldPass ? await files.finishedRun(before, 30_000) : await stopWaitingRun(rpc, files, before);
 					const reviewed = run.agents?.some(agent => agent.role === "reviewer" && agent.lastVerdict?.correct);
 					suite.check("the implementer changed the tree and an independent reviewer approved it", existsSync(join(env.project, output)) && reviewed === true);
 					suite.check(`a real check exiting ${exit} ${shouldPass ? "allows" : "blocks"} verified`, shouldPass ? run.status === "done" && run.endReason === "verified" : run.status !== "done", `${run.status}/${run.endReason}`);
@@ -483,7 +498,7 @@ try {
 						{ task: ["storm-reviewer"], as: "Review", say: "E2E-CHILD-VERDICT correct", afterResult: 'agent="storm-implementer" status="completed"' },
 					];
 					await rpc.prompt(scripted(...steps));
-					const run = await files.finishedRun(before, 60_000);
+					const run = timeoutMs === undefined ? await files.finishedRun(before, 60_000) : await stopWaitingRun(rpc, files, before);
 					const evidence = run.checks?.filter(entry => entry.name === "slow-check") ?? [];
 					const detail = `${run.status}/${run.endReason} checks=${JSON.stringify(evidence)}`;
 					if (timeoutMs !== undefined) {
@@ -540,7 +555,7 @@ try {
 					{ storm: { action: "execute", lanes: lanes.map(lane => lane.name) } },
 					{ storm: { action: "execute", lanes: ["case-a", "case-b"] } },
 				));
-				const run = await files.finishedRun(start, 30_000);
+				const run = await until(() => files.runs().find(candidate => !start.has(candidate.runId) && candidate.status === "running" && candidate.waiting !== undefined), 60_000, "the incomplete run to wait");
 				const jobs = new Map(run.jobs?.map(job => [job.name, job]));
 				const a = jobs.get("case-a"), b = jobs.get("case-b"), c = jobs.get("case-c");
 				suite.check("two resources rendezvous, while the third case waits for resource A",
@@ -554,16 +569,17 @@ try {
 					JSON.stringify(run.results));
 				suite.check("only planned jobs run once; retrying accepted lanes has no side effect",
 					existsSync(join(rendezvous, "events")) && same(readFileSync(join(rendezvous, "events"), "utf8").trim().split("\n").sort(), ["a", "b", "c"]));
-				const card = await until(() => closeoutOf(rpc.frames, run.runId), 5_000, "partial-result closeout");
-				// The failed row stays named in the final ledger (checked above); the card keeps the whole official
-				// aggregate and points to the status view instead of listing result ids or job receipts.
-				const body = closeoutBody(card.text);
-				suite.check(
-					"an incomplete run keeps the whole card: official state, open count and the status pointer",
-					!isOneLineCloseout(card) && body.length > 1 && card.text.includes(CLOSEOUT_DETAIL) && /2\s*\/\s*3/.test(card.text),
-					card.text.slice(-600),
-				);
-				suite.check("the compact card no longer repeats job receipts", !card.text.includes("잡 영수증"), card.text.slice(-600));
+				// The failed row stays named in the ledger; the user's view keeps the whole official aggregate.
+				const statusFrom = rpc.frames.length;
+				await rpc.prompt("/storm status");
+				const status = stormRecords(rpc.frames, statusFrom).at(-1)?.text ?? "";
+				suite.check("an incomplete run's status view keeps the whole official aggregate", /2\s*\/\s*3/.test(status), status.slice(0, 800));
+				suite.check("the incomplete run draws no closeout in the conversation", closeoutRecords(rpc.frames).length === 0, `${closeoutRecords(rpc.frames).length} closeout record(s)`);
+				await rpc.prompt("/storm stop");
+				const ended = await endedRun(files, run.runId, 30_000);
+				suite.check("stopping the incomplete run closes it interrupted with its rows intact",
+					ended.status === "stopped" && ended.endReason === "interrupted" && ended.results?.filter(row => row.state === "accepted").length === 2,
+					`${ended.status}/${ended.endReason} ${JSON.stringify(ended.results?.map(row => [row.id, row.state]))}`);
 			});
 		} finally {
 			rmSync(rendezvous, { recursive: true, force: true });

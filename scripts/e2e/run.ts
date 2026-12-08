@@ -18,32 +18,26 @@ import { NEEDS_APPROVAL } from "../../src/proposals/decide.ts";
 import { APPROVE, CANCEL } from "../../src/proposals/present.ts";
 import { FALLBACK, QUOTA_CHOICE } from "../../src/request/route.ts";
 import { continuationTask } from "../../src/runtime/resume.ts";
+import { endLabel } from "../../src/runtime/rounds.ts";
 import type { PlanLaneResult, RunRecord } from "../../src/types.ts";
 import { GOAL_LABEL, goalText } from "../../src/view/closeout.ts";
 import {
 	type Answer,
 	approveTeam,
 	cancelAll,
+	closeoutRecords,
 	COMMIT_FILE,
 	customMessage,
-	CLOSEOUT_DETAIL,
-	CLOSEOUT_HEADING,
-	closeoutBody,
+	endedRun,
+	factsOf,
 	hubLabel,
-	closeoutOf,
-	offeredDirections,
-	pendingLanesOf,
-	runNext,
-	stormRecords,
-	userNext,
-	choose,
-	type Frame,
 	LlmCursor,
 	laneSpawnKey,
 	type LlmEntry,
 	linkPlugin,
 	modelId,
 	modelsYml,
+	pendingLanesOf,
 	PROFILE_CONFIG,
 	prepare,
 	price,
@@ -53,6 +47,7 @@ import {
 	Rpc,
 	type SessionOptions,
 	type Step,
+	statusText,
 	StormFiles,
 	Suite,
 	startFakeLlm,
@@ -60,6 +55,10 @@ import {
 	TRACKED_FILE,
 	TRACKED_TEXT,
 	until,
+	waitingRun,
+	choose,
+	type Frame,
+	stormRecords,
 } from "./harness.ts";
 import { FACT_CLAIM, FACT_FILE, FACT_LINE, seedFact } from "./typed-fixture.ts";
 
@@ -165,6 +164,8 @@ const trackedAnswer = (id: string, criterion = `report what ${FACT_FILE} line 1 
 	path: FACT_FILE,
 	contains: FACT_LINE,
 });
+/** A child answer that cites nothing: its requirement stays unmet, which is what a wait with an open row needs here. */
+const UNCITED = "E2E-CHILD-CLAIM I looked at the head control but found nothing I can cite";
 /** A child instruction that first reads the tracked fixture and then claims its exact cited line. */
 const READ_AND_CLAIM = `E2E-CHILD-READ ${FACT_FILE} E2E-CHILD-CLAIM ${TRACKED_CLAIM}`;
 /** A change the scripted child really writes or appends, with the content the result must exhibit. */
@@ -177,26 +178,37 @@ const changeResult = (id: string, path: string, contains: string, criterion: str
 });
 const CHEAP_RUN = startRun([
 	plan([{ name: "read", kind: "explore", results: [trackedAnswer("cheap-report")] }]),
-	{ task: ["storm-explorer"], as: "Cheap", say: READ_AND_CLAIM },
+	{ task: ["storm-explorer"], names: ["read"], say: READ_AND_CLAIM },
 ]);
 
 /**
  * Sends a message that starts a Storm run and returns the run's final record, once everything the run's end writes
- * is on disk and its final report, the last thing Storm does for a run, has come after the message that started it.
+ * is on disk (the index line comes last).
  */
 async function runOf(rpc: Rpc, files: StormFiles, message: string): Promise<RunRecord> {
 	const before = files.runIds();
-	const start = rpc.frames.length;
 	await rpc.prompt(message);
-	const run = await files.finishedRun(before);
-	const reported = (): true | undefined => {
-		// A final report can arrive before the last agent_end, and the compact record's text does not repeat the run
-		// id. Anchor to this prompt's start and look for the settled-run title, not at the last turn.
-		return closeoutOf(rpc.frames, run.runId, start) !== undefined ? true : undefined;
-	};
-	await until(reported, 60_000, `the report of ${run.runId}`);
-	return run;
+	return files.finishedRun(before);
 }
+
+/** Whether the host settled a turn after frame `from` (a hidden facts turn opens and settles like any other). */
+const settledSince = (rpc: Rpc, from: number): boolean =>
+	rpc.frames.slice(from).some(frame => frame.type === "session_settled" || (frame.type === "prompt_result" && frame.sessionSettled === true));
+
+/**
+ * Lets a wait's own facts turn, when the wait owes one, run and settle, and returns once the run is waiting again. A
+ * user message typed while that turn is open would be a steer inside it, not a prompt of its own.
+ */
+const restOfWait = async (rpc: Rpc, llm: LlmCursor, files: StormFiles, runId: string): Promise<void> => {
+	const mark = rpc.frames.length;
+	// A held session defers the facts turn by its hold window (5 s) before looking again; give it a few of those.
+	const due = await until(() => (factsOf(llm.all()).some(block => block.run === runId) ? true : undefined), 15_000, "the wait facts turn or its absence").catch(() => false);
+	if (due === true) {
+		await until(() => (settledSince(rpc, mark) ? true : undefined), 20_000, "the facts turn to settle").catch(() => false);
+		await Bun.sleep(500);
+	}
+	await waitingRun(files, runId, undefined, 30_000);
+};
 
 const text = (frame: Frame): string => JSON.stringify(frame);
 /** Async results delivered to the main session (a blocked spawn's reason arrives as one). */
@@ -435,10 +447,12 @@ async function main(): Promise<void> {
 		];
 		const request = `E2E-ROUTE ${JSON.stringify({ action: "run" })} E2E-STEPS ${JSON.stringify(steps)}`;
 		let frames: Frame[] = [];
+		let start = 0;
 		let dialogs = 0;
 		const fixture = await session(
 			cancelAll,
 			async (rpc, files) => {
+				start = rpc.frames.length;
 				const done = await runOf(rpc, files, `/storm ${request}`);
 				dialogs = rpc.dialogs.length;
 				frames = rpc.frames;
@@ -501,7 +515,19 @@ async function main(): Promise<void> {
 		check("the plan is in the record", run.plan?.lanes.length === 3 && run.plan.workers.implementer === 2, JSON.stringify(run.plan?.workers));
 		const summary = files.index().find(line => line.runId === run.runId);
 		check("the run summary index has its actual outcome", summary?.schema === "storm.run-summary/v1" && summary.endReason === run.endReason && summary.turns === 1, JSON.stringify(summary));
-		check("the run's report is in the transcript, off the model's context", reports(frames).some(report => report.includes(run.runId) && report.includes('"excludeFromContext":true')));
+		// The start and the end live on the status line; the conversation gets neither a start announcement nor a card.
+		check(
+			"no start announcement is posted",
+			reports(frames.slice(start)).every(report => !report.includes("실행을 시작합니다") && !report.includes("이번에 만들 결과")),
+			reports(frames.slice(start)).map(report => report.slice(0, 160)).join(" | "),
+		);
+		check("the run's end posts no closeout card", closeoutRecords(frames, start).length === 0, `${closeoutRecords(frames, start).length} closeout record(s)`);
+		const line = statusText(frames.slice(start));
+		check(
+			"the host draws the run's status line instead",
+			line !== undefined && (line.startsWith("storm ▶") || line.includes("직전 실행")),
+			line ?? "no status line",
+		);
 
 		const verdict = ledger.find(agent => agent.role === "reviewer")?.review;
 		check(
@@ -583,6 +609,18 @@ async function main(): Promise<void> {
 				const reviewer = run.agents?.find(agent => agent.role === "reviewer");
 				check("round 1's file change is counted", implementer?.changes === 1 && existsSync(changed), `changes=${implementer?.changes} file=${existsSync(changed)}`);
 				check("round 2's verdict passes", reviewer?.lastVerdict?.correct === true && (reviewer?.lastVerdict?.at ?? 0) > (implementer?.lastChangeAt ?? 0), JSON.stringify(reviewer?.lastVerdict));
+				const reviewRound = stormMessages.find(user => user.startsWith(roundTag)) ?? "";
+				check(
+					"the review round tells the director to send one reviewer task",
+					reviewRound.includes("Review is the next step") && reviewRound.includes("Send one task to `storm-reviewer`"),
+					reviewRound.slice(0, 600),
+				);
+				const reviewChild = children(llm.all()).find(kid => kid.lastUser.includes("[storm:review]"));
+				check(
+					"the review round attaches Storm's own tree review task to the reviewer call",
+					reviewChild !== undefined && reviewChild.lastUser.includes(`Review task from Storm for run ${run.runId}`) && reviewChild.lastUser.includes("Finish with the verdict payload."),
+					reviewChild?.lastUser.slice(0, 500) ?? "no review attachment",
+				);
 				check("the run ends verified after two rounds", run.status === "done" && run.endReason === "verified" && run.turns === 2, `${run.status} ${run.endReason} turns=${run.turns}`);
 				const lines = files.index().filter(line => line.runId === run.runId);
 				check(
@@ -605,7 +643,7 @@ async function main(): Promise<void> {
 				{ name: "impl", kind: "code", results: [changeResult("bash-change", TRACKED_FILE, "storm-child-bash", "the implementer appends its change to the tracked file")] },
 				{ name: "review", kind: "review" },
 			]),
-			{ task: ["storm-implementer"], as: "Bash", say: `E2E-CHILD-BASH ${TRACKED_FILE}` },
+			{ task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-BASH ${TRACKED_FILE}` },
 			{ task: ["storm-reviewer"], as: "Rev", say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
 		];
 		try {
@@ -640,7 +678,7 @@ async function main(): Promise<void> {
 	await suite.step("the quick role's changes need no review", async () => {
 		const changed = join(env.project, "e2e-quick.txt");
 		const llm = new LlmCursor(env);
-		const steps: Step[] = [plan([{ name: "impl", kind: "run", results: [changeResult("quick-change", "e2e-quick.txt", "storm child change", "the quick worker writes e2e-quick.txt")] }]), { task: ["storm-quick"], as: "Quick", say: "E2E-CHILD-WRITE e2e-quick.txt" }];
+		const steps: Step[] = [plan([{ name: "impl", kind: "run", results: [changeResult("quick-change", "e2e-quick.txt", "storm child change", "the quick worker writes e2e-quick.txt")] }]), { task: ["storm-quick"], names: ["impl"], say: "E2E-CHILD-WRITE e2e-quick.txt" }];
 		try {
 			await session(cancelAll, async (rpc, files) => {
 				const run = await runOf(rpc, files, startRun(steps));
@@ -667,7 +705,7 @@ async function main(): Promise<void> {
 				{ name: "impl", kind: "code", results: [changeResult("commit-change", COMMIT_FILE, "storm-child-bash", "the implementer commits its change to the tracked file")] },
 				{ name: "review", kind: "review" },
 			]),
-			{ task: ["storm-implementer"], as: "Commit", say: `E2E-CHILD-COMMIT ${COMMIT_FILE}` },
+			{ task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-COMMIT ${COMMIT_FILE}` },
 			{ task: ["storm-reviewer"], as: "Rev", say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
 		];
 		await session(cancelAll, async (rpc, files) => {
@@ -701,7 +739,7 @@ async function main(): Promise<void> {
 		});
 	});
 
-	await suite.step("a second outside change stops unverified instead of sending rounds forever", async () => {
+	await suite.step("re-reviewing an outside writer's tree waits instead of ending the run", async () => {
 		const reviewed = join(env.project, REVIEW_FILE);
 		const llm = new LlmCursor(env);
 		const change = `printf '%s\\n' storm-director-change >> ${REVIEW_FILE}`;
@@ -720,32 +758,32 @@ async function main(): Promise<void> {
 		];
 		try {
 			await session(cancelAll, async (rpc, files) => {
-				const run = await runOf(rpc, files, startRun(steps));
+				const before = files.runIds();
+				await rpc.prompt(startRun(steps));
+				const opened = await until(() => files.runs().find(run => !before.has(run.runId)), 30_000, "the run to open");
+				const run = await waitingRun(files, opened.runId, undefined, 180_000);
 				const stormMessages = [...new Set(mains(llm.all()).map(newestUser))].filter(user => user.startsWith("<storm-run"));
-				const round = (n: number) => stormMessages.filter(user => user.startsWith(`<storm-run id="${run.runId}" round="${n}">`)).length;
 				const reviewers = run.agents?.filter(agent => agent.role === "reviewer") ?? [];
-				check(
-					// Round 3 only re-reviews a tree the outside writer moved: quiet, so round 4 is the one more chance it gets.
-					"re-reviewing an outside writer's tree is a quiet round: one more round, then no fifth",
-					stormMessages.length === 4 && round(2) === 1 && round(3) === 1 && round(4) === 1 && round(5) === 0,
-					`storm=${stormMessages.map(user => user.slice(0, 50)).join(" | ")} agents=${JSON.stringify(run.agents?.map(agent => [agent.id, agent.lastActivityAt, agent.lastVerdict?.at]))}`,
-				);
-				check("both reviews pass", reviewers.length === 2 && reviewers.every(agent => agent.lastVerdict?.correct === true), JSON.stringify(reviewers.map(agent => agent.lastVerdict)));
+				// The run never ends on a quiet re-review: it ends its turns, then waits for the user.
+				check("a quiet re-review never ends the run: it stays open waiting", run.status === "running" && run.waiting !== undefined && run.endedAt === undefined, `${run.status}/${run.waiting?.cause ?? "?"} turns=${run.turns}`);
+				check("both scripted verdicts passed", reviewers.length === 2 && reviewers.every(agent => agent.lastVerdict?.correct === true), JSON.stringify(reviewers.map(agent => agent.lastVerdict)));
+				check("every Storm round is a visible user message in RPC", stormMessages.length === (run.turns ?? 0), `storm=${stormMessages.length} turns=${run.turns}`);
 				const content = readFileSync(reviewed, "utf8");
 				check(
 					"the changes after both verdicts are in the tree",
 					content.split("storm-child-bash").length - 1 === 1 && content.split("storm-director-change").length - 1 === 2,
 					`content=${JSON.stringify(content)}`,
 				);
-				check(
-					"the second verdict cannot verify a later change",
-					run.status === "stopped" && run.endReason === "no-progress" && run.turns === 4,
-					`${run.status} ${run.endReason} turns=${run.turns}`,
-				);
-				const lines = files.index().filter(line => line.runId === run.runId);
+				// The user's next message runs in the same run: a verdict on the current tree verifies it.
+				const ids = files.runIds();
+				await rpc.turn(`E2E-STEPS ${JSON.stringify([{ task: ["storm-reviewer"], say: "E2E-CHILD-VERDICT correct" }])}`, 120_000);
+				const ended = await endedRun(files, run.runId, 120_000);
+				check("the user's message finished the same run", ended.runId === run.runId && files.runIds().size === ids.size, `run=${ended.runId} runs=${files.runIds().size}/${ids.size}`);
+				check("a verdict on the current tree verified it", ended.status === "done" && ended.endReason === "verified", `${ended.status} ${ended.endReason} turns=${ended.turns}`);
+				const lines = files.index().filter(line => line.runId === ended.runId);
 				check(
 					"the index line agrees, once",
-					lines.length === 1 && lines[0]?.status === "stopped" && lines[0]?.endReason === "no-progress" && lines[0]?.turns === 4,
+					lines.length === 1 && lines[0]?.status === "done" && lines[0]?.endReason === "verified",
 					JSON.stringify(lines),
 				);
 				check("the run left no git index lock and git status works", gitUsable(), "index.lock or git status failed");
@@ -867,7 +905,7 @@ async function main(): Promise<void> {
 		}
 	});
 
-	await suite.step("a run that makes no progress is stopped", async () => {
+	await suite.step("a run with no progress waits for its review instead of ending", async () => {
 		const changed = join(env.project, "e2e-stalled.txt");
 		const llm = new LlmCursor(env);
 		const steps: Step[] = [
@@ -884,23 +922,35 @@ async function main(): Promise<void> {
 		});
 		try {
 			await session(cancelAll, async (rpc, files) => {
-				const run = await runOf(rpc, files, startRun(steps));
+				const before = files.runIds();
+				await rpc.prompt(startRun(steps));
+				const opened = await until(() => files.runs().find(run => !before.has(run.runId)), 30_000, "the run to open");
+				const run = await waitingRun(files, opened.runId, undefined, 120_000);
+				await restOfWait(rpc, llm, files, run.runId);
 				const users = [...new Set(mains(llm.all()).map(newestUser))];
 				const stormMessages = users.filter(user => user.startsWith("<storm-run"));
-				const round = (n: number) => users.filter(user => user.startsWith(`<storm-run id="${run.runId}" round="${n}">`)).length;
-				// One quiet round may be a slow repair and gets another round; the second quiet round in a row ends the run.
-				check(
-					"the first quiet round brings round 3, and no fourth round followed",
-					stormMessages.length === 3 && round(2) === 1 && round(3) === 1 && round(4) === 0,
-					`storm=${stormMessages.map(user => user.slice(0, 50)).join(" | ")}`,
-				);
 				const implementer = run.agents?.find(agent => agent.role === "implementer");
 				check("round 1's change is counted", implementer?.changes === 1 && existsSync(changed), `changes=${implementer?.changes} file=${existsSync(changed)}`);
-				check("the run stops with no progress after two quiet rounds", run.status === "stopped" && run.endReason === "no-progress" && run.turns === 3, `${run.status} ${run.endReason} turns=${run.turns}`);
-				const lines = files.index().filter(line => line.runId === run.runId);
+				check(
+					"a quiet review turn never ends the run: it stays open waiting for its review",
+					run.status === "running" && run.waiting?.cause === "stalled" && run.endedAt === undefined,
+					`${run.status}/${run.waiting?.cause ?? "?"} turns=${run.turns}`,
+				);
+				check("every Storm round is a visible user message in RPC", stormMessages.length === (run.turns ?? 0), `storm=${stormMessages.length} turns=${run.turns}`);
+				const statusFrom = rpc.frames.length;
+				await rpc.prompt("/storm status");
+				const status = stormRecords(rpc.frames, statusFrom).at(-1)?.text ?? "";
+				check("the status view shows the run waiting for the user", status.includes("지시 대기") && status.includes("대기 원인"), status.slice(0, 900));
+				// The user's next message runs in the same run: the verdict it asks for finishes it.
+				const ids = files.runIds();
+				await rpc.turn(`E2E-STEPS ${JSON.stringify([{ task: ["storm-reviewer"], say: "E2E-CHILD-VERDICT correct" }])}`, 120_000);
+				const ended = await endedRun(files, run.runId, 120_000);
+				check("the user's message finished the same run", ended.runId === run.runId && files.runIds().size === ids.size, `run=${ended.runId} runs=${files.runIds().size}/${ids.size}`);
+				check("the reviewer's verdict verified it", ended.status === "done" && ended.endReason === "verified", `${ended.status} ${ended.endReason} turns=${ended.turns}`);
+				const lines = files.index().filter(line => line.runId === ended.runId);
 				check(
 					"the index line agrees, once",
-					lines.length === 1 && lines[0]?.status === "stopped" && lines[0]?.endReason === "no-progress" && lines[0]?.turns === 3,
+					lines.length === 1 && lines[0]?.status === "done" && lines[0]?.endReason === "verified",
 					JSON.stringify(lines),
 				);
 			});
@@ -909,74 +959,211 @@ async function main(): Promise<void> {
 		}
 	});
 
+	await suite.step("a run that only planned waits and the user's next message finishes it", async () => {
+		await session(cancelAll, async (rpc, files) => {
+			const llm = new LlmCursor(env);
+			const before = files.runIds();
+			const from = rpc.frames.length;
+			await rpc.prompt(startRun([plan([{ name: "read", kind: "explore", results: [trackedAnswer("waited-report")] }])]));
+			const opened = await until(() => files.runs().find(run => !before.has(run.runId)), 30_000, "the planned run to open");
+			const run = await waitingRun(files, opened.runId, undefined, 60_000);
+			check(
+				"the plan-only turn leaves the run open in a wait",
+				run.runId === opened.runId && run.waiting !== undefined && run.endedAt === undefined,
+				`${run.status}/${run.waiting?.cause ?? "?"} plan=${JSON.stringify(run.plan?.lanes.map(lane => lane.name) ?? null)}`,
+			);
+			await Bun.sleep(1_200);
+			const round = [...new Set(mains(llm.all()).map(newestUser))].filter(user => user.startsWith(`<storm-run id="${run.runId}" round="2"`));
+			check("no round follows the plan-only turn", round.length === 0, JSON.stringify(round.map(user => user.slice(0, 60))));
+			const line = await until(
+				() => {
+					const value = statusText(rpc.frames);
+					return value?.includes("지시 대기") ? value : undefined;
+				},
+				10_000,
+				"the waiting status line",
+			).catch(() => undefined);
+			check("the status line says the run waits for the user", line?.includes("지시 대기") === true, line ?? "no status line");
+			check(
+				"the start and the wait post no start announcement",
+				reports(rpc.frames.slice(from)).every(text => !text.includes("실행을 시작합니다") && !text.includes("이번에 만들 결과")),
+				reports(rpc.frames.slice(from)).map(text => text.slice(0, 160)).join(" | "),
+			);
+			// The user's next message runs in the same run: its worker's answer verifies it.
+			const ids = files.runIds();
+			await rpc.turn(`E2E-STEPS ${JSON.stringify([{ task: ["storm-explorer"], names: ["read"], say: READ_AND_CLAIM }])}`, 120_000);
+			const ended = await endedRun(files, run.runId, 120_000);
+			check("the user's message finished the same run", ended.runId === run.runId && files.runIds().size === ids.size, `run=${ended.runId} runs=${files.runIds().size}/${ids.size}`);
+			check("the answer verified it", ended.status === "done" && ended.endReason === "verified", `${ended.status} ${ended.endReason} turns=${ended.turns}`);
+		});
+	});
+
+	await suite.step("a failed required check waits with one facts turn, and /storm stop closes the run", async () => {
+		try {
+			await session(cancelAll, async (rpc, files) => {
+				const dialogs = await editAndApprove(rpc, files, config => {
+					config.requiredChecks = [{ name: "e2e-failing-check", argv: [process.execPath, "-e", "process.exit(7)"] }];
+				});
+				check("the failing required check is approved for this session", dialogs.at(-1)?.answer === APPROVE, JSON.stringify(dialogs.at(-1)));
+				const changed = "e2e-checked.txt";
+				const llm = new LlmCursor(env);
+				const before = files.runIds();
+				await rpc.prompt(
+					startRun([
+						plan([{ name: "impl", kind: "code", results: [changeResult("checked-change", changed, "storm child change", `the implementer writes ${changed}`)] }]),
+						{ task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-WRITE ${changed}` },
+					]),
+				);
+				const opened = await until(() => files.runs().find(run => !before.has(run.runId)), 30_000, "the checked run to open");
+				const run = await waitingRun(files, opened.runId, undefined, 120_000);
+				await restOfWait(rpc, llm, files, run.runId);
+				check("the failed check leaves the run open and waiting", run.status === "running" && run.endedAt === undefined, `${run.status}/${run.waiting?.cause ?? "?"}`);
+				// The wait's fingerprint differs from the start's, so exactly one facts turn goes to the director.
+				const blocks = await until(
+					() => {
+						const found = factsOf(llm.all()).filter(block => block.run === run.runId);
+						return found.length > 0 ? found : undefined;
+					},
+					20_000,
+					"the wait facts turn",
+				);
+				check("the wait owes exactly one facts turn", blocks.length === 1 && blocks[0]?.mode === "wait", JSON.stringify(blocks));
+				check("the facts turn is not a displayed message frame", !rpc.frames.some(frame => customMessage(frame) === "storm-facts" && typeof frame.message === "object" && frame.message.display === true), "a displayed storm-facts frame was posted");
+				const director = mains(llm.all());
+				const factsAt = director.findIndex(entry => entry.lastUser.includes("<storm-facts"));
+				check(
+					"the facts turn's system prompt is the turn before it's",
+					factsAt > 0 && director[factsAt]?.systemSha256 === director[factsAt - 1]?.systemSha256,
+					`at=${factsAt} hashes=${director.map(entry => entry.systemSha256).slice(Math.max(0, factsAt - 2), factsAt + 1).join(",")}`,
+				);
+				// Two chats in the wait add no facts turn: the fingerprint does not change.
+				await rpc.turn("hello there");
+				await rpc.turn("just talking with you");
+				await Bun.sleep(1_000);
+				check("two chats in the wait repeat no facts turn", factsOf(llm.all()).filter(block => block.run === run.runId).length === 1, JSON.stringify(factsOf(llm.all())));
+				const still = files.run(run.runId);
+				check("the run stayed open in the same record", still?.status === "running" && still.waiting !== undefined && still.endedAt === undefined, `${still?.status}/${still?.waiting?.cause ?? "?"}`);
+				// /storm stop closes it and lets the next run open.
+				const fromStop = rpc.frames.length;
+				await rpc.prompt("/storm stop");
+				const ended = await endedRun(files, run.runId, 60_000);
+				check("the stop closes the waiting run as interrupted", ended.status === "stopped" && ended.endReason === "interrupted", `${ended.status}/${ended.endReason ?? "?"}`);
+				await suite.eventually(
+					"the stop tells the user in one line",
+					() => reports(rpc.frames.slice(fromStop)).some(text => text.includes("끝냈습니다")),
+					() => reports(rpc.frames.slice(fromStop)).map(text => text.slice(0, 160)).join(" | "),
+					10_000,
+				);
+				// The team that carries the failing check would refuse the next run's verification: a new session approves a
+				// clean recommended team once the profile's last-team cache is dropped, and the released lock lets it run.
+				rmSync(join(env.agentDir, "storm", "last-team"), { recursive: true, force: true });
+				const fresh = await session(cancelAll, (rpc2, files2) => runOf(rpc2, files2, CHEAP_RUN));
+				check("the lock is released and a new run opens", fresh.runId !== run.runId && fresh.status === "done" && fresh.endReason === "verified", `${fresh.runId} ${fresh.status}/${fresh.endReason ?? "?"}`);
+			});
+		} finally {
+			// A fresh session's recommendation carries this profile's last approved team, the failing check included:
+			// drop that cache so the suites after this one recommend the plain team again.
+			rmSync(join(env.agentDir, "storm", "last-team"), { recursive: true, force: true });
+			rmSync(join(env.project, "e2e-checked.txt"), { force: true });
+		}
+	});
+
+	await suite.step("an unrelated request defers the open result, and a new lane's round names only it", async () => {
+		const aside = "e2e-set-aside.txt";
+		const laneA: LaneSpec = { name: "a", kind: "explore", results: [trackedAnswer("aside-a")] };
+		const laneB: LaneSpec = { name: "b", kind: "explore", results: [trackedAnswer("aside-b")] };
+		try {
+			await session(cancelAll, async (rpc, files) => {
+				const llm = new LlmCursor(env);
+				const before = files.runIds();
+				await rpc.prompt(startRun([plan([laneA]), { task: ["storm-explorer"], names: ["a"], say: UNCITED }]));
+				const opened = await until(() => files.runs().find(run => !before.has(run.runId)), 30_000, "the run to open");
+				const run = await waitingRun(files, opened.runId, undefined, 120_000);
+				await restOfWait(rpc, llm, files, run.runId);
+				check(
+					"the uncited answer leaves the run waiting with an unmet result",
+					run.waiting !== undefined && run.results?.find(row => row.id === "aside-a")?.state === "unmet",
+					`${run.status}/${run.waiting?.cause ?? "?"} ${JSON.stringify(run.results?.map(row => [row.id, row.state]))}`,
+				);
+				const roundsBefore = [...new Set(mains(llm.all()).map(newestUser))].filter(user => user.startsWith("<storm-run"));
+				// An unrelated request: the director edits a file itself. The only open row is deferred, so no round runs.
+				await rpc.turn(`E2E-STEPS ${JSON.stringify([{ edit: aside }])}`, 120_000);
+				check("the unrelated edit is made directly", existsSync(join(env.project, aside)), `file=${existsSync(join(env.project, aside))}`);
+				await Bun.sleep(1_200);
+				const roundsAfter = [...new Set(mains(llm.all()).map(newestUser))].filter(user => user.startsWith("<storm-run"));
+				check("the deferred result keeps the edit from opening a round", roundsAfter.length === roundsBefore.length, `rounds ${roundsBefore.length} → ${roundsAfter.length}`);
+				// A new lane B: the round names B (the new work), and A only as deferred.
+				const ids = files.runIds();
+				await rpc.turn(
+					`E2E-STEPS ${JSON.stringify([
+						plan([laneA, laneB], { explorer: 1 }),
+						{ task: ["storm-explorer"], names: ["b"], say: UNCITED },
+					])}`,
+					120_000,
+				);
+				const roundText = await until(
+					() => [...new Set(mains(llm.all()).map(newestUser))].find(user => user.startsWith(`<storm-run id="${run.runId}" round="3">`)),
+					20_000,
+					"the round for the new lane",
+				).catch(() => "");
+				check("the new lane's round names it", roundText.includes("Open required result `aside-b`") && roundText.includes("lane `b`"), roundText.slice(0, 700));
+				check(
+					"the deferred result is named only as deferred",
+					!roundText.includes("Open required result `aside-a`") && roundText.includes("Set aside until the user asks: aside-a"),
+					roundText.slice(0, 900),
+				);
+				check("the request ran in the same run", files.runIds().size === ids.size && files.run(run.runId) !== undefined, `runs=${files.runIds().size}/${ids.size}`);
+			});
+		} finally {
+			rmSync(join(env.project, aside), { force: true });
+		}
+	});
+
 	await suite.step("a run that stopped is resumed", async () => {
 		const limited = join(env.project, "e2e-limited.txt");
-		// The director's typed brief: one numbered new-scope run and one user-owned step. The change is never reviewed,
-		// so the run ends at its round limit with a measurable open state: the whole card, never the one-line tier.
-		const limitBrief = {
-			result: "E2E-LIMIT-RESULT: the change was written but no reviewer judged it.",
-			verification: "E2E-LIMIT-EVIDENCE: only the child's own write was observed.",
-			remaining: "E2E-LIMIT-REMAINING: the change still needs a review.",
-			next: [runNext("E2E-LIMIT-NEXT review the limited change only", "E2E-LIMIT-WHY: the change is unreviewed"), userNext("E2E-LIMIT-USER decide whether the change should stay")],
-		};
+		// The change is never reviewed, so the run ends at its two-round limit with an open result: the record and
+		// the status view carry it, and a round-limit end owes one closeout facts turn.
 		const steps: Step[] = [
 			plan([{ name: "impl", kind: "code", results: [changeResult("limited-change", "e2e-limited.txt", "storm-child-bash", "the implementer appends its change to e2e-limited.txt")] }]),
 			{ task: ["storm-implementer"], as: "Impl", say: "E2E-CHILD-BASH e2e-limited.txt" },
-			{ storm: { action: "brief", brief: limitBrief } },
 		];
 		try {
 			// The old run stops at its own two-round limit, so its record keeps a limit for the resume to carry.
 			let origin: { id: string; dir: string } | undefined;
 			const old = await session(cancelAll, async (rpc, files) => {
 				origin = { id: rpc.sessionId, dir: rpc.sessionDir };
+				const llm = new LlmCursor(env);
 				const from = rpc.frames.length;
 				const run = await runOf(rpc, files, runRequest({ action: "run", rounds: 2 }, steps));
-				const card = closeoutOf(rpc.frames, run.runId, from);
-				const body = closeoutBody(card?.text ?? "");
-				const offers = offeredDirections(body);
+				const facts = await until(
+					() => {
+						const found = factsOf(llm.all()).filter(block => block.run === run.runId);
+						return found.length > 0 ? found : undefined;
+					},
+					15_000,
+					"the round-limit facts turn",
+				).catch(() => []);
 				check(
-					"the stopped run's closeout is a whole card whose plain text is the readable fallback",
-					card !== undefined && card.text.trimStart().startsWith(`### ${CLOSEOUT_HEADING}`) && card.details?.kind === "closeout" && card.details.runId === run.runId && body.length > 1,
-					JSON.stringify(card ?? null).slice(0, 800),
+					"a round-limit end owes exactly one closeout facts turn",
+					facts.length === 1 && facts[0]?.mode === "closeout",
+					JSON.stringify(facts),
 				);
-				const directorAt = card?.text.indexOf("E2E-LIMIT-RESULT") ?? -1;
-				check(
-					"the official state leads, the director's bounded text follows, and detail is one status pointer",
-					directorAt > 0 && !(body[0] ?? "").includes("E2E-LIMIT-RESULT") && card?.text.includes(CLOSEOUT_DETAIL) === true && card.text.includes("E2E-LIMIT-REMAINING"),
-					card?.text.slice(0, 900) ?? "no card",
-				);
-				check(
-					"verification prose, unfinished lanes and receipts moved off the card",
-					card !== undefined && !card.text.includes("E2E-LIMIT-EVIDENCE") && !card.text.includes("미완료 레인") && !card.text.includes("잡 영수증"),
-					card?.text.slice(0, 900) ?? "no card",
-				);
-				check(
-					"the closed-out run leaves exactly one settled-run message",
-					stormRecords(rpc.frames, from).filter(record => record.text.includes(CLOSEOUT_HEADING)).length === 1,
-					JSON.stringify(stormRecords(rpc.frames, from).map(record => record.text.slice(0, 80))),
-				);
-				check(
-					"only dispatchable actions are offered: the proposed run first, the user-owned step as prose",
-					offers.length >= 1 && offers.length <= 3 && offers[0]?.includes("E2E-LIMIT-NEXT") === true &&
-						!offers.some(offer => offer.includes("E2E-LIMIT-USER")) && card?.text.includes("E2E-LIMIT-USER") === true,
-					JSON.stringify(offers),
-				);
+				check("the end posts no closeout card in the conversation", closeoutRecords(rpc.frames, from).length === 0, `${closeoutRecords(rpc.frames, from).length} closeout record(s)`);
 				check("the record left the round-limit facts on disk", pendingLanesOf(run) !== undefined, JSON.stringify(run.closeoutFacts ?? null));
-				// Settling makes no model call of its own, and the status view is read from disk without one either.
+				// The status view is read without one model request.
 				const quiet = new LlmCursor(env);
-				await Bun.sleep(1_500);
 				const statusFrom = rpc.frames.length;
 				await rpc.prompt("/storm status");
 				const status = stormRecords(rpc.frames, statusFrom).at(-1)?.text ?? "";
 				check(
-					"the status view carries what left the card: the director's verification and the open result",
-					status.includes("E2E-LIMIT-EVIDENCE") && status.includes("limited-change"),
+					"the status view names the run, its end and the open result",
+					status.includes(run.runId) && status.includes("limited-change") && status.includes(endLabel("round-limit")),
 					status.slice(0, 1200),
 				);
-				check("neither settling nor the status view asked the model anything", quiet.all().length === 0, JSON.stringify(quiet.all().map(entry => [entry.who, entry.lastUser.slice(0, 80)])));
+				check("the status view asked the model nothing", quiet.all().length === 0, JSON.stringify(quiet.all().map(entry => [entry.who, entry.lastUser.slice(0, 80)])));
 				check(
-					"a fresh run carries no goal and draws no goal line on its card or in the status view",
-					run.goal === undefined && card !== undefined && !card.text.includes(GOAL_LABEL) && status !== "" && !status.includes(GOAL_LABEL),
+					"a fresh run carries no goal and draws no goal line in the status view",
+					run.goal === undefined && status !== "" && !status.includes(GOAL_LABEL),
 					`goal=${JSON.stringify(run.goal ?? null)} status=${status.slice(0, 600)}`,
 				);
 				return run;
@@ -990,14 +1177,24 @@ async function main(): Promise<void> {
 				`${old.status} ${old.endReason} limits=${JSON.stringify(old.limits)} maxRounds=${old.maxRounds}`,
 			);
 
-			/** The settled run's card and the user's status view read right after it, from this session's frames. */
-			const settledViews = async (rpc: Rpc, run: RunRecord, from: number): Promise<{ card: string; status: string }> => {
+			/** The user's status view right after a run settled. */
+			const settledViews = async (rpc: Rpc): Promise<{ status: string }> => {
 				const statusFrom = rpc.frames.length;
 				await rpc.prompt("/storm status");
-				// The card is posted right after the record settles, so a slow host can still be sending it when the record
-				// reads finished. The status prompt's own reply follows the card, so read the card only after that reply.
-				const card = closeoutOf(rpc.frames, run.runId, from)?.text ?? "";
-				return { card, status: stormRecords(rpc.frames, statusFrom).at(-1)?.text ?? "" };
+				return { status: stormRecords(rpc.frames, statusFrom).at(-1)?.text ?? "" };
+			};
+			/**
+			 * A resumed run carries the old round limit, so the review rounds it sends may end it at that limit. If it
+			 * instead comes to rest in a wait, the user's reviewer message finishes it; either way its final record
+			 * carries the goal totals the checks read.
+			 */
+			const settleResumed = async (rpc: Rpc, files: StormFiles, runId: string, llm: LlmCursor): Promise<RunRecord> => {
+				const ended = await endedRun(files, runId, 15_000).catch(() => undefined);
+				if (ended !== undefined) return ended;
+				await waitingRun(files, runId, undefined, 60_000);
+				await restOfWait(rpc, llm, files, runId);
+				await rpc.turn(`E2E-STEPS ${JSON.stringify([{ task: ["storm-reviewer"], say: "E2E-CHILD-VERDICT correct" }])}`, 120_000);
+				return endedRun(files, runId, 120_000);
 			};
 			const first = new LlmCursor(env);
 			const { run: resumed, views: resumedViews } = await session(cancelAll, async (rpc, files) => {
@@ -1009,11 +1206,11 @@ async function main(): Promise<void> {
 					`menu=${JSON.stringify(menu)} without=${JSON.stringify(hubWithoutResume)}`,
 				);
 				const before = files.runIds();
-				const from = rpc.frames.length;
 				rpc.answer = choose(LABEL.resume);
 				await rpc.prompt("/storm");
-				const run = await files.finishedRun(before, 150_000);
-				return { run, views: await settledViews(rpc, run, from) };
+				const started = await until(() => files.runs().find(run => !before.has(run.runId)), 90_000, "the resumed run to open");
+				const run = await settleResumed(rpc, files, started.runId, first);
+				return { run, views: await settledViews(rpc) };
 			}, { resume: stopped.id, sessionDir: stopped.dir, setup: "off" });
 			const handoff = mains(first.all()).map(newestUser).find(user => user.startsWith(`<storm-run id="${resumed.runId}"`)) ?? "";
 			check(
@@ -1034,18 +1231,20 @@ async function main(): Promise<void> {
 			check("the resume handoff tells the director what the goal used before", handoff.includes("Goal so far (earlier runs): 1 run,"), handoff.slice(0, 600));
 			const resumedGoal = goalText(summed([old, resumed]));
 			check(
-				"the resumed run's card and the status view show the goal totals, both runs counted",
-				resumedGoal !== undefined && resumedViews.card.includes(`${GOAL_LABEL}: ${resumedGoal}`) && resumedViews.status.includes(`- ${GOAL_LABEL}: ${resumedGoal}`),
-				`expected=${resumedGoal} card=${resumedViews.card.slice(0, 900)} status=${resumedViews.status.slice(0, 900)}`,
+				"the resumed run's status view shows the goal totals, both runs counted",
+				resumedGoal !== undefined && resumedViews.status.includes(`- ${GOAL_LABEL}: ${resumedGoal}`),
+				`expected=${resumedGoal} status=${resumedViews.status.slice(0, 900)}`,
 			);
 
 			const second = new LlmCursor(env);
 			const { run: again, views: againViews } = await session(cancelAll, async (rpc, files) => {
 				const dialogs = rpc.dialogs.length;
-				const from = rpc.frames.length;
-				const run = await runOf(rpc, files, route({ action: "resume" }, "continue the run that stopped"));
+				const before = files.runIds();
+				await rpc.prompt(route({ action: "resume" }, "continue the run that stopped"));
 				check("a classified resume opens no dialog", rpc.dialogs.length === dialogs, JSON.stringify(rpc.dialogs));
-				return { run, views: await settledViews(rpc, run, from) };
+				const started = await until(() => files.runs().find(run => !before.has(run.runId)), 90_000, "the classified resumed run to open");
+				const run = await settleResumed(rpc, files, started.runId, second);
+				return { run, views: await settledViews(rpc) };
 			}, { resume: stopped.id, sessionDir: stopped.dir, setup: "off" });
 			const nextHandoff = mains(second.all()).map(newestUser).find(user => user.startsWith(`<storm-run id="${again.runId}"`)) ?? "";
 			check(
@@ -1063,9 +1262,9 @@ async function main(): Promise<void> {
 			check("its handoff counts both earlier runs", nextHandoff.includes("Goal so far (earlier runs): 2 runs,"), nextHandoff.slice(0, 600));
 			const againGoal = goalText(summed([old, resumed, again]));
 			check(
-				"its card and the status view show all three runs' totals",
-				againGoal !== undefined && againViews.card.includes(`${GOAL_LABEL}: ${againGoal}`) && againViews.status.includes(`- ${GOAL_LABEL}: ${againGoal}`),
-				`expected=${againGoal} card=${againViews.card.slice(0, 900)} status=${againViews.status.slice(0, 900)}`,
+				"its status view shows all three runs' totals",
+				againGoal !== undefined && againViews.status.includes(`- ${GOAL_LABEL}: ${againGoal}`),
+				`expected=${againGoal} status=${againViews.status.slice(0, 900)}`,
 			);
 		} finally {
 			rmSync(limited, { force: true });
@@ -1122,7 +1321,7 @@ async function main(): Promise<void> {
 		const llm = new LlmCursor(env);
 		const request = startRun([
 			plan([{ name: "impl", kind: "code", results: [trackedAnswer("dead-report")] }]),
-			{ task: ["storm-implementer"], as: "Die", say: `E2E-CHILD-HOLD-ONCE E2E-DIE-MARK ${READ_AND_CLAIM}` },
+			{ task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-HOLD-ONCE E2E-DIE-MARK ${READ_AND_CLAIM}` },
 			{ awaitChild: true },
 		]);
 		const killed = new Rpc(env, cancelAll, { model: MAIN });
@@ -1160,7 +1359,7 @@ async function main(): Promise<void> {
 			let frames = await rpc.turn('E2E-TOOL {"action":"status"}');
 			const offered = mains(llm.all())[0]?.stormTool;
 			check("run tool offers integration actions but no team mutations",
-				same(offered?.actions, ["run", "plan", "execute", "brief", "status", "agents", "continue", "candidates", "integrate"]), JSON.stringify(offered?.actions));
+				same(offered?.actions, ["run", "plan", "execute", "status", "agents", "continue", "candidates", "integrate"]), JSON.stringify(offered?.actions));
 			check("its description stays within 900 chars", (offered?.descriptionChars ?? 0) > 0 && (offered?.descriptionChars ?? 0) <= 900, `chars=${offered?.descriptionChars}`);
 			check("status: ok", same(toolOutcomes(frames), [{ action: "status", outcome: "ok", isError: false }]), JSON.stringify(toolOutcomes(frames)));
 			frames = await rpc.turn('E2E-TOOL {"action":"agents"}');
@@ -1454,6 +1653,9 @@ async function main(): Promise<void> {
 						{ wait: true },
 						{ tasks: [{ name: "m-impl", agent: "storm-implementer", say: `E2E-CAP-MANAGED-LATE E2E-CHILD-WRITE ${implFile}` }] },
 						{ wait: true },
+						// The shared-tree change needs a verdict on the tree it left; one reviewer closes the run.
+						{ task: ["storm-reviewer"], say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
+						{ wait: true },
 					]),
 				);
 				const managedReasons = rpc.frames.slice(from).map(text).join("\n");
@@ -1537,12 +1739,15 @@ async function main(): Promise<void> {
 						{ tasks: [{ name: "barrier", agent: "storm-reviewer", say: "E2E-NATIVE6-BARRIER E2E-CHILD-VERDICT correct" }], awaitChildren: gates },
 						{ wait: true, releaseChildren: gates },
 						{ wait: true },
+						// The releases wrote the tree after the barrier's verdict: a verdict on the current tree settles it.
+						{ task: ["storm-reviewer"], say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
+						{ wait: true },
 					]),
 				);
 				const requests = llm.all();
 				const releaseAt = requests.findIndex(entry => entry.who === "main" && entry.decision.tool === "wait");
 				const held = gates.map(gate => requests.findIndex(entry => entry.who === "child" && entry.lastUser.includes(`E2E-CHILD-GATE ${gate} `)));
-				const routed = run.spawns.filter(spawn => spawn.lane !== "barrier" && spawn.outcome !== "blocked");
+				const routed = run.spawns.filter(spawn => spawn.role !== "reviewer" && spawn.outcome !== "blocked");
 				check(
 					"native six admits six genuinely independent lanes at once",
 					releaseAt >= 0 && held.every(index => index >= 0 && index < releaseAt) && routed.length === 6 && routed.filter(spawn => spawn.role === "implementer").length === 4 && routed.filter(spawn => spawn.role === "explorer").length === 2,
@@ -1573,9 +1778,8 @@ async function main(): Promise<void> {
 		const directed = join(env.project, "director-check.txt");
 		const llm = new LlmCursor(env);
 		await session(cancelAll, async (rpc, files) => {
-			const run = await runOf(
-				rpc,
-				files,
+			const before = files.runIds();
+			await rpc.prompt(
 				startRun([
 					plan([{ name: "scope", kind: "explore", results: [{ id: "scope-small", kind: "answer", criterion: "report notes/small.txt line 5 from source", path: "notes/small.txt", contains: "E2E-SMALL-5" }] }]),
 					{ task: ["storm-explorer"], names: ["scope"], say: "E2E-CHILD-READ notes/big.ts,notes/big.txt,notes/small.txt E2E-CHILD-CLAIM E2E-SMALL-5 is line 5 of notes/small.txt (notes/small.txt:5)" },
@@ -1590,8 +1794,14 @@ async function main(): Promise<void> {
 					{ read: "notes/other.txt" },
 					{ followUp: "agent://@scope" },
 					{ followUp: "agent://@scope" },
+					// The director's own write needs a review bound to the tree it left; one reviewer closes the run.
+					{ task: ["storm-reviewer"], as: "Review", say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
 				]),
 			);
+			// The explorer's answer needs the scoped receipt a tree verdict cannot give, so the run comes to rest; its
+			// record still holds every read, edit and follow-up this step asserts.
+			const opened = await until(() => files.runs().find(run => !before.has(run.runId)), 30_000, "the director run to open");
+			const run = await waitingRun(files, opened.runId, undefined, 120_000);
 			const results = mains(llm.all()).map(entry => entry.lastTool);
 			const answerTo = (index: number) => results[index + 1] ?? "";
 			const director = mains(llm.all());
@@ -1610,13 +1820,15 @@ async function main(): Promise<void> {
 				reads?.director === 6 && (reads.blocked ?? 0) === 0 && reads.directorChars > 0 && reads.duplicateChars > 0 && reads.duplicateChars < reads.directorChars,
 				JSON.stringify(reads),
 			);
-			check("the index carries the same numbers", same(files.index().find(line => line.runId === run.runId)?.reads, reads), JSON.stringify(files.index().find(line => line.runId === run.runId)?.reads));
-
 			const readerKey = laneSpawnKey(run, "scope");
 			const writes = rpc.frames.filter(frame => frame.type === "tool_execution_start" && frame.toolName === "write" && frame.args?.path === `agent://${readerKey ?? "scope"}`);
 			const ok = writes.filter(start => rpc.frames.some(end => end.type === "tool_execution_end" && end.toolCallId === start.toolCallId && end.isError !== true)).length;
 			const reader = run.agents?.find(agent => agent.id === readerKey);
 			check("follow-ups counted equal the writes delivered", ok === 2 && reader?.followUps === ok && (run.blockedFollowUps ?? 0) === 0, `delivered=${ok} followUps=${reader?.followUps}`);
+			// The index line is a run-end artifact: it carries the live record's reads once the user stops the run.
+			await rpc.prompt("/storm stop");
+			const ended = await endedRun(files, run.runId, 60_000);
+			check("the index carries the same numbers", same(files.index().find(line => line.runId === ended.runId)?.reads, reads), JSON.stringify(files.index().find(line => line.runId === ended.runId)?.reads));
 		});
 		rmSync(notes, { recursive: true, force: true });
 	});
