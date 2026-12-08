@@ -249,6 +249,9 @@ describe("readers, writers and path claims", () => {
 		});
 		expect(reason).toContain("읽기 실행");
 		expect(reason).toContain("run-read");
+		// A wait can hold the claim for a long time: the refusal says how the other session ends it.
+		expect(reason).toContain("그 세션의 실행이 지시를 기다리는 중일 수 있습니다");
+		expect(reason).toContain("/storm stop");
 		await reader.release();
 
 		const writer = await acquired({
@@ -273,6 +276,8 @@ describe("readers, writers and path claims", () => {
 		});
 		const readerReason = await refused({ sessionDir: sessionDir("two"), sessionId: "two", runId: "run-read" });
 		expect(readerReason).toContain("run-write");
+		expect(readerReason).toContain("그 세션의 실행이 지시를 기다리는 중일 수 있습니다");
+		expect(readerReason).toContain("/storm stop");
 		const writerReason = await refused({
 			sessionDir: sessionDir("three"),
 			sessionId: "three",

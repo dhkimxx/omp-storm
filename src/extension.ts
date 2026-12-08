@@ -1775,6 +1775,10 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	const runs = new RunController({
 		pi,
 		integration: boundIntegrationRuntime,
+		// Esc revokes what the interrupted turn only placed: the extension frees each call's slot and spawn handles.
+		onRevoked: (runId, revoked) => {
+			for (const callId of revoked.callIds) releaseFailedCall(runId, callId, revoked.handles);
+		},
 		authorizeWorkerTurn: (attempt, rawTurn) => {
 			const turn = parseWorkerTurnScope(rawTurn);
 			if (!managedPool || turn === undefined) return false;

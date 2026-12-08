@@ -848,6 +848,41 @@ test("a failed follow-up or task call releases only its own reservation by call 
 	expect(auto.assign({ agent: "storm-explorer", name: "R0", task: "Read" }, reads, team, { callId: "t2" }).ok).toBe(true);
 });
 
+test("an interrupt revokes unstarted placements and follow-up approvals, names their calls, and keeps a started worker's place", () => {
+	const shared = plan(
+		{ name: "A0", kind: "code", role: "implementer", files: ["a.txt"] },
+		{ name: "B0", kind: "code", role: "implementer", files: ["b.txt"] },
+	);
+	const work = new RunLanes("run-esc");
+	const placedA = work.place({ agent: "storm-implementer", name: "A0", task: "Write" }, shared, team, { callId: "call-a" });
+	const placedB = work.place({ agent: "storm-implementer", name: "B0", task: "Write" }, shared, team, { callId: "call-b" });
+	if (!placedA.ok || !placedB.ok) throw new Error("placement failed");
+	const a = String(placedA.input.name);
+	const b = String(placedB.input.name);
+	// B0 started: its write reservation and place are the worker's, not the interrupted turn's.
+	work.admit({ spawnKey: b, agent: "storm-implementer", outcome: "routed" }, { plan: shared, config: team });
+	const running = [agentEntry({ id: b, state: "running" })];
+	// A settled explorer gets a read-only follow-up approval: it holds no write, only the native place it took.
+	const idle = [...running, agentEntry({ id: "R9", state: "idle" })];
+	const follow = work.checkFollowUp({
+		agentId: "R9", agent: "storm-explorer", role: "explorer", isolated: false,
+		agents: idle, callId: "call-r", runId: "run-esc", maxConcurrency: 4,
+	});
+	expect(follow.ok).toBe(true);
+	if (!follow.ok) return;
+	const revoked = work.revokePending(new Set([b]));
+	expect(new Set(revoked.callIds)).toEqual(new Set(["call-a", "call-r"]));
+	expect(revoked.handles).toEqual([a]);
+	// The placement is gone, its call is named for the extension's slot release, and its late hook can be told why.
+	expect(work.placementAgent(a)).toBeUndefined();
+	expect(work.wasRevoked(a)).toBe(true);
+	expect(work.followUpHeld(follow.token)).toBe(false);
+	// What already started survives the interrupt.
+	expect(work.wasRevoked(b)).toBe(false);
+	expect(work.isAdmitted(b)).toBe(true);
+	expect(work.laneBusy("B0")).toBe(true);
+});
+
 test("a progress-only note proven read-only meets no write-order gate and reserves nothing; a work message to the same writer keeps its gate", () => {
 	const bash: LanePolicy = { kind: "unknown", reason: "임의 실행 도구" };
 	const shared = plan(

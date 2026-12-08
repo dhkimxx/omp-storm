@@ -22,6 +22,7 @@ import { fenceAfterDiscard, noteRunSpawn, noteRunUserWait, noteWorkerEnd, runSpa
 import { activeMs } from "../src/runtime/goal.ts";
 import { processKey, readTrustedRuns, recordTrustedRun } from "../src/runtime/janitor.ts";
 import { activeLedgerRun, getLedgerRun, recordCost, resetLedger } from "../src/runtime/ledger.ts";
+import type { AcquireRunLeaseInput, AcquireRunLeaseResult, LeaseRecord, RunLease } from "../src/runtime/lease.ts";
 import { HOLD_MS, ROUND_DELAY_MS, treeFingerprint } from "../src/runtime/rounds.ts";
 import { DEFAULT_TIMINGS } from "../src/runtime/timings.ts";
 import { lastRun, readRun, runIds, runsDir, writeRun } from "../src/runtime/run.ts";
@@ -207,6 +208,8 @@ describe("live status line", () => {
 		const h = session({ live: (_ctx, run) => calls.push(run) });
 		const runId = await h.start();
 		h.controller.onAgentStart();
+		// `/storm stop` during a turn decides the end and aborts it; that turn's end closes the run and reports it once.
+		expect(await h.controller.stopByUser(h.ctx)).toEqual({ kind: "stopped", runId });
 		await h.controller.onAgentEnd({ messages: [{ role: "assistant", stopReason: "aborted" }] }, h.ctx);
 		expect(calls.filter(run => run === undefined)).toHaveLength(1);
 		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "interrupted" });
@@ -1305,6 +1308,43 @@ describe("lease, drain and required checks", () => {
 		...SESSION_TEAM,
 		requiredChecks: [{ name: "unit", argv: ["/bin/sh", "-c", "echo x >> check-count"] }],
 	});
+	/** A read lease whose write upgrade is refused, as another session's run holding the target would refuse it. */
+	const lockedLease = (input: AcquireRunLeaseInput): AcquireRunLeaseResult => {
+		const owner = { token: "owner", pid: 1, host: "test", processStart: 1 };
+		const record: LeaseRecord = {
+			schema: "storm.lease/v2", kind: "read", key: input.root, root: input.root, runId: input.runId,
+			sessionId: input.sessionId, sessionDir: input.sessionDir, owner, acquiredAt: new Date(0).toISOString(), acquiredAtMs: 0,
+		};
+		return {
+			ok: true,
+			lease: {
+				runId: input.runId, sessionId: input.sessionId, sessionDir: input.sessionDir, root: input.root,
+				mode: "read", paths: undefined, epoch: 0, owner, record, path: "read.lock", sessionPath: "session.lock",
+				snapshot: () => ({ ...input, mode: "read" as const, paths: undefined, epoch: 0 }),
+				assertCurrent: () => undefined,
+				upgrade: async () => ({ ok: false as const, reason: "다른 Storm 실행이 이 작업 트리를 쓰고 있습니다." }),
+				setWritePaths: async () => ({ ok: false as const, reason: "읽기 잠금은 경로를 바꾸지 않습니다." }),
+				release: async () => undefined,
+			} as unknown as RunLease,
+		};
+	};
+
+	test("a required check that cannot take the write claim waits for the lease instead of ending or skipping", async () => {
+		const agents = [writer(), verdict(T0 + 1, true, "d1:f0")];
+		let tree = treeOf("d0", "f0");
+		const h = session({ config: checkTeam(), agents, tree: () => treeAt(tree), lease: async input => lockedLease(input) });
+		await h.start();
+		tree = treeOf("d1", "f0");
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.controller.waiting()?.cause === "lease");
+		expect(h.controller.directing()).toBe(true);
+		expect(h.controller.active()).toMatchObject({ status: "running", waiting: { cause: "lease" } });
+		// The tree was not marked skipped: a later look asks the checks again, and no check ran.
+		expect(existsSync(path.join(root, "check-count"))).toBe(false);
+		expect(h.notices.filter(n => n.level === "warning")).toHaveLength(0);
+		await h.controller.finish("interrupted");
+	});
 
 	test("a start takes the lease after compaction and releases it only at finalization", async () => {
 		const h = session({ usage: usage(200_000, 50) });
@@ -1730,13 +1770,33 @@ describe("round loop", () => {
 		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "time-limit", turns: 1 });
 	});
 
-	test("an aborted turn with unverified changes ends interrupted and sends nothing", async () => {
+	test("an aborted turn with unverified changes waits for the user instead of ending", async () => {
 		const h = session({ agents: [writer()] });
-		const runId = await h.start();
+		await h.start();
 		h.controller.onAgentStart();
 		await h.controller.onAgentEnd({ messages: [{ role: "assistant", stopReason: "aborted" }] }, h.ctx);
+		// Esc interrupts the turn, not the run: nothing is sent and nothing looks again until the user speaks.
 		expect(h.sent).toHaveLength(1);
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "interrupted", turns: 1 });
+		expect(h.timers.pending()).toBe(0);
+		expect(h.controller.directing()).toBe(true);
+		expect(h.controller.active()).toMatchObject({ status: "running", turns: 1, waiting: { cause: "interrupt" } });
+		await h.controller.finish("interrupted");
+	});
+
+	test("Esc on the first turn still leaves a baseline: a later changed turn is judged, not thrown away", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		await h.start();
+		h.controller.onAgentStart();
+		await h.controller.onAgentEnd({ messages: [{ role: "assistant", stopReason: "aborted" }] }, h.ctx);
+		expect(h.controller.active()).toMatchObject({ status: "running", waiting: { cause: "interrupt" } });
+		// The interrupted turn made the change; the wait still holds the baseline the run started from.
+		agents.push(writer());
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		expect(h.sent[1]?.split("\n")[0]).toContain('round="2"');
+		await h.controller.finish("interrupted");
 	});
 
 	test("a held session waits: the delay look arms HOLD_MS until the draft is gone, and a turn clears the wait", async () => {
@@ -1813,20 +1873,28 @@ describe("round loop", () => {
 		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "done", endReason: "verified", turns: 1 });
 	});
 
-	test("a round message that cannot be sent ends the run no-progress with a warning", async () => {
+	test("a round message that cannot be sent waits for send-failed without a warning, and the next look re-sends it", async () => {
+		let failures = 1;
 		const h = session({
 			agents: [writer()],
 			send: async text => {
-				if (text.includes('round="2"')) throw new Error("session closed");
+				if (text.includes('round="2"') && failures-- > 0) throw new Error("session closed");
 			},
 		});
 		const runId = await h.start();
 		await h.turn();
 		// The agent_end handler has returned; the rejection arrives from the send the timer started.
 		h.timers.fire();
-		await until(async () => (await readRun(h.sessionDir, runId))?.endReason === "no-progress");
-		expect(h.notices.filter(n => n.level === "warning")).toHaveLength(1);
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "no-progress", turns: 1 });
+		await until(() => h.controller.waiting()?.cause === "send-failed");
+		expect(h.notices.filter(n => n.level === "warning")).toHaveLength(0);
+		expect(h.controller.active()).toMatchObject({ status: "running", turns: 1, waiting: { cause: "send-failed" } });
+		// The baseline went back with the unsent message: the same round is sent again when a worker's end wakes the wait.
+		noteWorkerEnd(runId);
+		await until(() => h.timers.pending() > 0);
+		h.timers.fire();
+		await until(() => h.sent.length === 3);
+		expect(h.sent[2]?.split("\n")[0]).toBe(`<storm-run id="${runId}" round="2">`);
+		await h.controller.finish("interrupted");
 	});
 
 	test("a round send that rejects after the run ended leaves the record alone", async () => {
@@ -1844,10 +1912,12 @@ describe("round loop", () => {
 		await h.controller.finish("shutdown");
 		const ended = await readRun(h.sessionDir, runId);
 		const summaries = h.summaries();
-		const warnings = h.notices.filter(n => n.level === "warning").length;
+		const notices = h.notices.length;
 
 		send.reject(new Error("session closed"));
-		await until(() => h.notices.filter(n => n.level === "warning").length === warnings + 1);
+		await until(() => true);
+		// No wait is entered for a run that is gone, and nothing new is reported or recorded.
+		expect(h.notices).toHaveLength(notices);
 		expect(h.summaries()).toBe(summaries);
 		expect(await readRun(h.sessionDir, runId)).toEqual(ended);
 	});
@@ -2729,18 +2799,19 @@ describe("changes seen through the work tree", () => {
 });
 
 describe("interrupted waits", () => {
-	test("Esc during an async wait ends the run interrupted and sends nothing", async () => {
+	test("Esc during an async wait enters an interrupt wait and sends nothing", async () => {
 		const h = session({ agents: [writer()] });
-		const runId = await h.start();
+		await h.start();
 		h.controller.onAgentStart();
 		// omp pauses the run on the subagents; only their work can resume it.
 		await h.controller.onAgentEnd({ willContinue: true, awaitingAsyncWork: true }, h.ctx);
 		expect(h.controller.directing()).toBe(true);
-		// Esc ends the paused run: no new turn and no assistant message marked aborted names it.
+		// Esc ends the paused turn, not the run: no new turn, no assistant message marked aborted, no recheck.
 		await h.controller.onAgentEnd({}, h.ctx);
 		expect(h.sent).toHaveLength(1);
 		expect(h.timers.pending()).toBe(0);
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "interrupted", turns: 1 });
+		expect(h.controller.active()).toMatchObject({ status: "running", turns: 1, waiting: { cause: "interrupt" } });
+		await h.controller.finish("interrupted");
 	});
 
 	test("an async wait that resumes with a new turn decides as usual", async () => {
@@ -2755,7 +2826,7 @@ describe("interrupted waits", () => {
 		expect(h.controller.directing()).toBe(true);
 	});
 
-	test("a prompt omp dropped because the user interrupted its setup ends interrupted, not no-progress", async () => {
+	test("a prompt omp dropped because the user interrupted its setup enters an interrupt wait, not no-progress", async () => {
 		const h = session({
 			agents: [writer()],
 			send: async text => {
@@ -2765,12 +2836,107 @@ describe("interrupted waits", () => {
 				throw error;
 			},
 		});
-		const runId = await h.start();
+		await h.start();
 		await h.turn();
 		h.timers.fire();
-		await until(async () => (await readRun(h.sessionDir, runId))?.endReason === "interrupted");
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "interrupted", turns: 1 });
+		await until(() => h.controller.waiting()?.cause === "interrupt");
+		expect(h.controller.active()).toMatchObject({ status: "running", turns: 1, waiting: { cause: "interrupt" } });
 		expect(h.notices.filter(n => n.level === "warning")).toHaveLength(0);
+		await h.controller.finish("interrupted");
+	});
+});
+
+describe("Esc and the placements it revokes", () => {
+	test("Esc revokes the batch placements and follow-up approvals the turn only made", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		const runId = await h.start();
+		const lanes = h.controller.runLanes();
+		if (lanes === undefined) throw new Error("the run has no lane table");
+		const probe = planFor([
+			{ name: "probe", kind: "code", role: "implementer", files: ["p.ts"], goal: "Write p.ts" },
+			{ name: "read", kind: "explore", role: "explorer", goal: "Read" },
+		], { implementer: 1, explorer: 1 });
+		const placed = lanes.place({ agent: "storm-implementer", name: "probe", task: "Write" }, probe, h.config, { callId: "call-place", agents });
+		if (!placed.ok) throw new Error(placed.reason);
+		const handle = String(placed.input.name);
+		const idle = [agentEntry({ id: "R0", state: "idle" })];
+		const follow = lanes.checkFollowUp({
+			agentId: "R0", agent: "storm-explorer", role: "explorer", lane: probe.lanes[1]!, isolated: false,
+			agents: idle, callId: "call-follow", runId,
+		});
+		if (!follow.ok) throw new Error(follow.reason);
+		h.controller.onAgentStart();
+		await h.controller.onAgentEnd({ messages: [{ role: "assistant", stopReason: "aborted" }] }, h.ctx);
+		expect(h.controller.waiting()?.cause).toBe("interrupt");
+		// Nothing the interrupted turn only placed survives it, and a late hook for its key is refused for that reason.
+		expect(lanes.placementAgent(handle)).toBeUndefined();
+		expect(lanes.wasRevoked(handle)).toBe(true);
+		expect(lanes.followUpHeld(follow.token)).toBe(false);
+		expect(lanes.laneBusy("probe")).toBe(false);
+		await h.controller.finish("interrupted");
+	});
+});
+
+describe("stopByUser", () => {
+	test("it ends a waiting run at once", async () => {
+		const h = session();
+		const result = await h.controller.startWithPlan(h.ctx, ask("probe"), planFor([
+			{ name: "probe", kind: "code", role: "implementer", files: ["p.ts"], goal: "Write p.ts" },
+		], { implementer: 1 }));
+		if (!result.ok) throw new Error(result.reason);
+		await h.controller.onAgentEnd({}, h.ctx);
+		await until(() => h.controller.waiting() !== undefined);
+		expect(await h.controller.stopByUser(h.ctx)).toEqual({ kind: "stopped", runId: result.runId });
+		expect(await readRun(h.sessionDir, result.runId)).toMatchObject({ status: "stopped", endReason: "interrupted" });
+		expect((await readRun(h.sessionDir, result.runId))?.waiting).toBeUndefined();
+	});
+
+	test("during a turn it decides the end and aborts that turn", async () => {
+		const h = session();
+		const runId = await h.start();
+		h.controller.onAgentStart();
+		expect(await h.controller.stopByUser(h.ctx)).toEqual({ kind: "stopped", runId });
+		expect(h.aborts()).toBe(1);
+		expect(h.controller.ending()).toBe(true);
+		await h.controller.onAgentEnd({}, h.ctx);
+		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "interrupted" });
+	});
+
+	test("with owned work running it drains and says how many workers stop first", async () => {
+		const agents = [agentEntry({ id: "Impl", role: "implementer", state: "running" })];
+		const h = session({ agents });
+		const runId = await h.start();
+		expect(await h.controller.stopByUser(h.ctx)).toEqual({ kind: "draining", runId, workers: 1 });
+		expect(getLedgerRun(runId)?.closing).toBe(true);
+		agents[0]!.state = "idle";
+		h.timers.fire();
+		await until(async () => (await readRun(h.sessionDir, runId))?.status === "stopped");
+	});
+
+	test("a queued run is cancelled before it opens", async () => {
+		const h = session();
+		const queued = h.controller.request(ask("queued"));
+		if (!queued.ok) throw new Error(queued.reason);
+		expect(await h.controller.stopByUser(h.ctx)).toEqual({ kind: "cancelled-pending", runId: queued.runId });
+		await h.controller.onAgentEnd({}, h.ctx);
+		expect(activeLedgerRun(h.sessionDir)).toBeUndefined();
+		expect(h.sent).toEqual([]);
+	});
+
+	test("a start still in flight is cancelled", async () => {
+		const gate = Promise.withResolvers<AcquireRunLeaseResult>();
+		const h = session({ lease: () => gate.promise });
+		const starting = h.controller.start(h.ctx, ask("task"));
+		expect(await h.controller.stopByUser(h.ctx)).toEqual({ kind: "cancelled-start" });
+		gate.resolve({ ok: false, reason: "cancelled" });
+		expect((await starting).ok).toBe(false);
+		expect(activeLedgerRun(h.sessionDir)).toBeUndefined();
+	});
+
+	test("it reports none when nothing can be stopped", async () => {
+		const h = session();
+		expect(await h.controller.stopByUser(h.ctx)).toEqual({ kind: "none" });
 	});
 });
 
@@ -2794,7 +2960,7 @@ describe("run failures behind a timer", () => {
 		expect(h.controller.directing()).toBe(false);
 	});
 
-	test("a rejected round send whose stop fails reports both the warning and the error", async () => {
+	test("a rejected round send with unwritable records still waits quietly instead of throwing", async () => {
 		const h = session({
 			agents: [writer()],
 			send: async text => {
@@ -2805,8 +2971,10 @@ describe("run failures behind a timer", () => {
 		await h.turn();
 		await breakRecords(h);
 		h.timers.fire();
-		await until(() => h.notices.some(n => n.level === "error"));
-		expect(h.notices.filter(n => n.level === "warning")).toHaveLength(1);
+		await until(() => h.controller.waiting()?.cause === "send-failed");
+		// The rejection was handled and the run still waits: no stop is attempted, so no error is reported.
+		expect(h.notices.filter(n => n.level === "error")).toHaveLength(0);
+		expect(h.notices.filter(n => n.level === "warning")).toHaveLength(0);
 	});
 });
 
