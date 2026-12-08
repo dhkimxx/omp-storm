@@ -256,7 +256,7 @@ async function main(): Promise<void> {
 			check("the director's next request carries the one line about the approval", approvedLine !== undefined);
 			const resent = await until(() => llm.of("child").find(entry => entry.users.some(text => text.includes("RESENT-DONE"))), 120_000, "the re-sent work to reach a new worker").catch(() => undefined);
 			check("the re-sent work runs on the newly approved model", resent !== undefined && (resent.model === outside || outside.endsWith(`/${resent.model}`)), JSON.stringify(resent ? { model: resent.model, effort: resent.effort } : "no request"));
-			const run = await files.finishedRun(before, 180_000);
+			const run = await settledRun(tui, files, before);
 			check("the ledger counts exactly the two admitted hub prompts, not the model-stopped prompt", agentOf(run, fixId)?.userTurns === 2, JSON.stringify(agentOf(run, fixId)));
 			check("the stop is recorded as a model outside the approval", run.spawns.some(spawn => spawn.spawnKey === fixId && spawn.ran?.verdict === "mismatch" && spawn.ran.model === outside), JSON.stringify(run.spawns.map(spawn => spawn.ran)));
 		} finally {

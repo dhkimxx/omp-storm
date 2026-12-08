@@ -22,7 +22,7 @@ import { RETAINED_ONLY_VERDICT } from "../../src/runtime/closeout.ts";
 import { RETAINED_ACCEPTED, RETAINED_LABEL } from "../../src/view/results.ts";
 import { CHECKOUT_PLAN_NOTE, ISOLATED_INTEGRATED_WARNING } from "../../src/plan/validate.ts";
 import type { RunRecord } from "../../src/types.ts";
-import { customMessage, endedRun, LlmCursor, prepare, type Rpc, startFakeLlm, type StormFiles, stormRecords, Suite, type Frame, type Step, until, waitingRun } from "./harness.ts";
+import { customMessage, endedRun, LlmCursor, prepare, type Rpc, startFakeLlm, type StormFiles, stormRecords, Suite, type Frame, type Step, until } from "./harness.ts";
 import { installProfile, Sessions } from "./phase1-kit.ts";
 
 const env = prepare("storm-e2e-implementer-team", 18909);
@@ -171,10 +171,9 @@ async function main(): Promise<void> {
 				{ wait: true },
 			];
 			await rpc.turn(`E2E-STEPS ${JSON.stringify(steps)}`, 240_000);
-			// The unmet rows keep the run open: it waits for the user instead of ending on the quiet turn.
-			const opened = await until(() => files.runs().find(candidate => !before.has(candidate.runId)), 60_000, "the run to open");
-			await waitingRun(files, opened.runId, undefined, 240_000);
-			const run = await closedRun(rpc, files, before, 120_000);
+			// Kept results end the run verified; a host that cannot keep them leaves unmet rows and the run waits instead,
+			// which `closedRun` ends with /storm stop.
+			const run = await closedRun(rpc, files, before, 240_000);
 			const frames = rpc.frames;
 			const routed = run.spawns.filter(spawn => spawn.outcome !== "blocked");
 			const cwds = names.map(name => readMarker(dir, `cwd-${name}`));
