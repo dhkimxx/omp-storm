@@ -25,9 +25,9 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { RunResult } from "../../src/types.ts";
+import type { RunRecord, RunResult } from "../../src/types.ts";
 import { contractPlan, requiredResult } from "./contract-fixture.ts";
-import { cancelAll, LlmCursor, prepare, startFakeLlm, type Step, stormRecords, Suite } from "./harness.ts";
+import { cancelAll, endedRun, LlmCursor, prepare, type Rpc, startFakeLlm, type StormFiles, type Step, stormRecords, Suite, until } from "./harness.ts";
 import { installProfile, runRequest, Sessions } from "./phase1-kit.ts";
 import { FACT_CLAIM, FACT_FILE, FACT_LINE, seedFact } from "./typed-fixture.ts";
 
@@ -45,6 +45,28 @@ const PING = "please-look-again";
 const row = (rows: readonly RunResult[] | undefined, id: string): RunResult | undefined => (rows ?? []).find(candidate => candidate.id === id);
 const lookResult = requiredResult("look-answer", "answer", `report what ${FACT_FILE} line 1 says, from source`, { path: FACT_FILE, contains: FACT_LINE });
 const lookTaskFor = (lane: string) => ({ name: lane, agent: "storm-explorer", task: "Report from source", say: `E2E-CHILD-READ ${FACT_FILE} E2E-CHILD-CLAIM ${FACT_CLAIM}\nE2E-WAKE-CLAIM ${WOKEN}` });
+
+/**
+ * The final record of the run this prompt opened: a run that ends on its own gives its end; one the lifecycle now
+ * leaves waiting for the user is closed with `/storm stop`, the only way a scenario ends it. A wait that would have
+ * continued is past a round delay first, so the stop never cuts a run short that was about to go on.
+ */
+async function closedRun(rpc: Rpc, files: StormFiles, before: ReadonlySet<string>, timeoutMs = 240_000): Promise<RunRecord> {
+	const opened = await until(() => files.runs().find(candidate => !before.has(candidate.runId)), 60_000, "the run to open");
+	await until(
+		() => {
+			const run = files.run(opened.runId);
+			return run !== undefined && (run.endedAt !== undefined || run.waiting !== undefined) ? run : undefined;
+		},
+		timeoutMs,
+		`run ${opened.runId} to wait or end`,
+	);
+	if (files.run(opened.runId)?.endedAt === undefined) {
+		await Bun.sleep(2_000);
+		if (files.run(opened.runId)?.endedAt === undefined) await rpc.prompt("/storm stop", 60_000);
+	}
+	return endedRun(files, opened.runId, 120_000);
+}
 
 async function main(): Promise<void> {
 	installProfile(env);
@@ -77,7 +99,7 @@ async function main(): Promise<void> {
 			const llm = new LlmCursor(env);
 			const before = files.runIds();
 			await rpc.prompt(runRequest(steps, 1), 240_000);
-			const run = await files.finishedRun(before);
+			const run = await closedRun(rpc, files, before);
 			const main = llm.of("main");
 			check("no delivery is recorded as unplanned (a review lane has no declared result; its deliveries were asked for)", (run.unplanned ?? []).length === 0 && run.unplannedCount === undefined, JSON.stringify({ unplanned: run.unplanned ?? null, count: run.unplannedCount }));
 			check("the director read no notice about an unplanned delivery", !main.some(entry => entry.notes.some(text => text.includes("결과와 무관한 도착"))), JSON.stringify(main.map(entry => entry.notes)));
@@ -111,7 +133,7 @@ async function main(): Promise<void> {
 			const llm = new LlmCursor(env);
 			const before = files.runIds();
 			await rpc.prompt(runRequest(steps, 1), 240_000);
-			const run = await files.finishedRun(before);
+			const run = await closedRun(rpc, files, before);
 			const writerKey = run.spawns.find(entry => entry.lane === writer && entry.outcome !== "blocked")?.spawnKey;
 			await Bun.sleep(3_000);
 			const writerLog = writerKey === undefined ? undefined : [...new Bun.Glob(`**/${writerKey}.jsonl`).scanSync({ cwd: join(env.work, "sessions"), absolute: true })].at(-1);
@@ -140,7 +162,7 @@ async function main(): Promise<void> {
 			const llm = new LlmCursor(env);
 			const before = files.runIds();
 			await rpc.prompt(runRequest(steps, 1), 240_000);
-			const run = await files.finishedRun(before);
+			const run = await closedRun(rpc, files, before);
 			await Bun.sleep(3_000);
 			const woken = llm.of("child").filter(entry => entry.decision.text === WOKEN).length;
 			check("the explorer was woken and answered (the fake model saw it)", woken >= 1, `answers=${woken}`);

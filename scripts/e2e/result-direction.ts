@@ -33,7 +33,6 @@ import {
 	TEAM_PROVIDERS,
 	Tui,
 	until,
-	CLOSEOUT_DETAIL,
 	CLOSEOUT_HEADING,
 } from "./harness.ts";
 import { FACT_CLAIM, FACT_FILE, FACT_LINE, seedFact } from "./typed-fixture.ts";
@@ -391,23 +390,24 @@ async function main(): Promise<void> {
 				);
 				check("the final run carries no remaining open requirement", results(final).every(value => value.state === "accepted" || value.scope === "excluded-by-user"), JSON.stringify(results(final).map(value => [value.id, value.state, value.scope])));
 
-				// Per-result labels are ledger and status detail now (checked on the final record above). The compact card
-				// keeps the official aggregate, where an operator exclusion stays a separate count, never an accepted one.
-				const finalText = await tui.seen(
-					started,
-					text => {
-						const at = text.lastIndexOf(CLOSEOUT_HEADING);
-						return at >= 0 && /제외\s*1/u.test(text.slice(at)) ? text : undefined;
+				// Per-result labels and the exclusion are ledger and status detail now; the status view is the surface that
+				// carries them, and the run leaves no card in the conversation.
+				await tui.submit("/storm status");
+				const finalReport = await until(
+					() => {
+						const shown = statusOverlay(tui);
+						return shown !== undefined && /제외\s*1/u.test(shown) ? shown : undefined;
 					},
-					"the final closeout with the exclusion counted separately",
-					60_000,
+					30_000,
+					"the final status view with the exclusion counted apart",
 				);
-				const report = finalText.slice(finalText.lastIndexOf(CLOSEOUT_HEADING));
 				check(
-					"the final closeout counts the exclusion apart and points to the status view for the rows",
-					/제외\s*1/u.test(report) && report.includes(CLOSEOUT_DETAIL),
-					report.slice(0, 900),
+					"the final status counts the exclusion apart and marks the excluded row",
+					/제외\s*1/u.test(finalReport) && finalReport.split("\n").some(line => line.includes(UI_LABEL) && line.includes(`사용자 ${EXCLUDE}`)),
+					finalReport.slice(-900),
 				);
+				check("the finished run leaves no closeout title on the screen", !tui.text(started).includes(CLOSEOUT_HEADING), "a closeout title is on screen");
+				tui.send(KEY.enter);
 
 				const mainEntries = llm.of("main");
 				const retryNudge = mainEntries.find(entry => entry.users.some(value => value.includes("<storm-adjust") && value.includes('action="retry"')) || (entry.lastUser.includes("<storm-adjust") && entry.lastUser.includes('action="retry"')));
