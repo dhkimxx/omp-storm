@@ -69,7 +69,7 @@ describe("the closeout card", () => {
 		const card = closeoutBrief(finished({ costUsd: 2.5, unplanned: [delivery(1)], endedAt: "2026-11-26T08:30:00.000Z" }));
 		expect(card.tier).toBe("card");
 		expect(card.official.label).toContain("$2.50");
-		expect(renderCloseout(card, false).markdown).toContain(unplannedLine({ unplanned: [delivery(1)] })!);
+		expect(renderCloseout(card).markdown).toContain(unplannedLine({ unplanned: [delivery(1)] })!);
 	});
 
 	test("it takes the place of the lowest risk, never a place beyond the three the card shows", () => {

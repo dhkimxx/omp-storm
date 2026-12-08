@@ -11,7 +11,6 @@ import * as path from "node:path";
 import type { AcquireRunLeaseInput, LeaseMode, LeaseRecord, LeaseSnapshot, RunLease } from "../src/runtime/lease.ts";
 import { resetAgents } from "../src/runtime/agents.ts";
 import { FACTS_TYPE } from "../src/runtime/briefing.ts";
-import { resetCloseoutChoices } from "../src/runtime/closeout.ts";
 import { type PlanlessStart, RunController, noteRunSpawn } from "../src/runtime/controller.ts";
 import { activeLedgerRun, recordCost, resetLedger } from "../src/runtime/ledger.ts";
 import { PLANLESS_DEADLINE, PLANLESS_SAME_TURN } from "../src/runtime/planless.ts";
@@ -31,7 +30,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-	resetCloseoutChoices();
+
 	resetLedger();
 	resetAgents();
 	await rm(root, { recursive: true, force: true });

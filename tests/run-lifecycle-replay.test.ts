@@ -15,7 +15,6 @@ import { activeMs } from "../src/runtime/goal.ts";
 import { recordCost, resetLedger } from "../src/runtime/ledger.ts";
 import { DEFAULT_TIMINGS } from "../src/runtime/timings.ts";
 import { resetAgents } from "../src/runtime/agents.ts";
-import { resetCloseoutChoices } from "../src/runtime/closeout.ts";
 import { ROUND_DELAY_MS, treeFingerprint } from "../src/runtime/rounds.ts";
 import { readRun, resumableRun, writeRun } from "../src/runtime/run.ts";
 import type { TreeReading, TreeState } from "../src/runtime/tree.ts";
@@ -33,7 +32,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	vi.useRealTimers();
-	resetCloseoutChoices();
+
 	resetLedger();
 	resetAgents();
 	await rm(root, { recursive: true, force: true });

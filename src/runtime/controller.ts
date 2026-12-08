@@ -1241,8 +1241,6 @@ interface OwnRun {
 	/** Polls spent waiting for owned work; after the timeout the deferral is reported once. */
 	drainPolls?: number;
 	drainWarned?: boolean;
-	/** A verified run that had to wait for owned work rechecks its proof before it may keep that label. */
-	drained?: boolean;
 	/** The handoff turn has begun; settles before it do not count. */
 	turnStarted: boolean;
 	/** A main turn is running: between an `agent_start` and the terminal `agent_end` after it. */
@@ -1370,8 +1368,6 @@ interface OwnRun {
 	treeObserved?: string[];
 	/** Results whose replacement worker was already told about once; a later spawn does not repeat the notice. */
 	replacementNoticed: Set<string>;
-	/** The final record is being built; no new settlement, capture update or selection may mutate the run. */
-	finalizing?: true;
 }
 
 type Refusal = Extract<RunRequestResult, { ok: false }>;
@@ -2634,7 +2630,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (own === undefined || own.record.runId !== input.runId) {
 			return { ok: false, reason: "이 실행은 더 이상 진행 중이 아닙니다." };
 		}
-		if (own.ending !== undefined || own.abort.signal.aborted || own.finalizing === true) {
+		if (own.ending !== undefined || own.abort.signal.aborted) {
 			return { ok: false, reason: "실행이 끝나는 중이라 새 작업의 기준선을 만들지 않았습니다." };
 		}
 		// No write-capable attempt starts under a read claim: a plan that can change the target is upgraded before its
@@ -2809,7 +2805,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 */
 	async discardAttempt(input: { runId: string; dispatch: string }): Promise<void> {
 		const own = this.#own;
-		if (own === undefined || own.record.runId !== input.runId || own.finalizing === true) return;
+		if (own === undefined || own.record.runId !== input.runId) return;
 		this.#dropAttempt(own, input.dispatch);
 	}
 
@@ -2880,7 +2876,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const previous = own.treeRefresh;
 		const run = (async (): Promise<string[]> => {
 			if (previous !== undefined) await previous.catch(() => []);
-			if (this.#own !== own || own.finalizing === true) return [];
+			if (this.#own !== own) return [];
 			return this.#refreshTreeResults(own, kind);
 		})();
 		const tracked = run.finally(() => {
@@ -2906,14 +2902,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 */
 	async closeUndeliveredAttempt(input: { runId: string; dispatch: string }): Promise<void> {
 		const own = this.#own;
-		if (own === undefined || own.record.runId !== input.runId || own.finalizing === true) return;
+		if (own === undefined || own.record.runId !== input.runId) return;
 		const prepared = own.attempts.get(input.dispatch);
 		if (prepared === undefined) return;
 		// Each named result has its own fence: a newer attempt that named only a sibling does not supersede this turn.
 		const supersededAtEntry = prepared.results.every(result => prepared.epoch < (own.resultEpoch.get(result.id) ?? 0));
 		const unchanged = supersededAtEntry || (await this.#writePlaceUnchanged(own, prepared));
 		// The read awaited: a delivery may have settled the dispatch, or the run may have ended, meanwhile.
-		if (this.#own !== own || own.finalizing === true || own.attempts.get(input.dispatch) !== prepared) return;
+		if (this.#own !== own || own.attempts.get(input.dispatch) !== prepared) return;
 		if (unchanged || prepared.results.every(result => prepared.epoch < (own.resultEpoch.get(result.id) ?? 0))) {
 			this.#dropAttempt(own, input.dispatch);
 			this.#wakeSettlementWaiters();
@@ -2968,7 +2964,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 */
 	async settleAttempt(input: AttemptSettlement): Promise<void> {
 		const own = this.#own;
-		if (own === undefined || own.record.runId !== input.runId || own.finalizing === true) return;
+		if (own === undefined || own.record.runId !== input.runId) return;
 		const prepared = own.attempts.get(input.dispatch);
 		if (prepared === undefined) return;
 		own.attempts.delete(input.dispatch);
@@ -3779,7 +3775,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 * follow-up (per-task context, never a system prompt), is Storm's input rather than a verdict, and proves nothing:
 	 * only the reviewer's final yield entry for a receipt, re-checked against the cited bytes, settles that answer.
 	 */
-	takeAnswerReviewBatch(): string | undefined {
+	#takeAnswerReviewBatch(): string | undefined {
 		const own = this.#own;
 		if (own === undefined) return undefined;
 		const batch = answerBatches(this.#pendingAnswerPackets(own))[0];
@@ -3803,7 +3799,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			task.handed = callId;
 			brief = task.text;
 		}
-		const batch = this.takeAnswerReviewBatch();
+		const batch = this.#takeAnswerReviewBatch();
 		if (brief === undefined) return batch;
 		return batch === undefined ? brief : `${brief}\n\n${batch}`;
 	}
@@ -4604,10 +4600,10 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 */
 	async #refreshTreeResults(own: OwnRun, kind: TreeObservationKind): Promise<string[]> {
 		const snapshot = own.runBaseline;
-		if (snapshot === undefined || own.ending !== undefined || own.abort.signal.aborted || own.finalizing === true) return [];
+		if (snapshot === undefined || own.ending !== undefined || own.abort.signal.aborted) return [];
 		if (own.baselineCapture !== undefined) {
 			await own.baselineCapture;
-			if (this.#own !== own || own.ending !== undefined || own.abort.signal.aborted || own.finalizing === true) return [];
+			if (this.#own !== own || own.ending !== undefined || own.abort.signal.aborted) return [];
 		}
 		const plan = own.record.plan;
 		const rows = own.record.results;
@@ -6037,7 +6033,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			if (opening && decision.reason === "no-changes") return this.#enterWaiting(own, "stalled");
 			// A ready required check is verification, not another model round. Give it one timer look before a budget
 			// end, so a last-round review can still be proven or honestly fail.
-			if ((decision.reason === "round-limit" || decision.reason === "no-progress") && this.#hasPendingCheck(own, tree)) {
+			if (decision.reason === "round-limit" && this.#hasPendingCheck(own, tree)) {
 				if (!this.#live(own, turns, epoch)) return;
 				own.checksOnly = decision.reason;
 				this.#arm(own, ctx, this.#timings.roundDelayMs);
@@ -7473,7 +7469,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#deferFinalize(own);
 			return undefined;
 		}
-		const task = this.#finalize(own, own.ending ?? reason, own.finishCtx, undefined, confirmed);
+		const task = this.#finalize(own, own.ending ?? reason, own.finishCtx, confirmed);
 		this.#finishing = task;
 		try {
 			return await task;
@@ -7485,7 +7481,6 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	/** Schedules the next look at this stopping run's owned work; the timer never holds the caller. */
 	#deferFinalize(own: OwnRun): void {
 		if (own.drainTimer !== undefined) return;
-		own.drained = true;
 		const polls = (own.drainPolls ?? 0) + 1;
 		own.drainPolls = polls;
 		if (!own.drainWarned && polls * this.#timings.drainPollMs > DRAIN_MAX_MS) {
@@ -7990,15 +7985,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/**
-	 * Writes the final record and releases the lease; only runs after owned work has settled. `heldBefore` is the row
-	 * baseline taken before a drain recheck, so a result that recheck already reopened is still marked revoked. A
-	 * `confirmed` end already read its rows at the gate: only the full evidence re-read is skipped, never a close step.
+	 * Writes the final record and releases the lease; only runs after owned work has settled. A `confirmed` end already
+	 * read its rows at the gate: only the full evidence re-read is skipped, never a close step.
 	 */
 	async #finalize(
 		own: OwnRun,
 		reason: RunEndReason,
 		ctx: ExtensionContext | undefined,
-		heldBefore?: ReadonlyMap<RunResult, RunResult["state"]>,
 		confirmed = false,
 	): Promise<RunRecord | undefined> {
 		if (this.#own !== own) return undefined;
@@ -8054,8 +8047,6 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// What each row held before finalization touched it: a held result this step reopens is marked revoked. The
 		// marker classifies the closeout only; it is never evidence and is never carried into a continuation.
 		const held = new Map(this.#heldStates(own));
-		// A row the drain recheck already reopened keeps the state it held before that recheck.
-		for (const [row, state] of heldBefore ?? []) if (held.has(row)) held.set(row, state);
 		// No close may leave an attempt's terminal metadata unread: the row is unmet, and the record carries that state
 		// instead of the row's last accepted one.
 		await this.#dropUnchangedEndedTurns(own);
@@ -8621,7 +8612,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (!sameKey(admission.slot.key, key) || admission.slot.ownerToken === "" || admission.slot.slotPath === "") {
 			return integrationUnknown("slot-invalid", "통합 수락의 네이티브 슬롯 소유가 이 키와 다릅니다.");
 		}
-		if (own.ending !== undefined || own.abort.signal.aborted || own.finalizing === true) {
+		if (own.ending !== undefined || own.abort.signal.aborted) {
 			return integrationUnknown("run-stopping", "실행이 끝나는 중이라 통합 수락을 준비하지 않았습니다.");
 		}
 
@@ -8707,7 +8698,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		}
 		if (state.status === "discarded") return integrationFail("admission-discarded", "폐기된 통합 수락은 게시할 수 없습니다.");
 		if (state.status === "committed") return integrationOk();
-		if (own.ending !== undefined || own.abort.signal.aborted || own.finalizing === true) {
+		if (own.ending !== undefined || own.abort.signal.aborted) {
 			return integrationFail("run-stopping", "실행이 끝나는 중이라 통합 수락을 게시하지 않았습니다.");
 		}
 		if (!this.#admissionCurrent(own, state)) return integrationFail("admission-superseded", "이 시도가 더 이상 현재 시도가 아니어서 통합 수락을 게시하지 않았습니다.");
@@ -9809,7 +9800,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const refused = (problem: IntegrationProblem): IntegrationSelectionReply => ({ kind: "refused", problem });
 		if (ports === undefined) return refused(integrationProblem("integration-disabled", "이 호스트에서는 격리 통합을 선택하지 않습니다."));
 		if (own === undefined) return refused(integrationProblem("run-not-active", "진행 중인 실행이 없어 통합을 선택하지 않았습니다."));
-		if (own.ending !== undefined || own.abort.signal.aborted || own.finalizing === true) {
+		if (own.ending !== undefined || own.abort.signal.aborted) {
 			return refused(integrationProblem("run-stopping", "실행이 끝나는 중이라 통합을 선택하지 않았습니다."));
 		}
 		const ids = input.candidateIds;

@@ -879,7 +879,7 @@ describe("closeout records", () => {
 		userActions: [],
 		actions: [{ kind: "resume", label: "이어 가기" }],
 	} as const;
-	const { markdown, info } = renderCloseout(BRIEF, true);
+	const { markdown, info } = renderCloseout(BRIEF);
 	const style = { kind: "closeout", runId: "run-7", info } as const;
 
 	for (const mode of ["tui", "rpc"] as const) {

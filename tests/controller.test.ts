@@ -11,7 +11,6 @@ import { tokens } from "../src/report/agents.ts";
 import { waitingLook } from "../src/view/appearance.ts";
 import { directorRead, noteChildRead } from "../src/policy/reads.ts";
 import { listAgents, noteAgentParked, noteAgentStart, resetAgents } from "../src/runtime/agents.ts";
-import { resetCloseoutChoices, takeCloseoutChoice } from "../src/runtime/closeout.ts";
 import { FACTS_TYPE } from "../src/runtime/briefing.ts";
 import { fenceAfterDiscard, noteRunSpawn, noteRunUserWait, noteWorkerEnd, runSpawns, summarizeRun, touchRun } from "../src/runtime/controller.ts";
 import { activeMs } from "../src/runtime/goal.ts";
@@ -54,7 +53,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	vi.useRealTimers();
-	resetCloseoutChoices();
+
 	resetLedger();
 	resetAgents();
 	await rm(root, { recursive: true, force: true });
@@ -3769,14 +3768,13 @@ describe("closeout brief", () => {
 		expect(stored?.closeoutFacts?.target).not.toContain("/");
 	});
 
-	test("finishing writes no transcript record and leaves no numbered choice, and the settled brief is per session", async () => {
+	test("finishing writes no transcript record and the settled brief is per session", async () => {
 		const h = session({ artifactsDir: root, sessionId: "session-closeout", agents: [writer()] });
 		const runId = await h.start();
 		expect(await h.controller.finish("interrupted", tui(h))).toMatchObject({ status: "stopped", endReason: "interrupted" });
 		// The card and its numbers are gone: the record is the last word, and the status line reads the projection.
 		expect(h.summaries()).toBe(0);
 		expect(h.ui.records).toEqual([]);
-		expect(takeCloseoutChoice(tui(h), "1")).toBeUndefined();
 		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "interrupted" });
 		expect(h.controller.settledBrief(h.sessionId)).toBeDefined();
 		expect(h.controller.settledBrief("session-other")).toBeUndefined();

@@ -20,7 +20,6 @@ import { lanePolicy, type LanePolicy } from "../src/policy/capability.ts";
 import { validatePlan } from "../src/plan/validate.ts";
 import { resetAgents } from "../src/runtime/agents.ts";
 import { AttemptCollector } from "../src/runtime/attempt-collector.ts";
-import { resetCloseoutChoices } from "../src/runtime/closeout.ts";
 import { resetLedger } from "../src/runtime/ledger.ts";
 import { RunLanes } from "../src/runtime/lanes.ts";
 import { treeFingerprint } from "../src/runtime/rounds.ts";
@@ -131,7 +130,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	if (h.controller.active() !== undefined) await h.controller.finish("shutdown");
-	resetCloseoutChoices();
+
 	resetLedger();
 	resetAgents();
 	await rm(root, { recursive: true, force: true });

@@ -17,8 +17,6 @@ import { RETAINED_ACCEPTED, RETAINED_LABEL } from "./results.ts";
 export const CLOSEOUT_DETAILS_VERSION = 1;
 /** Where details live. Kept in this module so the writer and the renderer agree on one command. */
 export const CLOSEOUT_STATUS_COMMAND = "/storm status";
-/** Displayed only on a card whose actions were registered, and honest when the card is replayed later. */
-export const CLOSEOUT_CHOICE_HINT = "이 카드 직후에만 번호로 선택 · 고르지 않으면 시작하지 않습니다";
 /** The label of a whole goal's totals, shared by the card and the status view so both name it alike. */
 export const GOAL_LABEL = "목표 누적";
 
@@ -210,9 +208,8 @@ function officialLine(brief: CloseoutBrief, duration: string | undefined, out: B
 }
 
 /**
- * The plain text and its styling for one settled run. Neither contains the record's title. `showChoices` is true only
- * when numbered actions were actually registered for this session; otherwise actions are listed unnumbered and no
- * input instruction appears. A `line` (or `none`) brief is one factual line.
+ * The plain text and its styling for one settled run. Neither contains the record's title. Actions are listed as
+ * unnumbered directions: no card is answerable by a number. A `line` (or `none`) brief is one factual line.
  */
 export function renderCloseout(
 	brief: CloseoutBrief & {
@@ -221,7 +218,6 @@ export function renderCloseout(
 		readonly stormStops?: StormStopFacts;
 		readonly integration?: IntegrationFacts;
 	},
-	showChoices: boolean,
 ): { markdown: string; info: InfoLine[] } {
 	const out = new Builder();
 	// The brief's active time is the wall span less every pause; a brief built without it falls back to the span.
@@ -332,18 +328,9 @@ export function renderCloseout(
 		.filter(label => label !== "");
 	if (actions.length > 0) {
 		out.blank();
-		if (showChoices) {
-			actions.forEach((label, i) => {
-				const number = { text: `${i + 1}. `, tone: "accent" as const };
-				out.raw(i === 0 ? [number, { text: "추천", tone: "accent" }, { text: ` — ${label}` }] : [number, { text: label }]);
-			});
-			out.item([{ text: CLOSEOUT_CHOICE_HINT, tone: "muted" }]);
-		} else {
-			// Nothing to pick here: the directions stay readable, with no number or input instruction to act on.
-			actions.forEach((label, i) =>
-				out.item(i === 0 ? [{ text: "추천 방향: ", tone: "accent" }, { text: label }] : [{ text: "다른 방향: ", tone: "muted" }, { text: label }]),
-			);
-		}
+		actions.forEach((label, i) =>
+			out.item(i === 0 ? [{ text: "추천 방향: ", tone: "accent" }, { text: label }] : [{ text: "다른 방향: ", tone: "muted" }, { text: label }]),
+		);
 	}
 
 	out.item([{ text: `상세: ${CLOSEOUT_STATUS_COMMAND}`, tone: "muted" }]);

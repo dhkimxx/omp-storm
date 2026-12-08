@@ -453,7 +453,7 @@ describe("one projection reaches the surfaces", () => {
 		const brief = closeoutBrief(run, { integration: projection });
 		expect(brief.integration?.candidates).toBe(1);
 		expect(brief.tier).toBe("card");
-		const card = renderCloseout(brief, false).markdown;
+		const card = renderCloseout(brief).markdown;
 		expect(card).toContain(INTEGRATION_CANDIDATES);
 		expect(card).toContain(INTEGRATION_WRITTEN_COUNT);
 

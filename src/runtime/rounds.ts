@@ -305,7 +305,7 @@ export type Gate =
 			resultBlockedBy?: string;
 			/** What must change outside the team before a blocked row can continue. */
 			resultUnblock?: string;
-			/** Stable requirement witness for no-progress: id, state, remedy and evidence, never activity or prose. */
+			/** Stable requirement witness for repeated-evidence comparison: id, state, remedy and evidence, never activity or prose. */
 			resultProgress?: string;
 			/** The runtime's bounded reason for the open requirement. */
 			resultReason?: string;
@@ -681,8 +681,7 @@ function gateCore(
 
 /**
  * Most rounds the run may take, or `undefined` for no cap: the user's limit when stated, else the config's explicit
- * extra rounds on top of the first. A team that never set `rounds` runs until its gate, budget, time limit or the
- * no-progress rule ends it.
+ * extra rounds on top of the first. A team that never set `rounds` runs until its gate, budget or time limit ends it.
  */
 export function maxRounds(spec: { rounds?: number }, config: StormConfig): number | undefined {
 	const asked = spec.rounds;
@@ -690,119 +689,6 @@ export function maxRounds(spec: { rounds?: number }, config: StormConfig): numbe
 	const extra = config.rounds;
 	const valid = typeof extra === "number" && Number.isInteger(extra) && extra >= 0 && extra <= MAX_EXTRA_ROUNDS;
 	return valid ? 1 + extra : undefined;
-}
-
-/** Rounds in a row without progress that end a run: the first gets a directive to change approach, the second ends it. */
-export const NO_PROGRESS_ROUNDS = 2;
-
-/** What the team had done when Storm sent its last round message: what the next round is expected to move. */
-export interface RoundProgress {
-	changes: number;
-	reviews: number;
-	requests: number;
-	/** The open requirement's witness at that send, kept across a round that had none. */
-	result?: string;
-	/** That round asked only to re-review a tree an outside writer had moved. */
-	tree?: true;
-}
-
-export type RoundDecision =
-	| { action: "end"; reason: RunEndReason }
-	| {
-			action: "continue";
-			gate: Unverified;
-			round: number;
-			/** Absent for an uncapped run. */
-			maxRounds?: number;
-			/** Rounds in a row, the one that just ended included, that moved nothing; 0 after any progress. */
-			stalled: number;
-	  };
-
-/**
- * Whether the round that just ended moved anything since Storm's last round message. Without that message there is
- * no baseline, so the round counts as progress.
- */
-function roundProgressed(gate: Unverified, since: RoundProgress | undefined): boolean {
-	if (since === undefined) return true;
-	// Re-reviewing a tree that an outside writer moved again changes nothing the team owns. The new verdict raises the
-	// review count, so counting it would let a writer that touches tracked files every round keep the run alive forever.
-	if (since.tree === true && gate.by === "tree") return false;
-	// A results gate compares the requirement's own witness: a new attempt with the same state, prerequisites and
-	// content is not progress even when its request count grew. A changed state, producer input or content is.
-	// Request counts never extend a contracted result; a new repair must change the requirement or its inputs.
-	const contracted = gate.cause === "results";
-	const witnessed = contracted && since.result !== undefined && gate.resultProgress !== undefined;
-	// A result first seen after a round that had no requirement witness is a new obligation to act on, not a
-	// count-only repeat. With the controller storing the witness, only that transition misses it once.
-	const firstContractRound = contracted && (since.result === undefined || gate.resultProgress === undefined);
-	const activityProgressed = contracted
-		? since.changes !== gate.changes || since.reviews !== gate.reviews
-		: since.changes !== gate.changes || since.reviews !== gate.reviews || since.requests !== gate.requests;
-	const witnessProgressed = witnessed && since.result !== gate.resultProgress;
-	return activityProgressed || witnessProgressed || firstContractRound;
-}
-
-/** The one decision after a round, in the order the contract fixes: interruption first, then the gate, then limits. */
-export function decideRound(input: {
-	gate: Gate;
-	/** Rounds finished so far, the one that just ended included. */
-	turns: number;
-	/** Absent for an uncapped run: only an explicit request or config limit makes `round-limit` possible. */
-	maxRounds?: number | undefined;
-	aborted: boolean;
-	/** The run has passed its team budget. */
-	overBudget: boolean;
-	elapsedMs: number;
-	minutes?: number;
-	/** The team's activity when Storm sent its last round message; absent before the first one. */
-	progressSince?: RoundProgress;
-	/** Rounds in a row without progress before the one that just ended, as the last continue decision counted them. */
-	stalled?: number;
-	/**
-	 * The record holds no declared result row. No result check can pass, so a passed gate must not become `verified`
-	 * (R11), and a `no-review` gate created only by worker change counters is the end of the work, not a stall.
-	 */
-	noDeclaredResults?: boolean;
-	/** The parent work tree moved since the run's baseline, or an accepted change was restored. */
-	parentChanged?: boolean;
-	/** The director changed the tree itself (a path edit or a write-capable command) and no review covers it yet. */
-	directorEdit?: boolean;
-}): RoundDecision {
-	if (input.aborted) return { action: "end", reason: "interrupted" };
-	const gate = input.gate;
-	if (gate.state === "none") return { action: "end", reason: gate.why === "quick-only" ? "unreviewed" : gate.why };
-	// No result row means nothing a result check could pass: it ends as what it is, never as verified.
-	if (gate.state === "passed") return { action: "end", reason: input.noDeclaredResults === true ? NO_DECLARED_END_REASON : "verified" };
-	if (input.overBudget) return { action: "end", reason: "budget" };
-	// The only unverified cause Storm's own worker change counters create: a worker changed files in its own checkout
-	// and the parent tree did not move. The run is done; it is not a stall, and no review is owed on the parent.
-	const workerChangesOnly = gate.cause === "no-review";
-	const sharedChange = input.parentChanged === true || input.directorEdit === true;
-	if (input.noDeclaredResults === true && workerChangesOnly && !sharedChange) return { action: "end", reason: NO_DECLARED_END_REASON };
-	// An explicit round or time limit reached before the remedy is reported as that limit, not as a new reason.
-	if (input.maxRounds !== undefined && input.turns >= input.maxRounds) return { action: "end", reason: "round-limit" };
-	if (input.minutes !== undefined && input.elapsedMs >= input.minutes * 60_000) return { action: "end", reason: "time-limit" };
-	// A known external blocker gets no new model round: only a user/config change can clear it. Host retry exhaustion
-	// gets a directed round to replan onto a different approved route (never the same work), then repeated identical
-	// evidence stops below. This is not a new Storm retry: the host's configured retry/fallback already failed.
-	if (gate.cause === "results" && gate.resultRemedy === "blocked") {
-		return { action: "end", reason: "no-progress" };
-	}
-	// One quiet round may be a slow repair, so it buys one directed round; a second in a row is a loop.
-	const stalled = roundProgressed(gate, input.progressSince) ? 0 : (input.stalled ?? 0) + 1;
-	if (stalled >= NO_PROGRESS_ROUNDS) {
-		// A run that declared nothing and only missed a review of worker-owned changes ends as what it is. When the
-		// parent tree moved or the director changed it, the honest end is that no review happened.
-		if (input.noDeclaredResults === true && workerChangesOnly) return { action: "end", reason: sharedChange ? "unreviewed" : NO_DECLARED_END_REASON };
-		return { action: "end", reason: "no-progress" };
-	}
-	return {
-		action: "continue",
-		gate,
-		round: input.turns + 1,
-		...(input.maxRounds === undefined ? {} : { maxRounds: input.maxRounds }),
-		stalled,
-	};
 }
 
 /** The team's work when Storm last set the baseline a turn is judged from. */
@@ -879,7 +765,7 @@ export function reviewDue(gate: Gate, since: TurnBaseline, reviewerUsable: boole
 
 /**
  * The one decision after a turn, in the contract's order. Limits end the run; a hard blocker waits; only a review may be
- * asked again without progress, and only up to REVIEW_ASK_MAX. Never returns the retired `no-progress` end.
+ * asked again without progress, and only up to REVIEW_ASK_MAX. A quiet turn waits instead of ending the run.
  */
 export function decideTurn(input: {
 	gate: Gate;
@@ -1123,12 +1009,10 @@ function answerReviewGate(gate: Unverified): boolean {
 /**
  * What a round says at the moment the director must decide, in place of a generic "think": a round that begins with a
  * result open asks for the cause to be read first (the same call meets the same check); every other round asks for the
- * evidence behind the next stop. A stalled round names what to compare. Tests import these, not their words.
+ * evidence behind the next stop. Tests import these, not their words.
  */
 export const ROUND_RESULTS_CHECK = "Read why it is open first: the same work meets the same check.";
 export const ROUND_STOP_CHECK = "Before stopping again, check each requested result against your evidence.";
-export const ROUND_STALLED =
-	"Nothing changed since the last round. Name what you expected to change and why it did not, then act on that or state the blocker; another round without progress ends the run.";
 
 /** One directive line naming the rows the user set aside after coming back from a wait. */
 function setAsideLine(ids: readonly string[] | undefined): string | undefined {
@@ -1173,8 +1057,6 @@ export function buildRoundMessage(input: {
 	gate: Unverified;
 	/** The reviewer agent's name, e.g. `storm-reviewer`. */
 	reviewer?: string | undefined;
-	/** Rounds in a row that moved nothing (`RoundDecision.stalled`); any above 0 asks for a different approach. */
-	stalled?: number;
 	/** Reviewable answers whose packets Storm hands to reviewer turns this round; absent or none adds nothing. */
 	answerReviews?: AnswerReviewLoad | undefined;
 	/** The official-results line the director already knows; it goes right after the cause line. Absent adds nothing. */
@@ -1220,7 +1102,6 @@ export function buildRoundMessage(input: {
 		lines.push("Every declared result is reviewable in the current tree (from the director's own edit). No implementation worker rerun is needed; have an approved reviewer verify the current tree.");
 	}
 	lines.push(input.gate.cause === "results" ? ROUND_RESULTS_CHECK : ROUND_STOP_CHECK);
-	if ((input.stalled ?? 0) > 0) lines.push(ROUND_STALLED);
 	if (capped && input.round === input.maxRounds) lines.push("This is the last round.");
 	lines.push("</storm-run>");
 	return lines.join("\n");
