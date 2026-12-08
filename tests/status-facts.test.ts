@@ -173,6 +173,22 @@ describe("the fact about continuing an interrupted run", () => {
 		expect(await statusText({ ...env, startRun }, { quota: false })).not.toContain("이어 가기");
 	});
 
+	test("the user's status names the review an accepted row still waits on", async () => {
+		const run = runRecord({
+			runId: "run-20261126-091000-revw",
+			status: "running",
+			startedAt: "2026-11-26T08:40:00.000Z",
+			costUsd: 0.42,
+			turns: 1,
+			waiting: { since: "2026-11-26T08:50:00.000Z", cause: "stalled", round: 1 },
+			results: [{ id: "rev", lane: "L", state: "accepted" }],
+		});
+		const live = { ...run, reviewNeeded: 1 };
+		const text = await statusText({ ...env, activeRun: () => live, activePhase: () => "between-rounds" as const }, { quota: true });
+		expect(text.split("\n")[0]).toContain("지시 대기 · 리뷰 필요 1");
+		expect(text).toContain("- 리뷰 필요 1 · 감독에게 리뷰를 시키면 이어집니다");
+	});
+
 	test("the user's status names a waiting run: why it waits, what releases it and /storm stop", async () => {
 		const run = runRecord({
 			runId: "run-20261126-091000-wait",

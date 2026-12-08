@@ -2,9 +2,10 @@
  * The live widget's metric facts. The controller's snapshot is shaped once here, then the ANSI rows and the native
  * description read the same chips; only the layout decides which whole chips fit. Animation never reaches this file.
  *
- * The widget is a glance, not the report: the round, worker counts, elapsed time and a spend under its warning line are
- * in `/storm status`. A chip exists for what a person acts on: the declared results and their state, the worker
- * admissions Storm stopped or refused, a budget past its warning line, and the one lookup that leads further.
+ * The widget is a glance, not the report: worker counts, elapsed time and a spend under its warning line are in
+ * `/storm status`. A chip exists for what a person acts on or must not miss: the round Storm is running (6.5절: a
+ * hidden round leaves no transcript line, so this chip is how it is seen), the declared results and their state, the
+ * worker admissions Storm stopped or refused, a budget past its warning line, and the one lookup that leads further.
  */
 import { formatUsd } from "../policy/spawn.ts";
 import { ALL_EXCLUDED_VERDICT } from "../runtime/closeout.ts";
@@ -18,8 +19,8 @@ import {
 	type ResultFactOptions,
 	type ResultFacts,
 } from "../runtime/result-facts.ts";
-import type { InfoTone, RunRecord } from "../types.ts";
-import { RUN_APPEARANCE, type RunPhase } from "./appearance.ts";
+import type { InfoTone, LiveRunRecord, RunRecord } from "../types.ts";
+import { roundChip, RUN_APPEARANCE, type RunPhase } from "./appearance.ts";
 import { RETAINED_ACCEPTED, RETAINED_LABEL } from "./results.ts";
 
 /** The command that maps a short lane name to its actual worker, then the command to talk to that worker. */
@@ -31,7 +32,7 @@ export const STATUS_HINT = "/storm status";
 
 /** What the lanes offer to look up: workers to talk to (`hub`), or only their full names (`agents`). */
 export type LiveLookup = "hub" | "agents";
-export type LiveMetricKey = "results" | "stopped" | "refused" | "budget" | "lookup";
+export type LiveMetricKey = "round" | "results" | "stopped" | "refused" | "budget" | "lookup";
 export type LiveMetricIcon = "icon.goal" | "icon.cost";
 export type LiveMetricTone = InfoTone | "dim";
 /** Spend only: the run crossed the approved warning line, or the approved hard limit. */
@@ -216,14 +217,21 @@ function lookupChip(lookup: LiveLookup | undefined, urgent: boolean): LiveMetric
  * `_now` keeps the callers' argument order.
  */
 export function liveMetricFacts(
-	run: RunRecord,
+	run: LiveRunRecord,
 	phase: RunPhase,
 	_now: number,
 	options: ResultFactOptions & { lookup?: LiveLookup } = {},
 ): LiveMetricFacts {
 	const look = RUN_APPEARANCE[phase];
 	const facts = resultFacts(run, options);
-	const chips: LiveMetricChip[] = [resultChip(facts), ...workerChips(facts), budgetChip(run)].filter(present);
+	// The round Storm sent and whose turn is still the run's: the one sign a hidden round is under way (6.1절, 6.5절).
+	const round = roundChip(run.runRound, run.maxRounds);
+	const chips: LiveMetricChip[] = [
+		...(round === undefined ? [] : [{ key: "round" as const, forms: [{ value: round }], aria: round, tone: "accent" as const }]),
+		resultChip(facts),
+		...workerChips(facts),
+		budgetChip(run),
+	].filter(present);
 	const lookup = lookupChip(options.lookup, chips.some(chip => chip.urgent === true));
 	if (lookup !== undefined) chips.push(lookup);
 	return {

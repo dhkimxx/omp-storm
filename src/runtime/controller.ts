@@ -29,6 +29,7 @@ import type {
 	CloseoutFacts,
 	DispatchRecord,
 	LiveCheck,
+	LiveRunRecord,
 	PlanLane,
 	PlanLaneResult,
 	RanModel,
@@ -49,7 +50,6 @@ import type {
 	SpawnBlockCode,
 	SpawnRecord,
 	SpawnStop,
-	StatusView,
 	StormConfig,
 	UnplannedDelivery,
 	UiPort,
@@ -1263,6 +1263,11 @@ interface OwnRun {
 	visibleRounds?: true;
 	/** Started inside a running turn as an automatic probe: it sends no handoff and keeps routine ends out of the transcript. */
 	auto?: boolean;
+	/**
+	 * The user turn that opened this automatic run has not been judged yet: that turn is not a Storm round, so its
+	 * quiet end cannot be the run's verdict (4.1절 4-11, 4.4절). Cleared by the first decision.
+	 */
+	openingTurn?: true;
 	/** Opened by R9's plan-less automatic door (`startPlanless`), not the manual branch that also has no plan. */
 	planless?: boolean;
 	/** Why the run is over, decided while a turn was still running: that turn's end finishes it, its last message counted. */
@@ -1319,6 +1324,11 @@ interface OwnRun {
 	setAside?: Set<string>;
 	/** The wait the run is in for the user; `record.waiting` is its persisted copy. */
 	waiting?: RunWaitingState;
+	/**
+	 * View-only: rows (or 1 for a run with none) the stalled wait still needs a review for. The wait's gate decides it;
+	 * never written to the record (`StatusView.reviewNeeded`).
+	 */
+	reviewNeed?: number | undefined;
 	/** Director-path edit commits in this run: the baseline counter `noteDirectorEdit` raises. */
 	edits: number;
 	/** The user adjusted the run (exclude, retry) since the baseline was fixed. */
@@ -1583,13 +1593,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/** This session's run with live spend from the ledger, and the round in flight for the status line. */
-	active(): (RunRecord & Pick<StatusView, "runRound" | "settling" | "setAside">) | undefined {
+	active(): LiveRunRecord | undefined {
 		const own = this.#own;
 		if (!own) return undefined;
 		if (own.paid !== undefined) this.#ingestPaid(own);
 		const live = getLedgerRun(own.record.runId);
 		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
-		const record: RunRecord & Pick<StatusView, "runRound" | "settling" | "setAside"> = {
+		const record: LiveRunRecord = {
 			...own.record,
 			costUsd: live?.costUsd ?? own.record.costUsd,
 			costByModel: { ...(live?.costByModel ?? own.record.costByModel) },
@@ -1603,6 +1613,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (own.roundInFlight !== undefined) record.runRound = (own.record.turns ?? 0) + 1;
 		// Rows the user returned from a wait without touching: view-only, the wait's own line names them (6.1절).
 		if (own.setAside !== undefined && own.setAside.size > 0) record.setAside = own.setAside.size;
+		// A stalled wait that still owes a review says how many rows wait on it, even when every row is accepted (4.3절 (다)).
+		if (own.reviewNeed !== undefined) record.reviewNeeded = own.reviewNeed;
 		// A settlement wait past the drain's own patience says what still keeps the gate's end from being final (3.4절 8번).
 		if (own.settleEnd === true) {
 			const now = this.deps.now();
@@ -2035,7 +2047,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				// waiting for a handoff turn that will never begin.
 				turnStarted: auto,
 				inTurn: auto,
-				...(auto ? { auto, roundInFlight: 1 } : {}),
+				...(auto ? { auto, roundInFlight: 1, openingTurn: true as const } : {}),
 				...(mode.kind === "planless" ? { planless: true } : {}),
 				...(roundLimit === undefined ? {} : { maxRounds: roundLimit }),
 				awaitingAsync: false,
@@ -6013,9 +6025,16 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const { decision, tree, wait } = await this.#roundDecision(own, false);
 		// The tree read may have outlasted the round: a new turn, a rebind or an end decided meanwhile owns the run now.
 		if (!this.#live(own, turns, epoch)) return;
+		// The user turn that opened this automatic run is not the run's own round (4.4절): a plan-less opening that has
+		// placed no worker and has none alive has had no work of its own, so its quiet end is not the run's verdict yet
+		// (4.1절 4-11). A placed worker — a read-only one that already ended included — is what the turn did: its quiet
+		// end is the run's own quiet end, and a quiet automatic run leaves no line (6.1절, `quietAuto`).
+		const opening = own.openingTurn === true && own.record.plan === undefined && !this.#openingPlacedWork(own);
+		delete own.openingTurn;
 		// The required check could not take the write claim: the run waits for it instead of ending on this look.
 		if (wait !== undefined) return this.#enterWaiting(own, wait);
 		if (decision.action === "end") {
+			if (opening && decision.reason === "no-changes") return this.#enterWaiting(own, "stalled");
 			// A ready required check is verification, not another model round. Give it one timer look before a budget
 			// end, so a last-round review can still be proven or honestly fail.
 			if ((decision.reason === "round-limit" || decision.reason === "no-progress") && this.#hasPendingCheck(own, tree)) {
@@ -6239,7 +6258,26 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// The review-ask cap put the run in this wait: the facts digest names it once (4.3절 (다)).
 		if (decided.action === "wait" && decided.cause !== "config" && reviewOwed && (own.reviewAsks ?? 0) >= REVIEW_ASK_MAX) own.reviewCapped = true;
 		else delete own.reviewCapped;
+		// A stalled wait that still owes a review says how many rows wait on it, accepted ones included (6.1절).
+		own.reviewNeed = decided.action === "wait" && decided.cause === "stalled" && reviewOwed ? this.#reviewWaitCount(own) : undefined;
 		return { decision: decided, tree: now, ...(checkWait === undefined ? {} : { wait: checkWait }) };
+	}
+
+	/** Whether the opening turn placed a worker (an unblocked spawn) or left one alive: either is work it did. */
+	#openingPlacedWork(own: OwnRun): boolean {
+		if (this.#hasLiveWork(own)) return true;
+		return (spawnsByRun.get(own.record.runId) ?? []).some(spawn => spawn.outcome !== "blocked");
+	}
+
+	/**
+	 * The rows a stalled wait still needs the run's review for: every submitted row, accepted or not, and the run
+	 * itself when it declares none (4.3절 (다): "행이 없는 실행은 1").
+	 */
+	#reviewWaitCount(own: OwnRun): number {
+		const rows = (own.record.results ?? []).filter(
+			row => row.scope !== "excluded-by-user" && (row.state === "accepted" || row.state === "reviewable"),
+		);
+		return Math.max(1, rows.length);
 	}
 
 	/** A producer need not run again when every result is already held by a validated checkpoint or registration. */
@@ -8251,7 +8289,15 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	#writeLiveSnapshot(own: OwnRun): Promise<void> {
 		const write = this.#liveWrite.catch(() => undefined).then(async () => {
 			const live = this.active();
-			if (live !== undefined && this.#own === own) await writeRun(own.sessionDir, { ...live, updatedAt: iso(this.deps.now()) });
+			if (live === undefined || this.#own !== own) return;
+			// The record on disk holds no view-only fact: the round, the set-aside rows, the settlement wait and the
+			// review the wait owes are for the status line and `/storm status` only (6.1절, 6.2절).
+			const persisted: LiveRunRecord = { ...live };
+			delete persisted.runRound;
+			delete persisted.setAside;
+			delete persisted.settling;
+			delete persisted.reviewNeeded;
+			await writeRun(own.sessionDir, { ...persisted, updatedAt: iso(this.deps.now()) });
 		});
 		this.#liveWrite = write.catch(() => undefined);
 		return write;

@@ -24,7 +24,7 @@ import * as frameModule from "../src/view/lane/frame.ts";
 import { LANE_MIN_ROWS, laneHeight, LIVE_WIDGET_KEY, LiveStatus, liveWidgetRows } from "../src/view/live.ts";
 import { LANE_HUB_HINT, liveMetricFacts } from "../src/view/live-metrics.ts";
 import { NO_DECLARED_RESULTS } from "../src/runtime/result-facts.ts";
-import type { RunRecord, RunResult } from "../src/types.ts";
+import type { LiveRunRecord, RunRecord, RunResult } from "../src/types.ts";
 import { agentEntry, runRecord, spawnRecord } from "./fixtures.ts";
 import { extensionTheme, mountWidget } from "./tui-host.ts";
 
@@ -1058,7 +1058,7 @@ interface LaneSetup {
 	host: WidgetHost;
 	component: () => Widget;
 	/** Shows the run through the status and returns nothing; the host's widget is `component()`. */
-	show: (run: RunRecord, phase?: RunPhase) => void;
+	show: (run: LiveRunRecord, phase?: RunPhase) => void;
 }
 
 /** A status with the lane view on (or following `switch`), on a host with a `rows` tall terminal and a movable clock. */
@@ -1777,7 +1777,7 @@ describe("a waiting run in the live widget", () => {
 	test("the cause is named beside 지시 대기, and a review ask takes the stalled wait's place", () => {
 		const lane = laneSetup();
 		const base = laneRun();
-		const head = (over: Partial<RunRecord>): string => {
+		const head = (over: Partial<LiveRunRecord>): string => {
 			lane.show({ ...base, ...over }, "between-rounds");
 			return plain(lane.component().render(120))[0]!;
 		};
@@ -1786,6 +1786,30 @@ describe("a waiting run in the live widget", () => {
 			"지시 대기 · 차단 1 · /storm status",
 		);
 		expect(head({ waiting: { ...wait, cause: "stalled" }, results: [{ id: "rev", lane: "docs", state: "reviewable" }] })).toContain("지시 대기 · 리뷰 필요 1");
+		// An accepted row still waits on the run's review; only the controller's count can say so (4.3절 (다)).
+		expect(head({ waiting: { ...wait, cause: "stalled" }, results: [{ id: "rev", lane: "docs", state: "accepted" }], reviewNeeded: 1 })).toContain("지시 대기 · 리뷰 필요 1");
+		lane.live.clear();
+	});
+
+	test("a round in flight is a chip of the first row, from the second round on and hidden by nothing else", () => {
+		const lane = laneSetup();
+		const base = laneRun();
+		const head = (over: { runRound?: number; maxRounds?: number }): string => {
+			lane.show({ ...base, ...over }, "verifying");
+			return plain(lane.component().render(120))[0]!;
+		};
+		// 6.1절: Storm이 보낸 라운드가 도는 동안 그 라운드가 보인다. A hidden round (6.5절) leaves no other trace.
+		expect(head({ runRound: 3 })).toContain("라운드 3/4");
+		const unbounded: LiveRunRecord = { ...base, runRound: 2 };
+		delete unbounded.maxRounds;
+		lane.show(unbounded, "verifying");
+		expect(plain(lane.component().render(120))[0]!).toContain("라운드 2");
+		// The first turn and a user's own turn are no round: nothing to name.
+		expect(head({ runRound: 1 })).not.toContain("라운드");
+		expect(head({})).not.toContain("라운드");
+		// A narrow row keeps the phase and drops the calm round chip rather than a state worth acting on.
+		const narrow = plain(lane.component().render(40))[0]!;
+		expect(visibleWidth(narrow)).toBeLessThanOrEqual(40);
 		lane.live.clear();
 	});
 
