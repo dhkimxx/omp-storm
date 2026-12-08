@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { broadcastBlock, dependencyBlock, dependencyStart, PENDING_WRITE_MS, replanConflict, RunLanes, UNPLANNED_NOTE_TAG } from "../src/runtime/lanes.ts";
+import { broadcastBlock, dependencyBlock, dependencyStart, HOST_TASK_NAME_MAX, PENDING_WRITE_MS, replanConflict, RunLanes, UNPLANNED_NOTE_TAG, unplannedHandle } from "../src/runtime/lanes.ts";
+import { newRunId } from "../src/runtime/run.ts";
 import type { LanePolicy } from "../src/policy/capability.ts";
 import { reservedWorkers } from "../src/policy/spawn.ts";
 import type { PlanLane, RunPlan } from "../src/types.ts";
@@ -22,7 +23,7 @@ test("two same-role lanes require actual distinct assignments and a spawned work
 	const stray = new RunLanes("run-stray");
 	const unmatched = stray.assign({ agent: "storm-implementer", task: "Implement" }, p, team);
 	expect(unmatched.ok).toBe(true);
-	if (unmatched.ok) expect(unmatched.input.name).toMatch(/^storm-implementer-run-.+-\d+$/);
+	if (unmatched.ok) expect(unmatched.input.name).toMatch(/^run-.+-u\d+$/);
 	expect(work.assign({ tasks: [{ agent: "storm-implementer", name: "api" }, { agent: "storm-implementer", name: "api" }] }, p, team).ok).toBe(false);
 	const id = assigned(work, p, "api");
 	expect(work.admit({ spawnKey: id, agent: "storm-explorer", outcome: "routed" })).toBeUndefined();
@@ -246,7 +247,7 @@ test("a planned batch resolves names to lanes and places everything else unplann
 		expect(tasks[0]).toMatchObject({ isolated: true });
 		expect(String(tasks[0]!.name)).toMatch(/^run-atomic-lane-\d+$/);
 		expect(tasks[1]).toMatchObject({ isolated: true });
-		expect(tasks[1]!.name).toMatch(/^storm-implementer-run-.+-\d+$/);
+		expect(tasks[1]!.name).toMatch(/^run-.+-u\d+$/);
 	}
 	// A manual planned item keeps its lane name and its isolation placement.
 	const good = new RunLanes("run-atomic-good");
@@ -298,7 +299,7 @@ test("a planned batch resolves names to lanes and places everything else unplann
 	expect(wrongRole.ok).toBe(true);
 	if (wrongRole.ok) {
 		const tasks = wrongRole.input.tasks as Array<Record<string, unknown>>;
-		expect(tasks[0]!.name).toMatch(/^storm-explorer-run-.+-\d+$/);
+		expect(tasks[0]!.name).toMatch(/^run-.+-u\d+$/);
 		expect(tasks[0]).toMatchObject({ isolated: true });
 		expect(wrongRole.notes?.some(note => note.includes(UNPLANNED_NOTE_TAG) && note.includes("역할"))).toBe(true);
 	}
@@ -341,7 +342,7 @@ test("an unplanned isolated item needs omp isolation on and apply off; a rejecte
 	expect(isolated.ok).toBe(true);
 	if (isolated.ok) {
 		expect(isolated.input).toMatchObject({ isolated: true });
-		expect(isolated.input.name).toMatch(/^storm-implementer-run-.+-\d+$/);
+		expect(isolated.input.name).toMatch(/^run-.+-u\d+$/);
 	}
 	// Two shared writers in one batch are refused before either reserves; no placement serial advanced.
 	const rejected = work.place(
@@ -1414,4 +1415,14 @@ test("decorate: nothing, an empty text, an item with nothing to append to, or a 
 	// No `task` and no `steps`: omp refuses the item itself; there is nothing to append to and nothing is invented.
 	const bare = place(() => "CONTRACT", { agent: "storm-explorer", name: "other" });
 	expect(bare.ok && Object.hasOwn(bare.input, "task")).toBe(false);
+});
+
+test("every handle Storm gives omp survives omp's task-name cut unchanged", () => {
+	// omp keeps `[A-Za-z0-9_-]` and the first 48 characters of a task name; a cut handle comes back as a spawn key no
+	// placement matches, and the spawn is refused.
+	const hostName = (name: string): string => name.trim().replace(/[^A-Za-z0-9_-]+/g, "").slice(0, HOST_TASK_NAME_MAX);
+	const runId = newRunId(Date.parse("2026-12-31T23:59:59.000Z"));
+	for (const handle of [unplannedHandle(runId, 1), unplannedHandle(runId, 99_999), `${runId}-lane-999`]) {
+		expect(hostName(handle)).toBe(handle);
+	}
 });

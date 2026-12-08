@@ -819,7 +819,7 @@ describe("a run through the hooks", () => {
 		const nameless = await omp.emit("tool_call", { toolName: "task", toolCallId: "r-nameless", input: { agent: "storm-explorer", task: "work" } }, main);
 		expect(nameless).not.toHaveProperty("block");
 		expect(verdict(nameless)).toBe("pass");
-		expect(placedName(nameless, "")).toMatch(/^storm-explorer-run-.+-\d+$/);
+		expect(placedName(nameless, "")).toMatch(/^run-.+-u\d+$/);
 		// Nothing of the refused calls reached the run: no spawn row, no worker, no result moved.
 		expect(spawnKeys()).toEqual([e0]);
 		const pending = async () => (await readRun(project.sessionDir, runId))?.results?.every(result => result.state === "pending");

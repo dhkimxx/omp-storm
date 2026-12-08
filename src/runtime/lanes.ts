@@ -297,6 +297,14 @@ const LAPSED_MAX = 256;
  */
 let sessionHandleSerial = 0;
 
+/** omp keeps at most this many characters of a task name (`sanitizeAgentId`); a longer handle comes back cut. */
+export const HOST_TASK_NAME_MAX = 48;
+
+/** The handle of an unplanned item: the run id keeps it unique across processes, `u<n>` within one. */
+export function unplannedHandle(runId: string, serial: number): string {
+	return `${runId}-u${serial}`;
+}
+
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 
 /** Write scope compares as a set of paths, matching the validator's duplicate-tolerant collision check. */
@@ -1798,8 +1806,9 @@ export class RunLanes {
 			if (entry.lane === undefined) {
 				// R4/D6: every unplanned item, auto or manual, gets a handle omp keeps as the spawn key. It carries the run
 				// id: omp dedupes any name the native session has seen, including one an earlier process of the same
-				// session used, so an in-memory counter alone would hand a resumed session a `-2` key R4 must refuse.
-				handle = `${entry.agent}-${this.runId}-${++sessionHandleSerial}`;
+				// session used, so an in-memory counter alone would hand a resumed session a `-2` key R4 must refuse. omp
+				// cuts a task name to 48 characters, so the handle leaves the agent out: `<run id>-u<n>` stays well under it.
+				handle = unplannedHandle(this.runId, ++sessionHandleSerial);
 				this.#assigned.set(handle, {
 					agent: entry.agent,
 					placement,

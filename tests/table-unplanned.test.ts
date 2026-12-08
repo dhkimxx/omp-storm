@@ -42,8 +42,8 @@ test("a reader cannot take a writer's place, even with the same name in one plan
 	const writer = String(tasks[0]!.name);
 	const reader = String(tasks[1]!.name);
 	// Every unplanned item gets its own handle; the director's shared name is not a correlation key (R4).
-	expect(writer).toMatch(/^storm-implementer-run-.+-\d+$/);
-	expect(reader).toMatch(/^storm-explorer-run-.+-\d+$/);
+	expect(writer).toMatch(/^run-.+-u\d+$/);
+	expect(reader).toMatch(/^run-.+-u\d+$/);
 	expect(writer).not.toBe(reader);
 
 	// The reader's hook runs first. It binds its own read placement and reserves nothing.
@@ -135,7 +135,7 @@ test("an unmatched name is unplanned with no role guess; a result id binds its l
 	const unmatched = work.assign({ agent: "storm-implementer", name: "ghost", task: "G" }, p, team, { agentTools });
 	expect(unmatched.ok).toBe(true);
 	if (unmatched.ok) {
-		expect(unmatched.input.name).toMatch(/^storm-implementer-run-.+-\d+$/);
+		expect(unmatched.input.name).toMatch(/^run-.+-u\d+$/);
 		expect(work.admitChecked({ spawnKey: String(unmatched.input.name), agent: "storm-implementer", outcome: "routed" }, { plan: p, config: team })).toMatchObject({ ok: true });
 	}
 	// A result id binds exactly that result of the lane that owns it.
@@ -150,26 +150,26 @@ test("an unmatched name is unplanned with no role guess; a result id binds its l
 	const wrongRoleResult = new RunLanes("run-r5-role-result").assign({ agent: "storm-explorer", name: "api-change", task: "R" }, p, team, { agentTools });
 	expect(wrongRoleResult.ok).toBe(true);
 	if (wrongRoleResult.ok) {
-		expect(wrongRoleResult.input.name).toMatch(/^storm-explorer-run-.+-\d+$/);
+		expect(wrongRoleResult.input.name).toMatch(/^run-.+-u\d+$/);
 		expect(wrongRoleResult.notes?.some(note => note.includes(UNPLANNED_NOTE_TAG) && note.includes("'api-change' 결과가 속한 'api' 레인"))).toBe(true);
 	}
 	// The same for a job lane's result id: it never runs the job and never takes the lane.
 	const jobResult = new RunLanes("run-r5-job-result").assign({ agent: "storm-quick", name: "bench-change", task: "B" }, p, team, { agentTools });
 	expect(jobResult.ok).toBe(true);
 	if (jobResult.ok) {
-		expect(jobResult.input.name).toMatch(/^storm-quick-run-.+-\d+$/);
+		expect(jobResult.input.name).toMatch(/^run-.+-u\d+$/);
 		expect(jobResult.notes?.some(note => note.includes(UNPLANNED_NOTE_TAG) && note.includes("정형 작업"))).toBe(true);
 	}
 	const wrongRole = new RunLanes("run-r5-role").assign({ agent: "storm-explorer", name: "api", task: "R" }, p, team, { agentTools });
 	expect(wrongRole.ok).toBe(true);
 	if (wrongRole.ok) {
-		expect(wrongRole.input.name).toMatch(/^storm-explorer-run-.+-\d+$/);
+		expect(wrongRole.input.name).toMatch(/^run-.+-u\d+$/);
 		expect(wrongRole.notes?.some(note => note.includes(UNPLANNED_NOTE_TAG) && note.includes("역할"))).toBe(true);
 	}
 	const job = new RunLanes("run-r5-job").assign({ agent: "storm-quick", name: "bench", task: "B" }, p, team, { agentTools });
 	expect(job.ok).toBe(true);
 	if (job.ok) {
-		expect(job.input.name).toMatch(/^storm-quick-run-.+-\d+$/);
+		expect(job.input.name).toMatch(/^run-.+-u\d+$/);
 		expect(job.notes?.some(note => note.includes(UNPLANNED_NOTE_TAG) && note.includes("정형 작업"))).toBe(true);
 	}
 	// The same lane twice in one batch keeps its refusal, whether it was named by lane or by result.
@@ -309,7 +309,7 @@ test("an isolated unplanned item is private and runs beside a shared writer (D10
 	expect(isolated.ok).toBe(true);
 	if (isolated.ok) {
 		expect(isolated.input).toMatchObject({ isolated: true });
-		expect(isolated.input.name).toMatch(/^storm-implementer-run-.+-\d+$/);
+		expect(isolated.input.name).toMatch(/^run-.+-u\d+$/);
 	}
 });
 
