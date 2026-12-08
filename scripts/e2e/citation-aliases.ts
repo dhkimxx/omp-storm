@@ -11,7 +11,7 @@
  */
 import { FACT_CLAIM, FACT_FILE, FACT_LINE, seedFact } from "./typed-fixture.ts";
 import { APPROVE } from "../../src/proposals/present.ts";
-import { choose, LlmCursor, prepare, startFakeLlm, Suite, type Step } from "./harness.ts";
+import { choose, endedRun, LlmCursor, prepare, startFakeLlm, Suite, type Step, until, waitingRun } from "./harness.ts";
 import { installProfile, Sessions } from "./phase1-kit.ts";
 
 const env = prepare("storm-e2e-citation-aliases", 18907);
@@ -72,7 +72,10 @@ async function main(): Promise<void> {
 				{ wait: true },
 			];
 			await rpc.turn(`E2E-STEPS ${JSON.stringify(steps)}`, 240_000);
-			const run = await files.finishedRun(before, 240_000);
+			// The invalid coordinate keeps its row unmet, so the run stays open waiting for the user. Its record is
+			// complete enough to judge, and /storm stop closes it after the checks.
+			const opened = await until(() => files.runs().find(candidate => !before.has(candidate.runId)), 30_000, "the citation run to open");
+			const run = await waitingRun(files, opened.runId, undefined, 120_000);
 			const row = (id: string) => (run.results ?? []).find(result => result.id === id);
 			const accepted = cases.filter(item => item.lane !== "alias-invalid").map(item => row(`${item.lane}-answer`)?.state);
 			check(
@@ -91,6 +94,9 @@ async function main(): Promise<void> {
 				invalid?.state !== "accepted" && (invalid?.reason ?? "").trim() !== "",
 				JSON.stringify(invalid ?? null),
 			);
+			await rpc.prompt("/storm stop");
+			const ended = await endedRun(files, run.runId, 60_000);
+			check("the stop closed the run that waited on the unmet answer", ended.status === "stopped" && ended.endReason === "interrupted", `${ended.status}/${ended.endReason ?? "?"}`);
 		});
 	}, 400_000);
 

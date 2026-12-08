@@ -9,8 +9,8 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { APPROVE } from "../../src/proposals/present.ts";
 import {
-	choose, CLOSEOUT_DETAIL, CLOSEOUT_HEADING, closeoutOf, linkPlugin, LlmCursor, modelsYml, persistedStormRecords, prepare, PROFILE_CONFIG, Rpc, StormFiles, stormRecords,
-	Suite, startFakeLlm, TEAM_PROVIDERS, until,
+	choose, closeoutRecords, linkPlugin, LlmCursor, modelsYml, prepare, PROFILE_CONFIG, Rpc, StormFiles, stormRecords,
+	Suite, startFakeLlm, TEAM_PROVIDERS,
 } from "./harness.ts";
 
 const env = prepare("storm-e2e-checkpoint", 18569);
@@ -60,15 +60,11 @@ try {
 				// The team config's `rounds: 0` is an explicit limit: one round, recorded and reported as the round limit.
 				suite.check("the config's rounds limit ends the run at its round limit", first.endReason === "round-limit" && first.maxRounds === 1 && first.turns === 1,
 					`${first.status}/${first.endReason} turns=${first.turns} maxRounds=${first.maxRounds}`);
-				// The index line that ends `finishedRun` is written before the settled-run message reaches the host; wait for it.
-				const card = await until(() => closeoutOf(original.frames, first.runId), 30_000, "the stopped run's closeout").catch(() => undefined);
-				suite.check("the stopped run leaves one whole closeout card with its status pointer", card !== undefined &&
-					card.details?.kind === "closeout" && card.details.runId === first.runId && card.text.includes(CLOSEOUT_DETAIL) &&
-					stormRecords(original.frames).filter(record => record.text.includes(CLOSEOUT_HEADING)).length === 1,
-					JSON.stringify(card ?? null).slice(0, 800));
-				// The host may write its transcript lazily: ask again now that the run has ended.
-				const sessionFile = (await original.identify()).sessionFile;
-				return { resume: original.sessionId, sessionDir: original.sessionDir, first, sessionFile, cardText: card?.text ?? "" };
+				// The index line that ends `finishedRun` is written before the settled-run facts reach the host, so the
+				// facts turn, when it comes, arrives after the record is final. The end itself posts no closeout.
+				suite.check("the stopped run draws no closeout card in the conversation", closeoutRecords(original.frames).length === 0,
+					`${closeoutRecords(original.frames).length} closeout record(s)`);
+				return { resume: original.sessionId, sessionDir: original.sessionDir, first };
 			} finally {
 				await original.close();
 			}
@@ -77,18 +73,12 @@ try {
 		const resumed = new Rpc(env, choose("끝나지 않은 실행 이어 가기"), { model, resume: identity.resume, sessionDir: identity.sessionDir });
 		try {
 			await resumed.ready();
-			const savedRecords = identity.sessionFile === undefined ? [] : persistedStormRecords(identity.sessionFile).filter(record => record.details?.runId === identity.first.runId);
-			const saved = savedRecords.length === 1 ? savedRecords[0] : undefined;
-			suite.check("the closeout survives the restart as saved plain text with its validated metadata", saved !== undefined &&
-				saved.text.trimStart().startsWith(`### ${CLOSEOUT_HEADING}`) && saved.text.includes(CLOSEOUT_DETAIL) &&
-				saved.details?.kind === "closeout" && Array.isArray(saved.details.info) && identity.cardText.includes(saved.text.trim().slice(-40)),
-				JSON.stringify(saved ?? { sessionFile: identity.sessionFile ?? "unknown", records: savedRecords.length }).slice(0, 800));
 			const files = new StormFiles(env, resumed.sessionId);
 			const statusFrom = resumed.frames.length;
 			await resumed.prompt("/storm status");
 			const status = stormRecords(resumed.frames, statusFrom).at(-1)?.text ?? "";
-			suite.check("after the restart the status view still names the stopped run and its retried lane; the card listed no receipts", status.includes(identity.first.runId) &&
-				status.includes("retry") && !identity.cardText.includes("잡 영수증"), status.slice(0, 1200));
+			suite.check("after the restart the status view still names the stopped run and its retried lane", status.includes(identity.first.runId) &&
+				status.includes("retry"), status.slice(0, 1200));
 			const before = files.runIds();
 			await resumed.prompt("/storm");
 			const second = await files.finishedRun(before, 30_000);

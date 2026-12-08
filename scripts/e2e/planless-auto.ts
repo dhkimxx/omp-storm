@@ -12,12 +12,12 @@
  * Usage:
  *   E2E_PORT=18901 E2E_WORK=/tmp/storm-e2e-planless-auto ./node_modules/.bin/bun scripts/e2e/planless-auto.ts
  */
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { RunRecord } from "../../src/types.ts";
 import { NO_DECLARED_RESULTS } from "../../src/runtime/result-facts.ts";
 import { HANDOFF_HEAD, HANDOFF_NO_RESULTS } from "../../src/runtime/resume.ts";
-import { closeoutOf, customMessage, LlmCursor, prepare, startFakeLlm, Suite, type Frame, type Step, until } from "./harness.ts";
+import { endedRun, closeoutRecords, customMessage, LlmCursor, prepare, startFakeLlm, stormRecords, Suite, type Frame, type Step, until, waitingRun } from "./harness.ts";
 import { installProfile, Sessions } from "./phase1-kit.ts";
 import { FACT_FILE, seedFact } from "./typed-fixture.ts";
 
@@ -60,20 +60,25 @@ async function main(): Promise<void> {
 					],
 				},
 				{ wait: true },
+				// A plan-less writer changed the shared tree: Storm drives the review round, and a verdict closes it.
+				{ task: ["storm-reviewer"], as: "Review", say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
 			];
 			const prompt = `E2E-STEPS ${JSON.stringify(steps)}`;
 			const from = rpc.frames.length;
 			await rpc.turn(prompt, 120_000);
 			const run = await files.finishedRun(before, 180_000);
 			const frames = rpc.frames.slice(from);
-			const closeout = await until(() => closeoutOf(rpc.frames, run.runId), 10_000, "the plan-less closeout").catch(() => undefined);
+			const statusFrom = rpc.frames.length;
+			await rpc.prompt("/storm status");
+			const status = stormRecords(rpc.frames, statusFrom).at(-1)?.text ?? "";
 			const routed = run.spawns.filter(spawn => spawn.outcome !== "blocked");
-			const solo = routed[0]?.spawnKey;
+			const writer = routed.find(spawn => spawn.agent === "storm-implementer");
+			const solo = writer?.spawnKey;
 			check("the first task call opened a run with no plan", run.plan === undefined && run.request === prompt, `plan=${JSON.stringify(run.plan ?? null)} request=${(run.request ?? "").slice(0, 40)}`);
 			check(
 				"its item ran as an unplanned worker and wrote the one file alone",
-				routed.length === 1 && routed[0]?.lane === undefined && routed[0]?.agent === "storm-implementer" && existsSync(join(env.project, SOLO)),
-				JSON.stringify({ spawns: run.spawns.map(spawn => [spawn.spawnKey, spawn.lane, spawn.outcome, spawn.code]), file: existsSync(join(env.project, SOLO)) }),
+				routed.filter(spawn => spawn.agent === "storm-implementer" && spawn.lane === undefined).length === 1 && existsSync(join(env.project, SOLO)),
+				JSON.stringify({ spawns: run.spawns.map(spawn => [spawn.spawnKey, spawn.lane, spawn.agent, spawn.outcome, spawn.code]), file: existsSync(join(env.project, SOLO)) }),
 			);
 			check("the call named the worker's handle, which is its native id", solo !== undefined && (asyncResults(frames).includes(solo) || toolResults(frames, "task").some(result => result.includes(solo))), `solo=${solo ?? "none"}`);
 			const kept = (run.unplanned ?? []).length;
@@ -84,14 +89,16 @@ async function main(): Promise<void> {
 			);
 			check(
 				"a second call with two shared writers is refused as a batch and starts nothing",
-				toolResults(frames, "task").some(result => result.includes("[storm:lane-write]")) && delivered(llm, pairMarker) === 0 && run.spawns.length === 1 && files.runIds().size === before.size + 1,
-				`laneWrite=${toolResults(frames, "task").some(result => result.includes("[storm:lane-write]"))} pairChildren=${delivered(llm, pairMarker)} spawns=${run.spawns.length} runs=${files.runIds().size}/${before.size + 1}`,
+				toolResults(frames, "task").some(result => result.includes("[storm:lane-write]")) && delivered(llm, pairMarker) === 0 &&
+					run.spawns.filter(spawn => spawn.agent === "storm-implementer").length === 1 && files.runIds().size === before.size + 1,
+				`laneWrite=${toolResults(frames, "task").some(result => result.includes("[storm:lane-write]"))} pairChildren=${delivered(llm, pairMarker)} writerSpawns=${run.spawns.filter(spawn => spawn.agent === "storm-implementer").length} runs=${files.runIds().size}/${before.size + 1}`,
 			);
 			check(
-				"the closeout says there are no declared results and shows the worker count",
-				closeout !== undefined && closeout.text.includes(NO_DECLARED_RESULTS) && closeout.text.includes("워커 1"),
-				closeout?.text.slice(-500) ?? "no closeout",
+				"the status view says there are no declared results and shows the worker count",
+				status.includes(NO_DECLARED_RESULTS) && status.includes("워커 2"),
+				status.slice(0, 1200) || "no status",
 			);
+			check("the run's end posts no closeout in the conversation", closeoutRecords(frames).length === 0, `${closeoutRecords(frames).length} closeout record(s)`);
 			check("the run ended clean after its one worker settled", run.endedAt !== undefined && run.status !== "running", `${run.status}/${run.endReason ?? "?"}`);
 		});
 		check("the solo worker's child request reached the provider", delivered(llm, "E2E-CHILD-WRITE " + SOLO) >= 1, `children=${delivered(llm, "E2E-CHILD-WRITE " + SOLO)}`);
@@ -119,7 +126,7 @@ async function main(): Promise<void> {
 		});
 	}, 240_000);
 
-	await suite.step("a run that ends with its worker still running is stoppable, and continue hands it off", async () => {
+	await suite.step("an interrupted plan-less run waits, and only after /storm stop does continue hand it off", async () => {
 		const llm = new LlmCursor(env);
 		let stopped: RunRecord | undefined;
 		await sessions.open(() => undefined, async (rpc, files) => {
@@ -128,18 +135,48 @@ async function main(): Promise<void> {
 				{ tasks: [{ agent: "storm-explorer", task: "Slow read", say: `E2E-CHILD-DELAY 8000 E2E-CHILD-READ ${FACT_FILE} E2E-CHILD-CLAIM slow-done` }] },
 			];
 			await rpc.prompt(`E2E-STEPS ${JSON.stringify(steps)}`, 120_000);
-			await until(() => files.runs().find(run => !before.has(run.runId) && run.status === "running"), 20_000, "the plan-less run to open");
-			// The user stops the turn while its worker still runs: the run ends unfinished and resumable.
+			const opened = await until(() => files.runs().find(run => !before.has(run.runId) && run.status === "running"), 20_000, "the plan-less run to open");
+			// The user stops the turn while its worker still runs: the run stays open in an interrupt wait.
 			rpc.send({ type: "abort" });
-			stopped = await files.finishedRun(before, 30_000);
+			const waiting = await waitingRun(files, opened.runId, "interrupt", 30_000);
 			check(
-				"the run has no plan and stopped unfinished, with its worker still running",
-				stopped.plan === undefined && (stopped.status === "stopped" || stopped.status === "budget-exceeded") && stopped.endedAt !== undefined,
-				`${stopped.status}/${stopped.endReason ?? "?"} plan=${JSON.stringify(stopped.plan ?? null)}`,
+				"the interrupted run stays open in an interrupt wait, with no plan",
+				waiting.runId === opened.runId && waiting.waiting?.cause === "interrupt" && waiting.plan === undefined && waiting.endedAt === undefined,
+				`${waiting.status}/${waiting.waiting?.cause ?? "?"} plan=${JSON.stringify(waiting.plan ?? null)}`,
 			);
-			const stoppedId = stopped.runId;
-			const beforeContinue = files.runIds();
-			const from = rpc.frames.length;
+			const beforeOpenContinue = files.runIds();
+			const keep = "e2e-planless-open.txt";
+			let from = rpc.frames.length;
+			// The continue answer, then work that keeps the open run from closing on a quiet turn.
+			await rpc.turn(
+				`E2E-STEPS ${JSON.stringify([
+					{ storm: { action: "continue" } },
+					{ tasks: [{ agent: "storm-implementer", task: "Keep the run open", say: `E2E-CHILD-WRITE ${keep}` }] },
+				])}`,
+				120_000,
+			);
+			const openReply = toolResults(rpc.frames.slice(from), "storm").at(-1) ?? "";
+			check(
+				"continue while the run is open starts nothing and says the open run continues",
+				openReply.includes("그대로 이어집니다") && files.runIds().size === beforeOpenContinue.size,
+				`reply=${openReply.slice(0, 300)} runs=${files.runIds().size}/${beforeOpenContinue.size}`,
+			);
+			check("the open run's own worker kept it going", existsSync(join(env.project, keep)), `file=${existsSync(join(env.project, keep))}`);
+
+			// The user ends it instead; the run closes once its live worker is drained.
+			await rpc.prompt("/storm stop");
+			const ended = await endedRun(files, opened.runId, 60_000);
+			stopped = ended;
+			check(
+				"the stopped run ended interrupted, still with no plan",
+				ended.status === "stopped" && ended.endReason === "interrupted" && ended.plan === undefined,
+				`${ended.status}/${ended.endReason ?? "?"} plan=${JSON.stringify(ended.plan ?? null)}`,
+			);
+			rmSync(join(env.project, keep), { force: true });
+
+			const stoppedId = ended.runId;
+			const beforeHandoff = files.runIds();
+			from = rpc.frames.length;
 			await rpc.turn(`E2E-STEPS ${JSON.stringify([{ storm: { action: "continue" } }])}`, 120_000);
 			const reply = toolResults(rpc.frames.slice(from), "storm").at(-1) ?? "";
 			const continued = [...files.runs()].find(run => run.resumeOf === stoppedId);
@@ -149,9 +186,9 @@ async function main(): Promise<void> {
 				reply.slice(0, 500),
 			);
 			check(
-				"it opened a new run that resumes the stopped one with no plan",
-				continued !== undefined && continued.plan === undefined && files.runIds().size > beforeContinue.size,
-				`continued=${continued?.runId ?? "none"} plan=${JSON.stringify(continued?.plan ?? null)} runs=${files.runIds().size - beforeContinue.size}`,
+				"after the stop it opened a new run that resumes the stopped one with no plan",
+				continued !== undefined && continued.plan === undefined && files.runIds().size > beforeHandoff.size,
+				`continued=${continued?.runId ?? "none"} plan=${JSON.stringify(continued?.plan ?? null)} runs=${files.runIds().size - beforeHandoff.size}`,
 			);
 		});
 		check("the handoff opened after the slow worker's run had ended", stopped !== undefined && llm.of("main").length > 0, `stopped=${stopped?.runId ?? "none"}`);

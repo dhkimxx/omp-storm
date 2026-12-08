@@ -26,6 +26,7 @@ import { endLabel } from "../../src/runtime/rounds.ts";
 import {
 	cancelAll,
 	choose,
+	closeoutRecords,
 	type Frame,
 	LlmCursor,
 	linkPlugin,
@@ -159,6 +160,7 @@ try {
 			check("it was opened inside the user's turn: no handoff message, no dialog", resumed.dialogs.length === 0 && cursor.of("main").every(entry => !entry.users.some(text => text.includes("<storm-run "))),
 				JSON.stringify(resumed.dialogs));
 			check("the interrupted run's record is unchanged by the continuation", files.run(killed.runId)?.endReason === "host-ended" && files.run(killed.runId)?.status === "stopped");
+			check("neither the interruption nor the continuation drew a closeout in the conversation", closeoutRecords(resumed.frames).length === 0, `${closeoutRecords(resumed.frames).length} closeout record(s)`);
 			check("no AI worker was needed", cursor.of("child").length === 0);
 		} finally {
 			const code = await resumed.close();

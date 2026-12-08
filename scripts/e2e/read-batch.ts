@@ -13,7 +13,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { NO_DECLARED_RESULTS } from "../../src/runtime/result-facts.ts";
-import { closeoutOf, customMessage, LlmCursor, prepare, PROFILE_CONFIG, startFakeLlm, Suite, type Frame, type Step, until } from "./harness.ts";
+import { closeoutRecords, customMessage, LlmCursor, prepare, PROFILE_CONFIG, startFakeLlm, stormRecords, Suite, type Frame, type Step } from "./harness.ts";
 import { installProfile, Sessions } from "./phase1-kit.ts";
 import { FACT_FILE, seedFact } from "./typed-fixture.ts";
 
@@ -55,7 +55,9 @@ async function main(): Promise<void> {
 			await rpc.turn(prompt, 180_000);
 			const run = await files.finishedRun(before, 180_000);
 			const frames = rpc.frames.slice(from);
-			const closeout = await until(() => closeoutOf(rpc.frames, run.runId), 10_000, "the closeout").catch(() => undefined);
+			const statusFrom = rpc.frames.length;
+			await rpc.prompt("/storm status");
+			const status = stormRecords(rpc.frames, statusFrom).at(-1)?.text ?? "";
 			const routed = run.spawns.filter(spawn => spawn.outcome !== "blocked");
 			const taskResults = frames.filter(frame => frame.type === "tool_execution_end" && frame.toolName === "task").map(text).join("\n");
 			const children = llm.of("child");
@@ -67,10 +69,11 @@ async function main(): Promise<void> {
 			check("the run records six agents and their spend", (run.agents ?? []).length === COUNT && (run.costUsd ?? 0) > 0, `agents=${run.agents?.length ?? 0} cost=${run.costUsd}`);
 			check("the run's own record holds no plan and no result rows", run.plan === undefined && (run.results ?? []).length === 0, JSON.stringify(run.results ?? null));
 			check(
-				"the views say there are no declared results and name the six workers",
-				closeout !== undefined && closeout.text.includes(NO_DECLARED_RESULTS) && closeout.text.includes("워커 6"),
-				closeout?.text.slice(-500) ?? "no closeout",
+				"the status view says there are no declared results and names the six workers",
+				status.includes(NO_DECLARED_RESULTS) && status.includes("워커 6"),
+				status.slice(0, 1200) || "no status",
 			);
+			check("the run's end drew no closeout in the conversation", closeoutRecords(rpc.frames, from).length === 0, `${closeoutRecords(rpc.frames, from).length} closeout record(s)`);
 			const noticed = llm.of("main").some(entry => entry.notes.some(note => note.includes("결과와 무관한 도착"))) || frames.some(frame => customMessage(frame) === "async-result" && JSON.stringify(frame).includes("결과와 무관한 도착"));
 			check("no delivery is told as 결과와 무관한 도착: Storm placed every one of them", !noticed, "");
 			// omp's ceiling is three concurrent requests; the fake provider holds each first reply two seconds.

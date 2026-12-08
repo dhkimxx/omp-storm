@@ -37,6 +37,7 @@ import {
 	type Answer,
 	cancelAll,
 	choose,
+	closeoutRecords,
 	customMessage,
 	type Frame,
 	LlmCursor,
@@ -225,6 +226,7 @@ async function scenario(label: string, how: "wait" | "pushed"): Promise<void> {
 		);
 		const pinAgent = (run.agents ?? []).find(agent => agent.id === pinNative);
 		check(`${label}: the worker ends idle with its follow-up counted`, pinAgent?.state === "idle" && (pinAgent.followUps ?? 0) >= 1, JSON.stringify(pinAgent));
+		check(`${label}: the run's end posts no closeout in the conversation`, closeoutRecords(rpc.frames).length === 0, `${closeoutRecords(rpc.frames).length} closeout record(s)`);
 	});
 }
 
