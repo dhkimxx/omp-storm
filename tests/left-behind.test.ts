@@ -146,14 +146,16 @@ describe("the end of a command is an empty process group", () => {
 
 	test("a timeout whose leader dies on SIGTERM still kills a member that ignores it", async () => {
 		const cwd = await tempRoot();
-		const result = await run(cwd, leader(descendant({ lateMs: 1_500, ignoreTerm: true }), { stay: true }), 300, undefined, DEFAULT_TIMINGS);
+		// The timeout leaves a loaded machine time to start the member before SIGTERM; SIGKILL follows the 1s grace, well
+		// before the member's late write.
+		const result = await run(cwd, leader(descendant({ lateMs: 3_000, ignoreTerm: true }), { stay: true }), 1_000, undefined, DEFAULT_TIMINGS);
 		const pid = await pidIn(cwd);
 		strays.push(pid);
 		expect(result.status).toBe("timed-out");
 		expect(result.processEnded).toBe(true);
 		expect(alive(pid)).toBe(false);
 		// The SIGKILLed member would have written late.txt by now had the grace let it live; only the real clock proves it did not.
-		await Bun.sleep(700);
+		await Bun.sleep(2_000);
 		expect(await exists(path.join(cwd, "late.txt"))).toBe(false);
 	}, 15_000);
 
