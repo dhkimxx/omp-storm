@@ -51,7 +51,7 @@ import { applySlotPick, entryForPick, modelSlotRows, slotCurrent } from "./setup
 import { type ModelEntry, parseModelEntry } from "./selector.ts";
 import { isApproved, loadProjectState, type ProjectEnv, type ProjectState } from "./state.ts";
 import type { RunRequestResult } from "./tool/host.ts";
-import type { AgentEntry, AnalysisContext, ApprovalScope, ConfigLoad, ExplicitSettings, FormData, InfoLine, ModelInfo, Proposal, ProposalKind, RoleId, RollbackOption, RunRecord, RunSpec, StatusView, StormConfig, TrialView, UiChoiceRow, UiContext, UiPort } from "./types.ts";
+import type { AgentEntry, AnalysisContext, ApprovalScope, ConfigLoad, ExplicitSettings, FormData, InfoLine, LiveRunRecord, ModelInfo, Proposal, ProposalKind, RoleId, RollbackOption, RunRecord, RunSpec, StatusView, StormConfig, TrialView, UiChoiceRow, UiContext, UiPort } from "./types.ts";
 
 export interface FlowEnv extends ProjectEnv {
 	ompBin: string;
@@ -60,8 +60,8 @@ export interface FlowEnv extends ProjectEnv {
 	registry: { getAll(kind?: string): unknown[]; getAvailable(kind?: string): unknown[] };
 	activeTools: string[];
 	now: () => number;
-	/** The Storm run active in this session, for status. */
-	activeRun?: () => RunRecord | undefined;
+	/** The Storm run active in this session, for status, with the controller's view-only fields attached. */
+	activeRun?: () => LiveRunRecord | undefined;
 	/** The live phase of that run, for views; undefined when the controller cannot say. Never persisted. */
 	activePhase?: () => RunPhase | undefined;
 	/** The current graph's aliases, from that run's live timeline. */
@@ -748,6 +748,7 @@ async function statusView(env: FlowEnv, state: ProjectState, opts: { quota: bool
 	]);
 	const usage = readUsage({ dbPath: env.statsDb ?? statsDbPath(), windowDays: 1, now });
 	const run = env.activeRun?.();
+	const reviewNeeded = run?.reviewNeeded;
 	/** Only an active run has a phase; an absent callback or undefined means no phase is claimed. */
 	const runPhase = run ? env.activePhase?.() : undefined;
 	const agents = env.agents?.() ?? [];
@@ -769,6 +770,7 @@ async function statusView(env: FlowEnv, state: ProjectState, opts: { quota: bool
 		...(quota ? { quota } : {}),
 		...(run ? { run } : {}),
 		...(runPhase ? { runPhase } : {}),
+		...(reviewNeeded !== undefined ? { reviewNeeded } : {}),
 		...(last ? { lastRun: last } : {}),
 		...(trials.length ? { trials } : {}),
 		...(quotaMarks.length ? { quotaMarks } : {}),

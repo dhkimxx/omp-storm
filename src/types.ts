@@ -702,6 +702,11 @@ export interface StatusView {
 	setAside?: number;
 	/** View-only: workers still finishing after the end was decided, and when the wait began. */
 	settling?: { workers: number; since: string };
+	/**
+	 * View-only: rows (or the run itself, when it holds none) still waiting on the review that keeps the gate from
+	 * passing. The live controller fills it for a stalled wait; a record read from disk never carries it.
+	 */
+	reviewNeeded?: number;
 	/** The most recent finished run. */
 	lastRun?: RunRecord;
 	/** Bounded final facts, supplied only after the model status caller validates the run's native session and target. */
@@ -722,6 +727,12 @@ export interface StatusView {
 	/** A newer Storm installed on disk than the one this process runs (`/restart` loads it). */
 	newerVersion?: string;
 }
+
+/**
+ * A live run's record plus the view-only facts the controller knows: the same fields `StatusView` carries beside the
+ * record, attached to it so the status line and `/storm status` read one object. Never written to disk.
+ */
+export type LiveRunRecord = RunRecord & Pick<StatusView, "runRound" | "setAside" | "settling" | "reviewNeeded">;
 
 /** An omp setting that does not fit the approved team. Storm shows it with a copy-ready command and never changes it. */
 export interface OmpAdvice {

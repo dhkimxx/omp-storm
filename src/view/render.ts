@@ -391,7 +391,9 @@ interface StatusState {
 function statusState(view: StatusView, resume: boolean, resumeAction = true): StatusState {
 	if (view.run) {
 		// The record says the run waits; a dialog inside a turn (`waiting-user`) is not this wait.
-		const waiting = view.run.waiting === undefined ? undefined : waitingLook(view.run, view.runPhase ?? "between-rounds");
+		const waiting = view.run.waiting === undefined
+			? undefined
+			: waitingLook(view.run, view.runPhase ?? "between-rounds", view.reviewNeeded);
 		if (waiting !== undefined) return { label: waiting.label, tone: waiting.tone };
 		const phase = view.runPhase ? RUN_APPEARANCE[view.runPhase] : undefined;
 		// Without a phase the record's status is all that is known; a phase name is never invented.
@@ -595,8 +597,10 @@ function waitingLines(run: RunRecord, view: StatusView, now: number): Array<{ te
 		const since = isoText(wait.since).split(" ").at(-1) ?? isoText(wait.since);
 		const active = Math.floor(Math.max(0, activeMs(run, now)) / 60_000);
 		out.push({ text: `- 대기 원인: ${waitCauseText(wait.cause, counts)} · 대기 시작 ${since} · 활성 시간 ${active}분`, tone: "warning" });
-		if (wait.cause === "stalled" && counts.reviewable > 0) {
-			out.push({ text: `- 리뷰 필요 ${counts.reviewable} · 감독에게 리뷰를 시키면 이어집니다`, tone: "warning" });
+		// Accepted rows wait on the run's review too; the controller's count names them, the rows alone would not (4.3절 (다)).
+		const reviewNeeded = view.reviewNeeded ?? (counts.reviewable > 0 ? counts.reviewable : undefined);
+		if (wait.cause === "stalled" && reviewNeeded !== undefined) {
+			out.push({ text: `- 리뷰 필요 ${Math.max(1, Math.floor(reviewNeeded))} · 감독에게 리뷰를 시키면 이어집니다`, tone: "warning" });
 		}
 		if (view.setAside !== undefined && view.setAside > 0) {
 			out.push({ text: `- 미뤄 둔 결과 ${Math.floor(view.setAside)}건 · 다시 시키면 이어집니다`, tone: "warning" });

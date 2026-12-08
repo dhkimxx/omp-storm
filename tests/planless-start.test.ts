@@ -10,6 +10,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AcquireRunLeaseInput, LeaseMode, LeaseRecord, LeaseSnapshot, RunLease } from "../src/runtime/lease.ts";
 import { resetAgents } from "../src/runtime/agents.ts";
+import { FACTS_TYPE } from "../src/runtime/briefing.ts";
 import { resetCloseoutChoices } from "../src/runtime/closeout.ts";
 import { type PlanlessStart, RunController, noteRunSpawn } from "../src/runtime/controller.ts";
 import { activeLedgerRun, recordCost, resetLedger } from "../src/runtime/ledger.ts";
@@ -18,9 +19,9 @@ import { readRun, runIds, writeRun } from "../src/runtime/run.ts";
 import { resultContractIdentity } from "../src/runtime/result-evidence.ts";
 import { stopWords } from "../src/runtime/rounds.ts";
 import { unplannedNotice } from "../src/runtime/unplanned.ts";
-import type { RunPlan, RunSpec, StormConfig } from "../src/types.ts";
+import type { AgentEntry, RunPlan, RunSpec, StormConfig } from "../src/types.ts";
 import { FIXTURE_SESSION_ID, agentEntry, approvedState, spawnRecord, treeOf } from "./fixtures.ts";
-import { SESSION_TEAM, fakeSession, type SessionOptions } from "./fake-session.ts";
+import { SESSION_TEAM, fakeSession, until, type SessionOptions } from "./fake-session.ts";
 import { scriptedUi } from "./support.ts";
 
 let root: string;
@@ -76,6 +77,46 @@ describe("the plan-less automatic start (R9)", () => {
 		// The in-flight turn is round one; the batch is placed by the same handler, so the run waits for nothing else.
 		expect(h.timers.pending()).toBe(0);
 		await h.controller.finish("shutdown");
+	});
+
+	test("the turn that opened a plan-less run cannot end it on its own quiet end", async () => {
+		const h = session();
+		h.controller.onAgentStart();
+		const opened = await h.controller.startPlanless(h.ctx, ask("고쳐 줘"), start("write"));
+		if (!opened.ok) throw new Error(opened.reason);
+		// The tool call was the turn's last step: the batch placed no work and changed nothing.
+		await h.controller.onAgentEnd({}, h.ctx);
+		await until(() => h.controller.waiting() !== undefined);
+		// The opening user turn is not the run's own round: the run waits for what it placed or the user's next word.
+		expect(h.controller.directing()).toBe(true);
+		expect(h.controller.active()).toMatchObject({ status: "running", waiting: { cause: "stalled" } });
+		expect((await readRun(h.sessionDir, opened.runId))?.endedAt).toBeUndefined();
+		expect(h.sent).toEqual([]);
+		// The run stays the session's open run: the next user message continues it rather than opening another.
+		expect(h.controller.runId()).toBe(opened.runId);
+		await h.controller.finish("shutdown");
+	});
+
+	test("a read worker that ended in the opening turn still leaves a quiet no-changes end", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		h.controller.onAgentStart();
+		const opened = await h.controller.startPlanless(h.ctx, ask("이 저장소가 뭐야"), start("read"));
+		if (!opened.ok) throw new Error(opened.reason);
+		// The turn answered by running an explorer that changed nothing: the work it placed is what it did.
+		noteRunSpawn(opened.runId, spawnRecord({ spawnKey: "Read", agent: "storm-explorer" }));
+		agents.push(agentEntry({ id: "Read", name: "storm-explorer", role: "explorer", state: "idle", requests: 1, lastActivityAt: Date.now() }));
+		await h.controller.onAgentEnd({}, h.ctx);
+		await until(async () => (await readRun(h.sessionDir, opened.runId))?.status !== "running");
+		// A quiet automatic run: no wait, no facts turn, no transcript summary (3.4절 표 4번, 6.1절).
+		expect(await readRun(h.sessionDir, opened.runId)).toMatchObject({ status: "ended", endReason: "no-changes" });
+		expect(h.controller.waiting()).toBeUndefined();
+		const factsSent = h.sentMessages.filter(entry => {
+			const message = entry.message;
+			return typeof message === "object" && message !== null && "customType" in message && message.customType === FACTS_TYPE;
+		});
+		expect(factsSent).toEqual([]);
+		expect(h.summaries()).toBe(0);
 	});
 
 	test("the lease is what the batch needs: a read-only batch stays a reader, a writer batch takes the write claim", async () => {
@@ -299,6 +340,28 @@ describe("continuing a run with nothing to carry (R12)", () => {
 		if (!result.ok) throw new Error(result.reason);
 		expect(result.continued).toMatchObject({ mode: "handoff", from: first.runId, kept: 0, reopened: 0, open: [] });
 		expect(h.controller.active()?.plan).toBeUndefined();
+		await h.controller.finish("shutdown");
+	});
+
+	test("a handoff opened inside the user's turn waits instead of ending before its own first round", async () => {
+		const h = session();
+		const first = await h.controller.startPlanless(h.ctx, ask("고쳐 줘"), {
+			turnStartedAt: Date.now() - 1_000,
+			deadline: Date.now() + 60_000,
+			lease: "read",
+		});
+		if (!first.ok) throw new Error(first.reason);
+		await h.controller.finish("interrupted");
+		h.controller.onAgentStart();
+		const result = await h.controller.continueInTurn(h.ctx, "이어서", Date.now() + 60_000);
+		if (!result.ok) throw new Error(result.reason);
+		// The tool call was the turn's last step: the handoff has had no round to carry it yet.
+		await h.controller.onAgentEnd({}, h.ctx);
+		await until(() => h.controller.waiting() !== undefined);
+		expect(h.controller.directing()).toBe(true);
+		expect(h.controller.active()).toMatchObject({ status: "running", resumeOf: first.runId, waiting: { cause: "stalled" } });
+		expect((await readRun(h.sessionDir, h.controller.runId()!))?.endedAt).toBeUndefined();
+		expect(h.sent).toEqual([]);
 		await h.controller.finish("shutdown");
 	});
 

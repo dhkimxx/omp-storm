@@ -8,6 +8,7 @@ import { configHash } from "../src/config/canonical.ts";
 import { DIRECTOR_DRAIN_WARNING, DIRECTOR_EDIT_ENDS, DIRECTOR_WRITE_ENDING } from "../src/runtime/arbiter.ts";
 import type { AttemptReport } from "../src/runtime/attempt-report.ts";
 import { tokens } from "../src/report/agents.ts";
+import { waitingLook } from "../src/view/appearance.ts";
 import { directorRead, noteChildRead } from "../src/policy/reads.ts";
 import { listAgents, noteAgentParked, noteAgentStart, resetAgents } from "../src/runtime/agents.ts";
 import { resetCloseoutChoices, takeCloseoutChoice } from "../src/runtime/closeout.ts";
@@ -1577,6 +1578,59 @@ describe("lease, drain and required checks", () => {
 		expect(existsSync(path.join(root, "check-count"))).toBe(false);
 		expect((await readRun(h.sessionDir, runId))?.endReason).toBeUndefined();
 		await h.controller.finish("shutdown");
+	});
+});
+
+describe("a stalled wait that still owes a review", () => {
+	const REPORT = "review-report.json";
+	const REPORT_TEXT = '{"total": 42}\n';
+	test("names the review even when every declared row is already accepted", async () => {
+		const agents: AgentEntry[] = [];
+		let tree = TREE0;
+		const h = session({ agents, tree: () => treeAt(tree) });
+		const runId = await h.start();
+		const plan = planFor(
+			[
+				{ name: "read", kind: "explore", role: "explorer", results: [{ id: "answer", kind: "answer", criterion: "cite the source", path: REPORT, contains: '"total": 42' }] },
+				{ name: "write", kind: "code", role: "implementer", files: ["x.txt"] },
+			],
+			{ explorer: 1, implementer: 1 },
+		);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		await writeFile(path.join(root, REPORT), REPORT_TEXT);
+		expect(
+			await h.controller.prepareAttempt({ runId, lane: "read", spawnKey: "Read", parentId: "main", dispatch: "d-r", followUp: false, artifactMode: "shared", startedAt: T0 }),
+		).toEqual({ ok: true });
+		await h.controller.settleAttempt({
+			runId,
+			lane: "read",
+			spawnKey: "Read",
+			parentId: "main",
+			dispatch: "d-r",
+			startedAt: T0,
+			observedAt: T0 + 1,
+			report: report({ runId, spawnKey: "Read", attemptId: "job:j-r:Read" }),
+			reportText: "The total is 42 (review-report.json:1).",
+			citations: [{ path: REPORT, line: 1 }],
+		});
+		agents.push(writer({ id: "Impl", name: "storm-implementer", role: "implementer" }));
+		await writeFile(path.join(root, "x.txt"), "x\n");
+		tree = treeOf("d1", "f0");
+		// The change makes the tree unverified while the answer row is accepted: two review rounds go, both ignored.
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 2 || h.controller.waiting() !== undefined);
+		await h.turn();
+		if (h.timers.pending() > 0) h.timers.fire();
+		await until(() => h.sent.length === 3 || h.controller.waiting() !== undefined);
+		await h.turn();
+		await until(() => h.controller.waiting() !== undefined);
+		const active = h.controller.active();
+		expect(active?.results?.find(row => row.id === "answer")).toMatchObject({ state: "accepted" });
+		expect(active).toMatchObject({ status: "running", waiting: { cause: "stalled" }, reviewNeeded: 1 });
+		// The status line names the review the accepted row still waits on (6.1절, 4.3절 (다)).
+		expect(waitingLook(active, h.controller.phase())?.label).toContain("지시 대기 · 리뷰 필요 1");
+		await h.controller.finish("interrupted");
 	});
 });
 

@@ -48,11 +48,18 @@ const WAIT_POINTS_AT_STATUS: Readonly<Partial<Record<WaitCause, true>>> = {
 	config: true,
 };
 
-/** The cause chip of a waiting run, or undefined when the wait says nothing more than `지시 대기`. */
-export function waitCauseChip(run: Pick<RunRecord, "waiting" | "results">): string | undefined {
+/**
+ * The cause chip of a waiting run, or undefined when the wait says nothing more than `지시 대기`. `reviewNeeded` is
+ * the controller's view-only count of rows the stalled wait still needs a review for; without it the rows' own
+ * `reviewable` state is the only word, and a run whose rows are all accepted would show nothing (4.3절 (다)).
+ */
+export function waitCauseChip(run: Pick<RunRecord, "waiting" | "results">, reviewNeeded?: number): string | undefined {
 	const wait = run.waiting;
 	if (wait === undefined) return undefined;
-	const text = WAIT_CAUSE_CHIP[wait.cause](resultProgress(run).counts);
+	const counts = resultProgress(run).counts;
+	const text = wait.cause === "stalled" && reviewNeeded !== undefined
+		? `리뷰 필요 ${Math.max(1, Math.floor(reviewNeeded))}`
+		: WAIT_CAUSE_CHIP[wait.cause](counts);
 	if (text === undefined) return undefined;
 	// The status report (its cause, release and `/storm stop`) is what answers these four.
 	return WAIT_POINTS_AT_STATUS[wait.cause] === true ? `${text} · /storm status` : text;
@@ -62,11 +69,15 @@ export function waitCauseChip(run: Pick<RunRecord, "waiting" | "results">): stri
  * The status line's look for a run that waits: `지시 대기` with its cause between rounds, or the live phase with
  * `지시 대기` after it while workers run (they stay visible). A dialog inside a turn is not this wait.
  */
-export function waitingLook(run: Pick<RunRecord, "waiting" | "results"> | undefined, phase: RunPhase | undefined): { label: string; tone: Tone } | undefined {
+export function waitingLook(
+	run: (Pick<RunRecord, "waiting" | "results"> & { reviewNeeded?: number }) | undefined,
+	phase: RunPhase | undefined,
+	reviewNeeded: number | undefined = run?.reviewNeeded,
+): { label: string; tone: Tone } | undefined {
 	if (run?.waiting === undefined || phase === undefined) return undefined;
 	if (phase === "waiting-user" || phase === "stopping") return undefined;
 	if (phase === "between-rounds") {
-		const cause = waitCauseChip(run);
+		const cause = waitCauseChip(run, reviewNeeded);
 		return { label: cause === undefined ? WAITING_APPEARANCE.label : `${WAITING_APPEARANCE.label} · ${cause}`, tone: WAITING_APPEARANCE.tone };
 	}
 	return { label: `${RUN_APPEARANCE[phase].label} · ${WAITING_APPEARANCE.label}`, tone: RUN_APPEARANCE[phase].tone };
