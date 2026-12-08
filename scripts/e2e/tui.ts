@@ -1236,9 +1236,14 @@ async function main(): Promise<void> {
 						120_000,
 						"the hidden round to reach the director",
 					);
-					// The round's turn is held open by the paused read: the report can be opened while it is in flight.
+					// The model can take the round's text inside the turn still waiting on round 1's background job; the round is
+					// Storm's own once its turn opens and the status line names it. Open the report then: the paused read keeps
+					// that turn in flight.
+					const inFlight = await roundLine;
 					const roundMark = await tui.submit("/storm status");
 					await tui.shows(OVERLAY_HINT, roundMark);
+					// The overlay may first paint while the screen still catches up with the round; give it the paused read's time.
+					await tui.shows(/-\s*라운드 2(?:\/\d+)? ·/u, roundMark, 6_000).catch(() => undefined);
 					const roundView = tui.text(roundMark);
 					check("the status view names the round in flight", /-\s*라운드 2(?:\/\d+)? ·/u.test(roundView), roundView.slice(0, 900));
 					tui.send(KEY.enter);
@@ -1284,7 +1289,6 @@ async function main(): Promise<void> {
 						tui.history().every(row => !row.includes("<storm-run") && !row.includes("Storm 실행을 시작합니다")),
 						tui.history().slice(-8).join("\n"),
 					);
-					const inFlight = await roundLine;
 					const implementer = run.agents?.find(agent => agent.role === "implementer");
 					const reviewer = run.agents?.find(agent => agent.role === "reviewer");
 					check("round 1's file change is counted", implementer?.changes === 1 && existsSync(changed), `changes=${implementer?.changes} file=${existsSync(changed)}`);
