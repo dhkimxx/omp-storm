@@ -60,7 +60,8 @@ import {
 	TRACKED_FILE,
 	TRACKED_TEXT,
 	until,
-	closeoutOf,
+	endedRun,
+	stormRecords,
 } from "./harness.ts";
 import { FACT_CLAIM, FACT_FILE, FACT_LINE, seedFact } from "./typed-fixture.ts";
 
@@ -279,13 +280,32 @@ function planField(run: RunRecord, laneName: string, field: string): unknown {
 	return lane === undefined ? undefined : Reflect.get(lane, field);
 }
 
+/** The last run's report as the user reads it now: `/storm status` owns the rows and cautions a card used to carry. */
+async function reportOf(rpc: Rpc): Promise<string> {
+	const mark = rpc.frames.length;
+	await rpc.prompt("/storm status", 60_000);
+	return stormRecords(rpc.frames, mark).map(record => record.text).join("\n");
+}
+
 /**
- * The run's settled-run record, once Storm writes it. The compact card no longer repeats the run id in its text; its
- * presentation metadata names the run, and the start of this prompt anchors a record that has none.
+ * Waits for the newest run to settle, then gives its final record: a run that ends on its own is left alone; one the
+ * lifecycle leaves waiting for the user is closed with `/storm stop`, the only way a scenario ends it.
  */
-async function reportOf(rpc: Rpc, runId: string, from: number, timeoutMs = 20_000): Promise<string> {
-	const record = await until(() => closeoutOf(rpc.frames, runId, from), timeoutMs, `the end report of ${runId}`).catch(() => undefined);
-	return record?.text ?? "";
+async function settleRun(rpc: Rpc, files: StormFiles, before: ReadonlySet<string>, timeoutMs = 180_000): Promise<RunRecord> {
+	const opened = await until(() => files.runs().find(candidate => !before.has(candidate.runId)), 60_000, "the run to open");
+	await until(
+		() => {
+			const run = files.run(opened.runId);
+			return run !== undefined && (run.endedAt !== undefined || run.waiting !== undefined) ? run : undefined;
+		},
+		timeoutMs,
+		`run ${opened.runId} to wait or end`,
+	);
+	if (files.run(opened.runId)?.endedAt === undefined) {
+		await Bun.sleep(2_000);
+		if (files.run(opened.runId)?.endedAt === undefined) await rpc.prompt("/storm stop", 60_000);
+	}
+	return endedRun(files, opened.runId, 90_000);
 }
 
 /** The omp log files of this profile (one per session), where a worker thread's forwarded records land. */
@@ -472,9 +492,9 @@ async function main(): Promise<void> {
 			const before = files.runIds();
 			const from = rpc.frames.length;
 			await rpc.prompt(startRun(steps), 120_000);
-			const run = await files.finishedRun(before, 180_000);
+			const run = await settleRun(rpc, files, before, 180_000);
 			const frames = rpc.frames.slice(from);
-			const report = await reportOf(rpc, run.runId, from);
+			const report = await reportOf(rpc);
 			const patch = patchPaths(frames)[0] ?? "";
 			retainedPatch = patch;
 			const artifact = applies(patch);
@@ -610,7 +630,7 @@ async function main(): Promise<void> {
 				const before = files.runIds();
 				const from = rpc.frames.length;
 				await rpc.prompt(startRun(adoptionSteps), 120_000);
-				const run = await files.finishedRun(before, 180_000);
+				const run = await settleRun(rpc, files, before, 180_000);
 				const frames = rpc.frames.slice(from);
 				const adoptCwd = readMarker(adoptDir, "adopt-cwd");
 				const adopted = readMarker(adoptDir, "adopted-content");
@@ -674,7 +694,7 @@ async function main(): Promise<void> {
 			const before = files.runIds();
 			const from = rpc.frames.length;
 			await rpc.prompt(startRun(steps), 120_000);
-			const run = await files.finishedRun(before, 180_000);
+			const run = await settleRun(rpc, files, before, 180_000);
 			const frames = rpc.frames.slice(from);
 			const producer = run.agents?.find(agent => agent.id === laneSpawnKey(run, "P0"));
 			const consumer = childRequests(llm, "E2E-MISSING-CONSUMER");
@@ -724,7 +744,7 @@ async function main(): Promise<void> {
 			const before = files.runIds();
 			const from = rpc.frames.length;
 			await rpc.prompt(startRun(steps), 120_000);
-			const run = await files.finishedRun(before, 180_000);
+			const run = await settleRun(rpc, files, before, 180_000);
 			const frames = rpc.frames.slice(from);
 			const taskErrors = frames
 				.filter(frame => frame.type === "tool_execution_end" && frame.toolName === "task" && frame.isError === true)
@@ -823,7 +843,7 @@ async function main(): Promise<void> {
 				const from = rpc.frames.length;
 				await rpc.prompt(startRun(steps), 120_000);
 				await until(() => (existsSync(join(dir, "w0-cwd")) ? true : undefined), 20_000, "the writer to start").catch(() => false);
-				const run = await files.finishedRun(before, 180_000);
+				const run = await settleRun(rpc, files, before, 180_000);
 				const frames = rpc.frames.slice(from);
 				const holderKey = laneSpawnKey(run, "H0");
 				const holder = run.agents?.find(agent => agent.id === holderKey);
@@ -929,7 +949,7 @@ async function main(): Promise<void> {
 				"both isolated experiments to start",
 			).catch(() => []);
 			const doneAtStart = existsSync(doneFile) ? readFileSync(doneFile, "utf8").split("\n").filter(Boolean) : [];
-			const run = await files.finishedRun(before, 180_000);
+			const run = await settleRun(rpc, files, before, 180_000);
 			const frames = rpc.frames.slice(from);
 			const cwds = started.map(line => line.replace(/^start /, ""));
 			const patches = patchPaths(frames);
@@ -970,7 +990,7 @@ async function main(): Promise<void> {
 			const llm = new LlmCursor(env);
 			const before = files.runIds();
 			await rpc.prompt(startRun(steps), 120_000);
-			const run = await files.finishedRun(before, 180_000);
+			const run = await settleRun(rpc, files, before, 180_000);
 			const readsA = childRequests(llm, "E2E-READ-A");
 			const readsB = childRequests(llm, "E2E-READ-B");
 			const contentA = readsA.some(entry => entry.lastTool.includes(FACT_LINE));
@@ -1040,7 +1060,7 @@ async function main(): Promise<void> {
 				const from = rpc.frames.length;
 				const prompt = `E2E-STEPS ${JSON.stringify(steps)}`;
 				await rpc.turn(prompt, 120_000);
-				const run = await files.finishedRun(before, 180_000);
+				const run = await settleRun(rpc, files, before, 180_000);
 				const frames = rpc.frames.slice(from);
 				const batchChildren = childRequests(llm, "E2E-T03-AUTO-BATCH");
 				const routed = (run.spawns ?? []).filter(spawn => spawn.outcome !== "blocked");

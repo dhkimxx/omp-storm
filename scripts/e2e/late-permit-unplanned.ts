@@ -10,7 +10,7 @@
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { LlmCursor, prepare, PROFILE_CONFIG, startFakeLlm, Suite, type Frame, type Step } from "./harness.ts";
+import { endedRun, LlmCursor, prepare, PROFILE_CONFIG, startFakeLlm, Suite, type Frame, type Step, until } from "./harness.ts";
 import { installProfile, Sessions } from "./phase1-kit.ts";
 import { FACT_FILE, seedFact } from "./typed-fixture.ts";
 
@@ -54,7 +54,22 @@ async function main(): Promise<void> {
 				{ wait: true, releaseChildren: ["permit-a"] },
 			];
 			await rpc.prompt(`E2E-STEPS ${JSON.stringify(steps)}`, 240_000);
-			const run = await files.finishedRun(before, 240_000);
+			// A plan-less run with a parent-tree change stays open instead of ending on a quiet turn; the user's own stop
+			// is what closes it, and the record it leaves carries the spawns this scenario checks.
+			const opened = await until(() => files.runs().find(candidate => !before.has(candidate.runId)), 60_000, "the run to open");
+			await until(
+				() => {
+					const run = files.run(opened.runId);
+					return run !== undefined && (run.endedAt !== undefined || run.waiting !== undefined) ? run : undefined;
+				},
+				240_000,
+				`run ${opened.runId} to wait or end`,
+			);
+			if (files.run(opened.runId)?.endedAt === undefined) {
+				await Bun.sleep(2_000);
+				if (files.run(opened.runId)?.endedAt === undefined) await rpc.prompt("/storm stop", 60_000);
+			}
+			const run = await endedRun(files, opened.runId, 120_000);
 			const frames = rpc.frames;
 			const routed = run.spawns.filter(spawn => spawn.outcome !== "blocked");
 			const writer = routed.find(spawn => spawn.agent === "storm-implementer");

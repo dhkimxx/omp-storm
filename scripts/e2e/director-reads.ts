@@ -27,7 +27,8 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { SUPERVISOR_REASONS } from "../../src/policy/supervisor.ts";
-import { cancelAll, LlmCursor, type LlmEntry, prepare, startFakeLlm, type Step, Suite } from "./harness.ts";
+import type { RunRecord } from "../../src/types.ts";
+import { cancelAll, endedRun, LlmCursor, type LlmEntry, prepare, type Rpc, startFakeLlm, type Step, type StormFiles, Suite, until } from "./harness.ts";
 import { installProfile, Sessions } from "./phase1-kit.ts";
 import { FACT_CLAIM, FACT_FILE, FACT_LINE, seedFact } from "./typed-fixture.ts";
 
@@ -56,6 +57,27 @@ function resultOf(main: readonly LlmEntry[], tool: string, nth = 0): string | un
 	const calls = main.flatMap((entry, at) => (entry.decision.tool === tool ? [at] : []));
 	const at = calls[nth];
 	return at === undefined ? undefined : main[at + 1]?.lastTool;
+}
+
+/**
+ * Waits for the newest run to settle, then gives its final record: a run that ends on its own is left alone; one the
+ * lifecycle leaves waiting for the user (the director's own edit keeps it open) is closed with `/storm stop`.
+ */
+async function settleRun(rpc: Rpc, files: StormFiles, before: ReadonlySet<string>, timeoutMs = 120_000): Promise<RunRecord> {
+	const opened = await until(() => files.runs().find(candidate => !before.has(candidate.runId)), 60_000, "the run to open");
+	await until(
+		() => {
+			const run = files.run(opened.runId);
+			return run !== undefined && (run.endedAt !== undefined || run.waiting !== undefined) ? run : undefined;
+		},
+		timeoutMs,
+		`run ${opened.runId} to wait or end`,
+	);
+	if (files.run(opened.runId)?.endedAt === undefined) {
+		await Bun.sleep(2_000);
+		if (files.run(opened.runId)?.endedAt === undefined) await rpc.prompt("/storm stop", 60_000);
+	}
+	return endedRun(files, opened.runId, 60_000);
 }
 
 /** The four calls and what the host answered: contents for the read and the search, a named cause for the two refusals. */
@@ -98,11 +120,11 @@ async function main(): Promise<void> {
 			const before = files.runIds();
 			const llm = new LlmCursor(env);
 			await rpc.turn(scripted(plan, probe, READ, SEARCH, { wait: true }, EDIT, SHELL), 180_000);
-			const run = await files.finishedRun(before, 60_000);
+			const run = await settleRun(rpc, files, before, 120_000);
 			checkFour("in a run", llm.of("main"), { read: 0, grep: 0, write: 0, bash: 0 }, true);
 			check("the director's write made its file and the command made none", existsSync(join(env.project, "direct-edit.txt")) && !existsSync(join(env.project, "direct-shell.txt")));
 			check(
-				"the run opened by the plan finished and its answer was accepted: the director's reads changed nothing in the record",
+				"the run opened by the plan kept its answer accepted through the stop: the director's reads changed nothing in the record",
 				run.results?.some(row => row.id === "probe-answer" && row.state === "accepted") === true && run.spawns.filter(spawn => spawn.outcome !== "blocked").length === 1,
 				JSON.stringify(run.results),
 			);

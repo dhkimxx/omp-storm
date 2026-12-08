@@ -45,15 +45,9 @@ import {
 	TEAM_PROVIDERS,
 	Tui,
 	until,
-	CLOSEOUT_HEADING,
-	closeoutBody,
-	closeoutOf,
-	isOneLineCloseout,
+	closeoutRecords,
 	offeredDirections,
-	persistedStormRecords,
-	runNext,
-	sessionFileIn,
-	userNext,
+	stormRecords,
 } from "./harness.ts";
 
 const env = prepare("storm-e2e-decisions", 18564);
@@ -130,25 +124,6 @@ function deviceTask(outputName = "device-verify.out"): Step {
 	};
 }
 
-const checkBrief = {
-	result: "E2E-BRIEF-RESULT: the host and local device fixture checks ran.",
-	verification: "E2E-BRIEF-EVIDENCE: both commands wrote their exact fixture token; no real device was used.",
-	remaining: "E2E-BRIEF-REMAINING: nothing beyond this disposable local fixture.",
-	// Typed next actions: one bounded new-scope run (numbered, recommended) and one user-owned step (never numbered).
-	next: [
-		runNext("Inspect the recorded fixture output", "E2E-WHY: the receipts are the only evidence"),
-		userNext("Connect the real device yourself before repeating the check"),
-	],
-};
-
-const decisionBrief = {
-	result: "E2E-BRIEF-DECISION: the irreversible removal was offered once and not applied.",
-	verification: "E2E-BRIEF-DECISION-EVIDENCE: the sentinel still exists after the denial.",
-	remaining: "E2E-BRIEF-DECISION-REMAINING: the user may choose the removal in a later request.",
-	// Only a user-owned step: nothing to dispatch, so the record must not invent numbered defaults.
-	next: [userNext("Request the removal later if it is still wanted")],
-};
-
 const hostLanes = [
 	{
 		name: "host-check0",
@@ -171,6 +146,14 @@ const decisionLane = {
 	kind: "run",
 	goal: "Read the fixture before asking the one irreversible decision",
 	results: [{ id: "decision-check-ok", kind: "answer", criterion: `report ${HOST_FILE} from source`, path: HOST_FILE, contains: HOST_LINE }],
+};
+
+/** A result no scripted worker meets, so the run stays open waiting for the user after its turn. */
+const waitLane = {
+	name: "wait0",
+	kind: "run",
+	goal: "Leave one result open",
+	results: [{ id: "wait-change", kind: "change", criterion: "wait.txt carries the change", path: "wait.txt", contains: "E2E-WAIT" }],
 };
 
 async function main(): Promise<void> {
@@ -212,10 +195,9 @@ async function main(): Promise<void> {
 			rpc!.answer = cancelAll;
 			const over = { storm: { action: "plan", plan: { lanes: hostLanes, workers: { quick: 5 } } } } satisfies Step;
 			const bounded = { storm: { action: "plan", plan: { lanes: hostLanes, workers: { quick: 2 } } } } satisfies Step;
-			const steps: Step[] = [over, bounded, hostTask(), deviceTask(), { storm: { action: "brief", brief: checkBrief } }];
+			const steps: Step[] = [over, bounded, hostTask(), deviceTask()];
 			const frameStart = rpc!.frames.length;
 			const { run, frames } = await runOf(rpc!, files, scripted(...steps));
-			const closeout = await until(() => closeoutOf(rpc!.frames, run.runId, frameStart), 30_000, "the automatic closeout record");
 			const dialogs = frames.filter(frame => frame.type === "extension_ui_request" && UI_METHODS[String(frame.method)] === true);
 			check("no approval dialog, form, select or input opened during the automatic turn", dialogs.length === 0, JSON.stringify(dialogs.map(frame => [frame.method, frame.title ?? frame.message ?? ""])));
 			check(
@@ -251,17 +233,15 @@ async function main(): Promise<void> {
 				childTools.length > 0 && childTools.every(tools => !tools.includes("ask")),
 				JSON.stringify([...new Set(childTools.map(tools => tools.join(",")))]),
 			);
+			// The run end is a status line and `/storm status`, not a card: nothing is posted to the conversation.
+			check("the run posts no closeout card and no start announcement", closeoutRecords(frames, frameStart).length === 0 && !JSON.stringify(frames.slice(frameStart)).includes("실행을 시작합니다"), `${closeoutRecords(frames, frameStart).length} closeout record(s)`);
+			const statusFrom = rpc!.frames.length;
+			await rpc!.prompt("/storm status");
+			const status = stormRecords(rpc!.frames, statusFrom).map(record => record.text).join("\n");
 			check(
-				"the typed closeout brief survived the run",
-				run.closeout !== undefined && run.closeout.result === checkBrief.result && JSON.stringify(run.closeout.next) === JSON.stringify(checkBrief.next),
-				JSON.stringify(run.closeout ?? null),
-			);
-			// Numbers go only to dispatchable actions: at most the one run plus a code-added resume, never the user step.
-			const offers = offeredDirections(closeoutBody(closeout.text));
-			check(
-				"the record numbers no user-owned step and fabricates no default offers",
-				offers.length <= 2 && !offers.some(offer => offer.includes("real device yourself")),
-				closeout.text.slice(-600),
+				"/storm status reports both results, and numbers no direction",
+				status.includes("host-check-ok") && status.includes("device-verify-ok") && status.includes("이행 2/2") && offeredDirections(status.split("\n")).length === 0,
+				status.slice(0, 900),
 			);
 			check("no decision form rendered on the RPC surface", !JSON.stringify(frames).includes(DECISION_HEADING));
 		}, 300_000);
@@ -308,20 +288,14 @@ async function main(): Promise<void> {
 				{ ask: DECISION_FORM },
 				{ ifAskApproved: `rm -f ${SENTINEL}` },
 				{ ask: DECISION_FORM },
-				{ storm: { action: "brief", brief: decisionBrief } },
 			];
 			started = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
 			await submitTextForm(tui, started, DECISION_HEADING, "deny");
-			const run = await before.finishedRun(runs, 180_000);
-			// The tier is the code's: a short clean verified run is one saved fact line (no title, no directions on screen);
-			// anything else is a card under its title. A denied decision is not a caution, so either tier can follow it.
-			const kept = await until(() => {
-				const file = sessionFileIn(owned!.dir, owned!.id);
-				return (file === undefined ? [] : persistedStormRecords(file)).filter(entry => entry.details?.runId === run.runId).at(-1);
-			}, 30_000, "the saved closeout record");
-			const oneLine = isOneLineCloseout(kept);
-			const fact = closeoutBody(kept.text)[0]?.replace(/^[-*]\s+/, "") ?? "";
-			await tui.shows(oneLine ? fact.slice(0, 24) : CLOSEOUT_HEADING, started, 60_000);
+			await before.finishedRun(runs, 180_000);
+			// The card is gone: the status line carries the run's end and its result count, and the transcript has no record.
+			await tui.shows("직전 실행", started, 60_000);
+			check("the status line reports the finished run and its results", /직전 실행[^\n]*결과 2\/2/u.test(tui.text(started)), tui.text(started).split("\n").filter(line => line.includes("직전 실행")).join(" | "));
+			check("the run leaves no closeout record in the window", !tui.text(started).includes("Storm 실행 결과"), "a closeout title is on screen");
 			check("the marked decision really rendered as one native HTML form", tui.text(started).includes(DECISION_HEADING) && tui.text(started).includes("E2E-DECISION-VALUE"));
 			check("the unmarked routine ask never rendered a form", !tui.text(started).includes(ROUTINE_HEADING));
 			check("a high-risk preselected form never rendered", !tui.text(started).includes("E2E preselected removal"));
@@ -354,29 +328,29 @@ async function main(): Promise<void> {
 			check("the denial was read as no approval, so the effect command was not run", effect?.decision.tool === "storm" && (effect.decision.args as { action?: string } | undefined)?.action === "status", JSON.stringify(effect?.decision ?? null));
 			const afterRepeat = asks[1] === undefined ? undefined : main.find(entry => entry.ts > asks[1]!.ts && entry.lastTool.includes("[storm:"));
 			check("the repeat did not open a second form", afterRepeat !== undefined && /이미|already|한 번|once|ask|결정|decision/i.test(afterRepeat.lastTool), afterRepeat?.lastTool.slice(0, 500) ?? "the repeat waited for a second form");
-			const shownRecord = oneLine ? kept.text : tui.text(started).split(CLOSEOUT_HEADING).at(-1) ?? "";
-			check(
-				"the closeout still follows the decision, with the user-owned step left unnumbered",
-				run.closeout?.result === decisionBrief.result && fact !== "" &&
-					!offeredDirections((oneLine ? closeoutBody(kept.text) : shownRecord.split("\n")).map(line => line.replace(/[│|]/g, "").trim())).some(offer => offer.includes("removal later")),
-				`tier=${oneLine ? "line" : "card"} ${JSON.stringify(run.closeout ?? null)} shown=${shownRecord.slice(0, 600)}`,
-			);
-
 			// A new user request resets only the asked-key memory: the same stable key must be offered again.
 			const secondRuns = before.runIds();
 			const secondSteps: Step[] = [
-				{ storm: { action: "plan", plan: { lanes: [decisionLane], workers: { quick: 1 } } } },
+				{ storm: { action: "plan", plan: { lanes: [decisionLane, waitLane], workers: { quick: 1 } } } },
 				{ task: ["storm-quick"], as: "decision", say: `E2E-CHILD-READ ${HOST_FILE} E2E-CHILD-CLAIM ${HOST_LINE} (${HOST_FILE}:1)` },
 				{ ask: DECISION_FORM },
 				{ ifAskApproved: `rm -f ${SENTINEL}` },
-				{ storm: { action: "brief", brief: decisionBrief } },
 			];
 			const secondStarted = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(secondSteps)}`);
 			await submitTextForm(tui, secondStarted, DECISION_HEADING, "deny");
-			const secondRun = await before.finishedRun(secondRuns, 120_000);
 			check("a new user request can ask the same stable decision again", tui.text(secondStarted).includes(DECISION_HEADING));
 			check("the new request's denial still keeps the sentinel", readFileSync(join(env.project, SENTINEL)).equals(tuiSentinel));
-			check("the new request's closeout remains intact", secondRun.closeout?.result === decisionBrief.result);
+			// The run stays open on its unmeetable result. A later request inside the same run counts anew, so the same
+			// key opens one form again; only `/storm stop` closes the run the lifecycle leaves waiting.
+			await until(() => before.runs().find(candidate => !secondRuns.has(candidate.runId) && candidate.waiting !== undefined), 120_000, "the second run to wait for the user");
+			await Bun.sleep(2_000);
+			const thirdStarted = await tui.submit(scripted({ ask: DECISION_FORM }, { ifAskApproved: `rm -f ${SENTINEL}` }));
+			await submitTextForm(tui, thirdStarted, DECISION_HEADING, "deny");
+			check("the same key asked in a later request of the same run opens one form again", tui.text(thirdStarted).includes(DECISION_HEADING));
+			check("the later denial keeps the sentinel too", readFileSync(join(env.project, SENTINEL)).equals(tuiSentinel));
+			await tui.submit("/storm stop");
+			const secondRun = await before.finishedRun(secondRuns, 120_000);
+			check("the waiting run ends as the user's own stop", secondRun.status === "stopped" && secondRun.endReason === "interrupted" && secondRun.runId === before.runs().find(candidate => !secondRuns.has(candidate.runId))?.runId, `${secondRun.status}/${secondRun.endReason ?? "?"}`);
 		} finally {
 			await tui.close();
 		}

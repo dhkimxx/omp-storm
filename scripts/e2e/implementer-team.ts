@@ -21,7 +21,8 @@ import { HANDOFF_RESUME_LABEL } from "../../src/runtime/resume.ts";
 import { RETAINED_ONLY_VERDICT } from "../../src/runtime/closeout.ts";
 import { RETAINED_ACCEPTED, RETAINED_LABEL } from "../../src/view/results.ts";
 import { CHECKOUT_PLAN_NOTE, ISOLATED_INTEGRATED_WARNING } from "../../src/plan/validate.ts";
-import { closeoutOf, customMessage, LlmCursor, prepare, startFakeLlm, Suite, type Frame, type Step, until } from "./harness.ts";
+import type { RunRecord } from "../../src/types.ts";
+import { customMessage, endedRun, LlmCursor, prepare, type Rpc, startFakeLlm, type StormFiles, stormRecords, Suite, type Frame, type Step, until, waitingRun } from "./harness.ts";
 import { installProfile, Sessions } from "./phase1-kit.ts";
 
 const env = prepare("storm-e2e-implementer-team", 18909);
@@ -84,6 +85,57 @@ function patches(frames: readonly Frame[]): string[] {
 	return [...said.matchAll(/Isolation: changes captured at `([^`]+)`/g)].map(match => match[1] ?? "").filter(Boolean);
 }
 
+/** Row-reason fallbacks that are not a verdict: an unmet placeholder, or a row a stop closed unjudged. */
+const NOT_A_VERDICT = ["요구 결과가 충족되지 않았습니다.", "결과가 확정되기 전에 실행이 종료되었습니다"];
+
+/**
+ * Waits for every declared row's own verdict, so a stop never closes an attempt whose report the host still owes: an
+ * isolated lane's capture arrives after its worker ends, and a stop before it would say only that the run closed.
+ */
+const judgedRows = (files: StormFiles, runId: string, timeoutMs = 45_000): Promise<RunRecord> =>
+	until(
+		() => {
+			const run = files.run(runId);
+			const rows = run?.results ?? [];
+			const judged = rows.every(row => row.finalized === undefined && (row.reason ?? "") !== "" && !NOT_A_VERDICT.some(fallback => (row.reason ?? "").includes(fallback)));
+			return run !== undefined && judged ? run : undefined;
+		},
+		timeoutMs,
+		`the rows of ${runId} to carry their verdicts`,
+	);
+
+/**
+ * The final record of the run this prompt opened: a run that ends on its own gives its end; one the lifecycle now
+ * leaves waiting for the user is closed with `/storm stop`, the only way a scenario ends it. A wait that would have
+ * continued is past a round delay first, so the stop never cuts a run short that was about to go on.
+ */
+async function closedRun(rpc: Rpc, files: StormFiles, before: ReadonlySet<string>, timeoutMs = 300_000): Promise<RunRecord> {
+	const opened = await until(() => files.runs().find(candidate => !before.has(candidate.runId)), 60_000, "the run to open");
+	await until(
+		() => {
+			const run = files.run(opened.runId);
+			return run !== undefined && (run.endedAt !== undefined || run.waiting !== undefined) ? run : undefined;
+		},
+		timeoutMs,
+		`run ${opened.runId} to wait or end`,
+	);
+	if (files.run(opened.runId)?.endedAt === undefined) {
+		await Bun.sleep(2_000);
+		if (files.run(opened.runId)?.endedAt === undefined) {
+			await judgedRows(files, opened.runId).catch(() => undefined);
+			if (files.run(opened.runId)?.endedAt === undefined) await rpc.prompt("/storm stop", 60_000);
+		}
+	}
+	return endedRun(files, opened.runId, 180_000);
+}
+
+/** `/storm status`'s report: the surface that now owns the rows and cautions a settled run's card carried. */
+async function statusOf(rpc: Rpc): Promise<string> {
+	const from = rpc.frames.length;
+	await rpc.prompt("/storm status", 60_000);
+	return stormRecords(rpc.frames, from).map(record => record.text).join("\n");
+}
+
 async function main(): Promise<void> {
 	installProfile(env, "task:\n  isolation:\n    enabled: true\n    apply: false\n  maxConcurrency: 8\n");
 	await suite.step("approved isolated team, automatic delegation on", async () => {
@@ -91,7 +143,7 @@ async function main(): Promise<void> {
 		check("the recommended team is approved with automatic delegation on", teams === 1, `approvals=${teams}`);
 	}, 120_000, { always: true });
 
-	await suite.step("four planned isolated implementers run at once, each in its own checkout, and the card says what was kept", async () => {
+	await suite.step("four planned isolated implementers run at once, each in its own checkout, and the status says what was kept", async () => {
 		const dir = markerDir("planned-four");
 		const llm = new LlmCursor(env);
 		await sessions.open(() => undefined, async (rpc, files) => {
@@ -119,7 +171,10 @@ async function main(): Promise<void> {
 				{ wait: true },
 			];
 			await rpc.turn(`E2E-STEPS ${JSON.stringify(steps)}`, 240_000);
-			const run = await files.finishedRun(before, 240_000);
+			// The unmet rows keep the run open: it waits for the user instead of ending on the quiet turn.
+			const opened = await until(() => files.runs().find(candidate => !before.has(candidate.runId)), 60_000, "the run to open");
+			await waitingRun(files, opened.runId, undefined, 240_000);
+			const run = await closedRun(rpc, files, before, 120_000);
 			const frames = rpc.frames;
 			const routed = run.spawns.filter(spawn => spawn.outcome !== "blocked");
 			const cwds = names.map(name => readMarker(dir, `cwd-${name}`));
@@ -130,7 +185,7 @@ async function main(): Promise<void> {
 			const firstByAssignment = new Map<string, number>();
 			for (const entry of llm.of("child")) if (!firstByAssignment.has(entry.lastUser)) firstByAssignment.set(entry.lastUser, entry.ts);
 			const first = [...firstByAssignment.values()].sort((a, b) => a - b);
-			const closeout = await until(() => closeoutOf(rpc.frames, run.runId), 10_000, "the retained closeout").catch(() => undefined);
+			const closeout = await statusOf(rpc);
 			check("the plan reply names the checkout as a placement and carries the qualified plan", stormText(frames).includes(CHECKOUT_PLAN_NOTE), stormText(frames).slice(0, 400));
 			check(
 				"all four spawned and none was refused for writer order",
@@ -151,15 +206,14 @@ async function main(): Promise<void> {
 				(run.results ?? []).filter(row => row.state === "accepted").length === WORKERS && (run.results ?? []).every(row => row.state === "accepted"),
 				JSON.stringify((run.results ?? []).map(row => [row.id, row.state, row.reason ?? ""])),
 			);
+			// The status of the last run carries the count, where the bytes are kept, and the checkout cautions.
 			check(
-				"the card says retained 4/4, where the bytes are kept, and that Storm applied nothing",
-				closeout !== undefined &&
-					closeout.text.includes(`${RETAINED_ACCEPTED} 4/4`) &&
-					closeout.text.includes(`${RETAINED_LABEL}:`) &&
-					closeout.text.includes(RETAINED_ONLY_VERDICT) &&
-					closeout.text.includes(CHECKOUT_PLACEMENT_NOTE) &&
-					closeout.text.includes(CHECKOUT_CLEANUP_NOTE),
-				closeout?.text.slice(-900) ?? "no closeout",
+				"the status says retained 4/4, where the bytes are kept, and that Storm applied nothing",
+				closeout.includes(`${RETAINED_ACCEPTED} 4/4`) &&
+					closeout.includes(`${RETAINED_LABEL}:`) &&
+					closeout.includes(CHECKOUT_PLACEMENT_NOTE) &&
+					closeout.includes(CHECKOUT_CLEANUP_NOTE),
+				closeout.slice(-900),
 			);
 			check("the record's own isolated lanes were kept", (run.results ?? []).every(row => row.proof !== undefined), JSON.stringify((run.results ?? []).map(row => [row.id, row.proof?.item?.artifact ?? null])));
 		});
@@ -188,9 +242,9 @@ async function main(): Promise<void> {
 				{ wait: true },
 			];
 			await rpc.turn(`E2E-STEPS ${JSON.stringify(steps)}`, 300_000);
-			const run = await files.finishedRun(before, 240_000);
+			const run = await closedRun(rpc, files, before, 240_000);
 			const frames = rpc.frames;
-			const closeout = await until(() => closeoutOf(rpc.frames, run.runId), 10_000, "the limits closeout").catch(() => undefined);
+			const closeout = await statusOf(rpc);
 			const chg = (run.results ?? []).find(row => row.id === "chg-change");
 			const esc = (run.results ?? []).find(row => row.id === "esc-artifact");
 			const planReply = stormText(frames);
@@ -216,9 +270,9 @@ async function main(): Promise<void> {
 				`cwd=${escCwd || "(missing)"} parent=${existsSync(join(env.project, "escaped-outside.txt"))}`,
 			);
 			check(
-				"its own declared artifact is still kept and accepted, and the closeout says the same limits",
-				esc?.state === "accepted" && closeout !== undefined && closeout.text.includes(CHECKOUT_PLACEMENT_NOTE),
-				JSON.stringify({ esc: esc ?? null, closeout: closeout?.text.slice(-600) ?? null }),
+				"its own declared artifact is still kept and accepted, and the status says the same limits",
+				esc?.state === "accepted" && closeout.includes(CHECKOUT_PLACEMENT_NOTE),
+				JSON.stringify({ esc: esc ?? null, closeout: closeout.slice(-600) }),
 			);
 		});
 	}, 500_000);
@@ -244,14 +298,14 @@ async function main(): Promise<void> {
 			];
 			const from = rpc.frames.length;
 			await rpc.turn(`E2E-STEPS ${JSON.stringify(steps)}`, 300_000);
-			const run = await files.finishedRun(before, 300_000);
+			const run = await closedRun(rpc, files, before, 300_000);
 			const frames = rpc.frames.slice(from);
 			const routed = run.spawns.filter(spawn => spawn.outcome !== "blocked");
 			const cwds = names.map(name => readMarker(dir, `cwd-${name}`));
 			const starts = names.map(name => seconds(dir, name)[0] ?? 0);
 			const ends = names.map(name => seconds(dir, name)[1] ?? 0);
 			const overlapped = starts.every(value => value > 0) && ends.every(value => value > 0) && Math.max(...starts) < Math.min(...ends);
-			const closeout = await until(() => closeoutOf(rpc.frames, run.runId), 10_000, "the plan-less closeout").catch(() => undefined);
+			const closeout = await statusOf(rpc);
 			const kept = patches(frames);
 			check("the run opened with no plan and placed all five", run.plan === undefined && routed.length === WORKERS + 1, JSON.stringify(run.spawns.map(spawn => [spawn.spawnKey, spawn.lane, spawn.outcome, spawn.code])));
 			check("none was refused for the order of writers", !taskText(frames).includes("[storm:lane-write]") && run.spawns.every(spawn => spawn.outcome !== "blocked"), taskText(frames).slice(-400));
@@ -266,13 +320,12 @@ async function main(): Promise<void> {
 			check("the shared writer beside them wrote in the parent tree", existsSync(sharedFile) && readFileSync(sharedFile, "utf8").includes("storm child change"), `exists=${existsSync(sharedFile)}`);
 			check("each isolated worker's native result names a retained patch outside the parent", kept.length >= WORKERS && kept.every(path => outsideProject(path)), JSON.stringify(kept));
 			check(
-				"the closeout says no declared results, counts the workers, and does not claim their work reached the tree",
-				closeout !== undefined &&
-					closeout.text.includes(NO_DECLARED_RESULTS) &&
-					closeout.text.includes("워커 5") &&
-					!closeout.text.includes(RETAINED_ONLY_VERDICT) &&
-					!closeout.text.includes("보존할 변경이 없었습니다"),
-				closeout?.text.slice(-800) ?? "no closeout",
+				"the status says no declared results, counts the workers, and does not claim their work reached the tree",
+				closeout.includes(NO_DECLARED_RESULTS) &&
+					closeout.includes("워커 5") &&
+					!closeout.includes(RETAINED_ONLY_VERDICT) &&
+					!closeout.includes("보존할 변경이 없었습니다"),
+				closeout.slice(-800),
 			);
 			const noticed = llm.of("main").some(entry => entry.notes.some(note => note.includes("결과와 무관한 도착"))) || frames.some(frame => customMessage(frame) === "async-result" && JSON.stringify(frame).includes("결과와 무관한 도착"));
 			check("no placed worker's delivery is told as 결과와 무관한 도착", !noticed, "");
@@ -298,8 +351,8 @@ async function main(): Promise<void> {
 				{ wait: true },
 			];
 			await rpc.turn(`E2E-STEPS ${JSON.stringify(steps)}`, 300_000);
-			const run = await files.finishedRun(before, 300_000);
-			const closeout = await until(() => closeoutOf(rpc.frames, run.runId), 10_000, "the plan-less eight closeout").catch(() => undefined);
+			const run = await closedRun(rpc, files, before, 300_000);
+			const closeout = await statusOf(rpc);
 			const routed = run.spawns.filter(spawn => spawn.outcome !== "blocked");
 			check("the run has no plan and placed all eight", run.plan === undefined && routed.length === 8, JSON.stringify(run.spawns.map(spawn => [spawn.spawnKey, spawn.lane, spawn.outcome, spawn.code])));
 			check(
@@ -313,14 +366,13 @@ async function main(): Promise<void> {
 				`${run.status}/${run.endReason ?? "?"} turns=${run.turns ?? "?"}`,
 			);
 			check(
-				"the closeout says no declared results, names the end and offers no handoff",
-				closeout !== undefined &&
-					closeout.text.includes(NO_DECLARED_RESULTS) &&
-					closeout.text.includes(NO_DECLARED_END_LABEL) &&
-					closeout.text.includes("워커 8") &&
-					!closeout.text.includes(END_LABEL["no-progress"]) &&
-					!closeout.text.includes(HANDOFF_RESUME_LABEL),
-				closeout?.text.slice(-800) ?? "no closeout",
+				"the status says no declared results, names the end and offers no handoff",
+				closeout.includes(NO_DECLARED_RESULTS) &&
+					closeout.includes(NO_DECLARED_END_LABEL) &&
+					closeout.includes("워커 8") &&
+					!closeout.includes(END_LABEL["no-progress"]) &&
+					!closeout.includes(HANDOFF_RESUME_LABEL),
+				closeout.slice(-800),
 			);
 			check("nothing the eight wrote reached the parent tree", names.every(name => !existsSync(join(env.project, `${name}.txt`))), "");
 		});
@@ -344,7 +396,7 @@ async function main(): Promise<void> {
 				{ wait: true },
 			];
 			await rpc.turn(`E2E-STEPS ${JSON.stringify(steps)}`, 240_000);
-			const run = await files.finishedRun(before, 240_000);
+			const run = await closedRun(rpc, files, before, 240_000);
 			const routed = run.spawns.filter(spawn => spawn.outcome !== "blocked");
 			check(
 				"the isolated item ran as a private worker",

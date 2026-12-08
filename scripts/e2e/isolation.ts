@@ -7,8 +7,8 @@
  * - the host's native task isolation is available here and really places a child in another checkout (`task.isolation.apply false`);
  * - an ordinary lane shares the parent checkout and sees its dirty edit, while one plan's reason-marked lane runs in a
  *   different checkout and its file never lands in the parent before the user selects it;
- * - the isolated worker settles into the parent run ledger, the run ends successfully instead of no-progress, and the
- *   native result is a recoverable patch/directory artifact outside the parent at completion and afterwards;
+ * - the isolated worker settles into the parent run ledger, the run reaches a final record with both workers settled
+ *   instead of no-progress, and the native result is a recoverable patch/directory artifact outside the parent;
  * - the same mixed placement and successful settlement hold when automatic delegation opens the plan from the prompt;
  * - with `task.isolation.enabled=false` or the host's default `task.isolation.apply=true`, a reason-marked lane is
  *   refused with an actionable Korean reason and no experiment child runs (never silently shared or auto-applied);
@@ -47,7 +47,8 @@ import {
 	TRACKED_FILE,
 	TRACKED_TEXT,
 	until,
-	closeoutOf,
+	endedRun,
+	stormRecords,
 	pendingLanesOf,
 } from "./harness.ts";
 
@@ -113,13 +114,33 @@ const experimentResult = (): PlanLaneResult => ({
 	contains: "experiment change",
 });
 
-/** The run record, the frames of the turn that started it, and where that turn began. */
-async function runOf(rpc: Rpc, files: StormFiles, message: string): Promise<{ run: RunRecord; frames: Frame[]; from: number }> {
+/**
+ * Waits for the newest run to settle, then gives its final record: a run that ends on its own is left alone; one the
+ * lifecycle leaves waiting for the user is closed with `/storm stop`, the only way a scenario ends it.
+ */
+async function settleRun(rpc: Rpc, files: StormFiles, before: ReadonlySet<string>): Promise<RunRecord> {
+	const opened = await until(() => files.runs().find(candidate => !before.has(candidate.runId)), 60_000, "the run to open");
+	await until(
+		() => {
+			const run = files.run(opened.runId);
+			return run !== undefined && (run.endedAt !== undefined || run.waiting !== undefined) ? run : undefined;
+		},
+		180_000,
+		`run ${opened.runId} to wait or end`,
+	);
+	if (files.run(opened.runId)?.endedAt === undefined) {
+		await Bun.sleep(2_000);
+		if (files.run(opened.runId)?.endedAt === undefined) await rpc.prompt("/storm stop", 60_000);
+	}
+	return endedRun(files, opened.runId, 90_000);
+}
+
+/** The run this prompt opened and the frames of that turn, once the run has settled. */
+async function runOf(rpc: Rpc, files: StormFiles, message: string): Promise<{ run: RunRecord; frames: Frame[] }> {
 	const before = files.runIds();
 	const from = rpc.frames.length;
 	await rpc.prompt(message, 90_000);
-	const run = await files.finishedRun(before);
-	return { run, frames: rpc.frames.slice(from), from };
+	return { run: await settleRun(rpc, files, before), frames: rpc.frames.slice(from) };
 }
 
 /** Waits for the durable automatic-delegation choice a slash command writes before it returns. */
@@ -133,13 +154,11 @@ async function waitAuto(files: StormFiles, expected: "on" | "off", timeoutMs = 1
 	}
 }
 
-/**
- * The run's settled-run record, once Storm writes it. The start notice also carries the run id, so selecting by id can
- * return that notice instead of the result; wait for the result heading itself.
- */
-async function reportOf(rpc: Rpc, runId: string, from: number, timeoutMs = 20_000): Promise<string> {
-	const record = await until(() => closeoutOf(rpc.frames, runId, from), timeoutMs, `the end report of ${runId}`).catch(() => undefined);
-	return record?.text ?? "";
+/** The last run's report as the user reads it now: `/storm status` owns the rows and cautions a card used to carry. */
+async function reportOf(rpc: Rpc): Promise<string> {
+	const mark = rpc.frames.length;
+	await rpc.prompt("/storm status", 60_000);
+	return stormRecords(rpc.frames, mark).map(record => record.text).join("\n");
 }
 
 /** A tool result's user-facing text, which is what a client shows (`result.content`). */
@@ -222,8 +241,8 @@ function artifactProof(path: string): { ok: boolean; evidence: string } {
 }
 /**
  * The one lane contract both the manual and automatic paths must satisfy: both native placements happen, the isolated
- * worker settles into the parent run ledger, the run ends with no integrated changes instead of no-progress, and the
- * native result names a retained artifact outside the parent.
+ * worker settles into the parent run ledger, the run reaches a final record (its own end, or the user's stop when the
+ * lifecycle leaves it waiting) instead of no-progress, and the native result names a retained artifact outside the parent.
  */
 function checkMixedLaneRun(
 	prefix: string,
@@ -271,11 +290,11 @@ function checkMixedLaneRun(
 		JSON.stringify(run.agents ?? []),
 	);
 	check(
-		`${prefix}: the run ended successfully after both workers settled, not no-progress`,
-		run.status === "ended" || run.status === "done",
+		`${prefix}: the run reached a final record with both workers settled, never no-progress`,
+		run.endedAt !== undefined && run.endReason !== "no-progress",
 		`status=${run.status} endReason=${run.endReason} turns=${run.turns ?? "?"}`,
 	);
-	// Unfinished lanes left the card; the final on-disk ledger is where they are recorded now.
+	// Unfinished lanes left the card; the final on-disk ledger and `/storm status` are where they are recorded now.
 	const pendingLanes = pendingLanesOf(run);
 	check(
 		`${prefix}: the run is reported and its final ledger leaves no lane unfinished`,
@@ -384,8 +403,8 @@ async function main(): Promise<void> {
 					{ task: ["storm-explorer"], names: ["shared-read"], say: `E2E-CHILD-READ ${TRACKED_FILE} E2E-CHILD-CLAIM ${sharedClaim("E2E-PARENT-DIRTY")}` },
 					{ task: ["storm-quick"], names: ["experiment"], say: `E2E-CHILD-SH ${b64(experimentCommand)}` },
 				]);
-				const { run, frames, from } = await runOf(rpc, files, request);
-				const report = await reportOf(rpc, run.runId, from);
+				const { run, frames } = await runOf(rpc, files, request);
+				const report = await reportOf(rpc);
 				const artifactPath = checkMixedLaneRun(
 					"manual mixed lanes",
 					run,
@@ -449,9 +468,9 @@ async function main(): Promise<void> {
 					{ task: ["storm-quick"], names: ["experiment"], say: `E2E-CHILD-SH ${b64(experimentCommand)}` },
 				])}`;
 				await rpc.turn(prompt, 90_000);
-				const run = await files.finishedRun(before);
+				const run = await settleRun(rpc, files, before);
 				const frames = rpc.frames.slice(from);
-				const report = await reportOf(rpc, run.runId, from);
+				const report = await reportOf(rpc);
 				check(
 					"auto mixed lanes: the user prompt itself opened the run without a router turn",
 					run.request === prompt && llm.of("route").length === 0,
