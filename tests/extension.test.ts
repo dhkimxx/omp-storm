@@ -3177,6 +3177,12 @@ describe("closeout action input", () => {
 		return run;
 	};
 	const specOf = (call = 0): RunSpec | undefined => start.mock.calls[call]?.[1] as RunSpec | undefined;
+	/** The handoff text the director received, hidden in a TUI and a user message elsewhere. */
+	const handedOff = (omp: ReturnType<typeof fakeOmp>): string[] => [
+		...omp.sent,
+		...omp.transcript.flatMap(message =>
+			typeof message === "object" && message !== null && "content" in message ? [String(message.content)] : []),
+	].filter(text => text.includes("<storm-run "));
 
 	test("a numbered new direction starts the user run with the settled run only as its follow-up source", async () => {
 		await approve(TEAM);
@@ -3185,10 +3191,13 @@ describe("closeout action input", () => {
 		const main = tui(omp);
 		offered = { runId: prior.runId, action: { kind: "run", label: "응답 계약", task: "응답 계약만 다시 맞추기" } };
 		expect(await omp.emit("input", one, main)).toEqual({ handled: true });
-		await until(() => omp.sent.length === 1);
+		await until(() => handedOff(omp).length === 1);
 		expect(specOf()).toEqual({ task: "응답 계약만 다시 맞추기", followUpOf: prior.runId });
 		expect(specOf()?.resumeOf).toBeUndefined();
-		expect(omp.sent[0]).toContain("응답 계약만 다시 맞추기");
+		// A TUI handoff is hidden: the transcript carries the text and the decision contract; no user message is drawn.
+		expect(omp.sent).toEqual([]);
+		expect(handedOff(omp)[0]).toContain("응답 계약만 다시 맞추기");
+		expect(handedOff(omp)[0]).toContain("<storm-decision>");
 		expect(omp.activeTools()).toContain("storm");
 		await omp.emit("session_shutdown", {}, main);
 	});
@@ -3200,7 +3209,7 @@ describe("closeout action input", () => {
 		const main = tui(omp);
 		offered = { runId: prior.runId, action: { kind: "resume", label: "이어 가기" } };
 		expect(await omp.emit("input", one, main)).toEqual({ handled: true });
-		await until(() => omp.sent.length === 1);
+		await until(() => handedOff(omp).length === 1);
 		expect(specOf()).toMatchObject({ resumeOf: prior.runId });
 		expect(specOf()?.followUpOf).toBeUndefined();
 		const resumed = activeLedgerRun(project.sessionDir)?.runId;
@@ -3307,7 +3316,7 @@ describe("closeout action input", () => {
 
 		offered = { runId: prior.runId, action: { kind: "run", label: "다음", task: "응답 계약만 다시 맞추기" } };
 		expect(await omp.emit("input", one, main)).toEqual({ handled: true });
-		await until(() => omp.sent.length === 1);
+		await until(() => handedOff(omp).length === 1);
 		const compacted = (await omp.emit("session.compacting", { type: "session.compacting", sessionId: project.sessionId, messages: [] }, main)) as { context: string[] };
 		const text = compacted.context.join("\n");
 		expect(text).toContain("Storm 실행");

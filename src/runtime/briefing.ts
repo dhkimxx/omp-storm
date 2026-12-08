@@ -312,3 +312,27 @@ export function findFacts(messages: readonly unknown[], runId: string): SeenFact
 	}
 	return undefined;
 }
+
+const STORM_MESSAGE = /<storm-(run|adjust)\b([^>]*)>/gu;
+const MESSAGE_ATTR = /([A-Za-z][\w-]*)="([^"]*)"/gu;
+
+/**
+ * Whether the request still carries a Storm message of this run after the director's last answer: a round or handoff
+ * (`<storm-run id="…">`) or an adjustment nudge (`<storm-adjust run="…">`). A hidden send reports no rejection, so the
+ * first request of the turn it opened is where the controller confirms it was delivered (6.5절). Read-only.
+ */
+export function findStormRound(messages: readonly unknown[], runId: string): boolean {
+	for (let at = messages.length - 1; at >= 0; at--) {
+		const message = messages[at];
+		if (isRecord(message) && message.role === "assistant") break;
+		const text = messageText(message);
+		if (text === undefined || !text.includes("<storm-")) continue;
+		for (const match of text.matchAll(STORM_MESSAGE)) {
+			const attrs: Record<string, string> = {};
+			for (const attr of (match[2] ?? "").matchAll(MESSAGE_ATTR)) attrs[attr[1] ?? ""] = attr[2] ?? "";
+			const id = match[1] === "adjust" ? attrs.run : attrs.id;
+			if (id === runId) return true;
+		}
+	}
+	return false;
+}
