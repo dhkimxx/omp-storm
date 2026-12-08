@@ -283,7 +283,10 @@ describe("live status line", () => {
 		await h.turn();
 		h.timers.fire();
 		await until(() => h.sent.length === 2);
-		// The quiet round now waits for the user instead of ending the run.
+		// The quiet round is answered with a review round; once that one moves nothing, the cap waits for the user.
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 3);
 		await h.turn();
 		await until(() => h.controller.waiting()?.cause === "stalled");
 		expect(h.controller.active()).toMatchObject({ status: "running", waiting: { cause: "stalled" } });
@@ -1727,16 +1730,21 @@ describe("round loop", () => {
 		// Round 2 quiet: the run waits with the baseline fixed at this decision.
 		await h.turn();
 		await until(() => h.controller.waiting()?.cause === "stalled");
-		// A new change after the wait is progress the team owns: round 3 goes.
+		// A new change after the wait is progress the team owns: the next round goes, and it is a review round because
+		// the new change makes the last verdict stale.
 		agents.push(writer({ id: "Impl2", lastChangeAt: T0 + 2 }));
 		await h.turn();
 		h.timers.fire();
 		await until(() => h.sent.length === 3);
 		expect(h.sent[2]?.split("\n")[0]).toContain('round="3"');
-		// Round 3 quiet again: it waits, never ends on its own.
+		expect(h.sent[2]).toContain("[storm:review]");
+		// Round 3 quiet: the review was not taken, so Storm asks once more, then waits at the cap, never ending itself.
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 4);
 		await h.turn();
 		await until(() => h.controller.waiting()?.cause === "stalled");
-		expect(h.controller.active()).toMatchObject({ status: "running", turns: 3, waiting: { cause: "stalled" } });
+		expect(h.controller.active()).toMatchObject({ status: "running", turns: 4, waiting: { cause: "stalled" } });
 		await h.controller.finish("interrupted");
 	});
 
@@ -2161,9 +2169,12 @@ describe("waiting for the user", () => {
 		expect(h.controller.active()?.results?.find(row => row.id === "restored")).toMatchObject({ state: "accepted", restoredFrom: runId });
 		const before = h.sent.length;
 		await h.turn();
-		await until(() => h.controller.waiting()?.cause === "stalled");
-		expect(h.sent).toHaveLength(before);
-		expect(h.controller.active()).toMatchObject({ runId: next, status: "running", turns: 1, waiting: { cause: "stalled" } });
+		// The restored row is not this run's progress, and only a review is left: Storm drives the review round.
+		h.timers.fire();
+		await until(() => h.sent.length === before + 1);
+		expect(h.sent[before]?.split("\n")[0]).toContain('round="2"');
+		expect(h.sent[before]).toContain("[storm:review]");
+		expect(h.controller.active()).toMatchObject({ runId: next, status: "running", turns: 1 });
 		await h.controller.finish("interrupted");
 	});
 
@@ -2633,10 +2644,17 @@ describe("changes seen through the work tree", () => {
 		await h.start();
 		tree = treeOf("d1", "f0");
 		await h.turn();
-		// An outside writer's change is not progress the team owns: the run waits instead of running a round.
+		// An outside writer's change is not progress the team owns, but a review of that tree is still owed: the first
+		// quiet turn asks for it, and the round after that moves nothing, so the cap waits instead of asking again.
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		expect(h.sent[1]).toContain("[storm:review]");
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 3);
+		await h.turn();
 		await until(() => h.controller.waiting()?.cause === "stalled");
-		expect(h.sent).toHaveLength(1);
-		expect(h.controller.active()).toMatchObject({ status: "running", turns: 1, waiting: { cause: "stalled" } });
+		expect(h.controller.active()).toMatchObject({ status: "running", turns: 3, waiting: { cause: "stalled" } });
 		await h.controller.finish("interrupted");
 	});
 
@@ -6014,5 +6032,130 @@ describe("the director's path edit and the run", () => {
 		await Promise.all([h.controller.refreshDirectorTree(runId), h.controller.refreshDirectorTree(runId)]);
 		expect(highest).toBe(1);
 		expect(h.controller.active()?.results?.find(item => item.id === "serial-change")).toMatchObject({ state: "reviewable" });
+	});
+});
+
+describe("review rounds and the user's most recent request", () => {
+	test("only a review is left: Storm asks twice with its tree task attached once, then waits", async () => {
+		const h = session({ agents: [writer()] });
+		const runId = await h.start();
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		// The quiet round asks for a review; its message carries the tree review task Storm attaches to the call.
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 3);
+		expect(h.sent[2]).toContain("[storm:review]");
+		// The task rides on exactly one reviewer call, and a failed call returns it to the next one.
+		expect(h.controller.takeReviewAttachment("rev-a")).toContain("[storm:review]");
+		expect(h.controller.takeReviewAttachment("rev-b")).toBeUndefined();
+		h.controller.reviewAttachmentFailed("rev-a");
+		expect(h.controller.takeReviewAttachment("rev-b")).toContain("[storm:review]");
+		// The second ask after the reviewer was never spawned reaches the cap: the run waits for the user, never ending itself.
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.controller.active()).toMatchObject({ status: "running", turns: 3, waiting: { cause: "stalled" } });
+		await h.controller.finish("interrupted");
+		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "stopped", endReason: "interrupted" });
+	});
+
+	test("changes an interrupted turn made are absorbed by the user's next words", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		await h.start();
+		h.controller.onAgentStart();
+		// The worker changed files, then the user interrupted that turn (Esc): nothing Storm opened follows it.
+		agents.push(writer());
+		await h.controller.onAgentEnd({ messages: [{ role: "assistant", stopReason: "aborted" }] }, h.ctx);
+		expect(h.controller.waiting()).toMatchObject({ cause: "interrupt" });
+		await h.controller.onUserPrompt(h.ctx);
+		// A tool-less turn after the user's message: the interrupted turn's change is the baseline, not progress.
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.sent).toHaveLength(1);
+		expect(h.timers.pending()).toBe(0);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a director edit after a wait with no open rows continues the run", async () => {
+		const h = session({ agents: [] });
+		const runId = await h.start();
+		expect(await h.controller.setPlan(h.ctx, planFor([{ name: "probe", kind: "review", role: "reviewer", goal: "probe the tree" }], { reviewer: 1 }))).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		// Only a review is left and nothing was set aside (there are no open rows): the user's own edit is progress.
+		expect(h.controller.active()?.setAside).toBeUndefined();
+		h.controller.noteDirectorEdit(runId);
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		expect(h.sent[1]?.split("\n")[0]).toContain('round="2"');
+		await h.controller.finish("interrupted");
+	});
+
+	test("rows set aside on the user's prompt stay out of rounds until one of them is touched", async () => {
+		const agents: AgentEntry[] = [];
+		const h = session({ agents });
+		const runId = await h.start();
+		const legacy: RunPlan = planFor(
+			[{ name: "legacy", kind: "code", role: "implementer", files: ["legacy.txt"], results: [{ id: "legacy-row", kind: "change", criterion: "the legacy content is there", path: "legacy.txt", contains: "LEGACY" }] }],
+			{ implementer: 2 },
+		);
+		expect(await h.controller.setPlan(h.ctx, legacy)).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.controller.active()).toMatchObject({ status: "running", waiting: { cause: "stalled" } });
+
+		// The user returns with something else: the open legacy row is set aside until it is touched again.
+		await h.controller.onUserPrompt(h.ctx);
+		expect(h.controller.active()?.setAside).toBe(1);
+
+		// The director works only the newly added lane; the next round names that row, never the set-aside one.
+		const widened: RunPlan = planFor(
+			[...legacy.lanes, { name: "fresh", kind: "code", role: "implementer", files: ["fresh.txt"], results: [{ id: "fresh-row", kind: "change", criterion: "the fresh content is there", path: "fresh.txt", contains: "FRESH" }] }],
+			{ implementer: 2 },
+		);
+		expect(await h.controller.setPlan(h.ctx, widened)).toEqual({ ok: true });
+		const freshKey = admit(h, widened, agents, "fresh");
+		expect(await h.controller.prepareAttempt({ runId, lane: "fresh", spawnKey: freshKey, parentId: "main", dispatch: "f1", followUp: false, artifactMode: "shared", startedAt: T0 + 1 })).toEqual({ ok: true });
+		await writeFile(path.join(root, "fresh.txt"), "WRONG\n");
+		await h.controller.settleAttempt({
+			runId,
+			lane: "fresh",
+			spawnKey: freshKey,
+			parentId: "main",
+			dispatch: "f1",
+			startedAt: T0 + 1,
+			observedAt: T0 + 2,
+			report: report({ runId, spawnKey: freshKey, attemptId: `task:f1:${freshKey}` }),
+			citations: [],
+		});
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		expect(h.sent[1]).toContain("fresh-row");
+		expect(h.sent[1]).not.toContain("legacy-row");
+
+		// The director goes back to the old lane: every set-aside row is released, and the next round names the old one.
+		const legacyKey = admit(h, widened, agents, "legacy");
+		expect(await h.controller.prepareAttempt({ runId, lane: "legacy", spawnKey: legacyKey, parentId: "main", dispatch: "o1", followUp: false, artifactMode: "shared", startedAt: T0 + 3 })).toEqual({ ok: true });
+		expect(h.controller.active()?.setAside).toBeUndefined();
+		await h.controller.settleAttempt({
+			runId,
+			lane: "legacy",
+			spawnKey: legacyKey,
+			parentId: "main",
+			dispatch: "o1",
+			startedAt: T0 + 3,
+			observedAt: T0 + 4,
+			report: report({ runId, spawnKey: legacyKey, attemptId: `task:o1:${legacyKey}` }),
+			citations: [],
+		});
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 3);
+		expect(h.sent[2]).toContain("legacy-row");
+		await h.controller.finish("interrupted");
 	});
 });
