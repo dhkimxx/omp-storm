@@ -748,7 +748,9 @@ async function statusView(env: FlowEnv, state: ProjectState, opts: { quota: bool
 	]);
 	const usage = readUsage({ dbPath: env.statsDb ?? statsDbPath(), windowDays: 1, now });
 	const run = env.activeRun?.();
-	const reviewNeeded = run?.reviewNeeded;
+	// The live run's view-only facts (round in flight, set-aside rows, settlement wait, owed review) are the status
+	// view's own fields; the renderer reads them there, not off the record.
+	const { runRound, setAside, settling, reviewNeeded } = run ?? {};
 	/** Only an active run has a phase; an absent callback or undefined means no phase is claimed. */
 	const runPhase = run ? env.activePhase?.() : undefined;
 	const agents = env.agents?.() ?? [];
@@ -770,6 +772,9 @@ async function statusView(env: FlowEnv, state: ProjectState, opts: { quota: bool
 		...(quota ? { quota } : {}),
 		...(run ? { run } : {}),
 		...(runPhase ? { runPhase } : {}),
+		...(runRound !== undefined ? { runRound } : {}),
+		...(setAside !== undefined ? { setAside } : {}),
+		...(settling !== undefined ? { settling } : {}),
 		...(reviewNeeded !== undefined ? { reviewNeeded } : {}),
 		...(last ? { lastRun: last } : {}),
 		...(trials.length ? { trials } : {}),

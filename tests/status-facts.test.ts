@@ -189,6 +189,32 @@ describe("the fact about continuing an interrupted run", () => {
 		expect(text).toContain("- 리뷰 필요 1 · 감독에게 리뷰를 시키면 이어집니다");
 	});
 
+	test("the user's status carries the live run's round, set-aside rows and settlement wait", async () => {
+		const run = runRecord({
+			runId: "run-20261126-091000-live",
+			status: "running",
+			startedAt: "2026-11-26T08:40:00.000Z",
+			costUsd: 0.42,
+			turns: 1,
+			maxRounds: 4,
+		});
+		const working = { ...run, runRound: 2 };
+		const roundText = await statusText({ ...env, activeRun: () => working, activePhase: () => "working" as const }, { quota: true });
+		expect(roundText).toContain("라운드 2/4");
+
+		const waiting = {
+			...run,
+			waiting: { since: "2026-11-26T08:50:00.000Z", cause: "stalled" as const, round: 1 },
+			setAside: 2,
+		};
+		const waitText = await statusText({ ...env, activeRun: () => waiting, activePhase: () => "between-rounds" as const }, { quota: true });
+		expect(waitText).toContain("- 미뤄 둔 결과 2건 · 다시 시키면 이어집니다");
+
+		const settling = { ...run, settling: { workers: 1, since: "2026-11-26T08:58:00.000Z" } };
+		const settleText = await statusText({ ...env, activeRun: () => settling, activePhase: () => "between-rounds" as const }, { quota: true });
+		expect(settleText).toContain("- 종료 판정 뒤 워커 1개를 기다리는 중 · 끝내려면 /storm stop");
+	});
+
 	test("the user's status names a waiting run: why it waits, what releases it and /storm stop", async () => {
 		const run = runRecord({
 			runId: "run-20261126-091000-wait",
