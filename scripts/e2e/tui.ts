@@ -22,7 +22,7 @@
  *   setup (3 scenarios) ........ selection dialogs and context panel (C), model picker (D), omp's own forms
  *   a plain request ............ live widget and footer (A)
  *   a short clean run .......... the one-fact record (B)
- *   an incomplete run, numbered resume ... the closeout card (B), its numbered choices
+ *   an incomplete run, resumed card ... the closeout record (B), with no numbered choice
  *   a native ask ............... omp's own ask form, live widget (A)
  *   a run sent back ............ live widget (A), `/storm status` overlay (C)
  *   three lane view scenarios ... the lane view (A): its own height, no blank row under it, folding past the cap
@@ -50,7 +50,7 @@ import { STATE_WORD, TRUNK_LABEL } from "../../src/view/lane/layout.ts";
 import type { LaneState } from "../../src/view/lane/model.ts";
 import { LANE_MIN_ROWS, laneHeight } from "../../src/view/live.ts";
 import { priorityLabel } from "../../src/view/render.ts";
-import { CLOSEOUT_CHOICE_HINT, GOAL_LABEL, goalText } from "../../src/view/closeout.ts";
+import { GOAL_LABEL, goalText } from "../../src/view/closeout.ts";
 import { activeMs, goalTotals } from "../../src/runtime/goal.ts";
 import { endLabel, STATUS_LABEL } from "../../src/runtime/rounds.ts";
 import {
@@ -881,8 +881,8 @@ async function main(): Promise<void> {
 			check("the status line names the completion and the accepted results", line.includes("필수 결과 이행"), line);
 			const screen = tui.history();
 			check(
-				"the conversation holds no closeout title, card or numbered choice",
-				screen.every(row => !row.includes(CLOSEOUT_HEADING) && !row.includes(CLOSEOUT_CHOICE_HINT) && !row.includes("직접:")),
+				"the conversation holds no closeout title or card",
+				screen.every(row => !row.includes(CLOSEOUT_HEADING) && !row.includes("직접:")),
 				JSON.stringify(screen.filter(row => row.includes(CLOSEOUT_HEADING) || row.includes("직접:"))),
 			);
 			check(
@@ -946,9 +946,9 @@ async function main(): Promise<void> {
 			);
 			const painted = tui.history();
 			check(
-				"the conversation holds no closeout card, title or numbered choice",
-				painted.every(row => !row.includes(CLOSEOUT_HEADING) && !row.includes(CLOSEOUT_CHOICE_HINT)),
-				JSON.stringify(painted.filter(row => row.includes(CLOSEOUT_HEADING) || row.includes(CLOSEOUT_CHOICE_HINT))),
+				"the conversation holds no closeout card or title",
+				painted.every(row => !row.includes(CLOSEOUT_HEADING)),
+				JSON.stringify(painted.filter(row => row.includes(CLOSEOUT_HEADING))),
 			);
 			check(
 				"the end saved no closeout record",
@@ -998,7 +998,7 @@ async function main(): Promise<void> {
 			const replay = again.history().join("\n");
 			check(
 				"the old saved card is drawn again from the session file",
-				replay.includes(CLOSEOUT_HEADING) && replay.includes("E2E-OLD-CARD") && !replay.includes(CLOSEOUT_CHOICE_HINT),
+				replay.includes(CLOSEOUT_HEADING) && replay.includes("E2E-OLD-CARD"),
 				again.history().slice(-12).join("\n"),
 			);
 			const runs = oldFiles.runIds().size;
@@ -1686,8 +1686,8 @@ async function main(): Promise<void> {
 			);
 			const painted = tui.history();
 			check(
-				"the interruption draws no closeout card or numbered choice",
-				painted.every(row => !row.includes(CLOSEOUT_HEADING) && !row.includes(CLOSEOUT_CHOICE_HINT)),
+				"the interruption draws no closeout card",
+				painted.every(row => !row.includes(CLOSEOUT_HEADING)),
 				JSON.stringify(painted.filter(row => row.includes(CLOSEOUT_HEADING))),
 			);
 			// The user's next message is a turn of the same run: no new run opens.

@@ -163,7 +163,7 @@ import {
 import { findFacts, findStormRound } from "./runtime/briefing.ts";
 import { stopDeadRuns } from "./runtime/janitor.ts";
 import { sharedMap } from "./runtime/thread-state.ts";
-import { closeoutHandoff, closeoutSessionId, resetCloseoutChoices } from "./runtime/closeout.ts";
+import { closeoutHandoff, closeoutSessionId } from "./runtime/closeout.ts";
 import { DecisionRequests, decisionAsk } from "./runtime/decisions.ts";
 import { credentialNotice, fallbackQuotaMark, quotaNotice } from "./runtime/quota-auto.ts";
 import { verdictOf } from "./runtime/review.ts";
@@ -727,7 +727,7 @@ function approvedReviewer(config: StormConfig | undefined): string | undefined {
 
 /**
  * The approved reviewer's own task items get the next unassigned batches of exact evidence and receipts
- * (see `RunController.takeAnswerReviewBatch`). No other worker gets the packet; other task items stay unchanged.
+ * (see `RunController.takeReviewAttachment`). No other worker gets the packet; other task items stay unchanged.
  */
 function withAnswerReviewTask(input: Record<string, unknown>, reviewer: string | undefined, nextBatch: () => string | undefined): Record<string, unknown> {
 	if (reviewer === undefined) return input;
@@ -6041,7 +6041,6 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		contractDigests.pending.clear();
 		liveStatus.beginSession();
 		openWaits.clear();
-		resetCloseoutChoices(ctx);
 		refusedCalls.clear();
 		messageDirectorCalls = new Set();
 		revisableDirectorCalls.clear();
@@ -6386,7 +6385,6 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		stateCache.clear();
 		const generation = sessionGeneration;
 		const epoch = liveStatus.beginSession();
-		resetCloseoutChoices(ctx);
 		try {
 			const state = await loadProjectState(projectEnv(ctx));
 			if (generation !== sessionGeneration) return;

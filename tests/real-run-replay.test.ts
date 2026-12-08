@@ -52,7 +52,6 @@ import { resetAgents } from "../src/runtime/agents.ts";
 import { AttemptCollector } from "../src/runtime/attempt-collector.ts";
 import { ATTEMPT_REF } from "../src/runtime/attempt-report.ts";
 import { CONTRACT_TAG, laneContractText } from "../src/runtime/contract-text.ts";
-import { resetCloseoutChoices } from "../src/runtime/closeout.ts";
 import { resetLedger } from "../src/runtime/ledger.ts";
 import { dependencyStart, RunLanes, WRITE_ORDER_CHECK } from "../src/runtime/lanes.ts";
 import { readRun } from "../src/runtime/run.ts";
@@ -437,7 +436,7 @@ afterAll(async () => {
 	if (process.env.REPLAY_TRANSCRIPT === "1") {
 		for (const moment of transcript) console.log(`\n[${moment.at}] ${moment.what}\n${moment.text}`);
 	}
-	resetCloseoutChoices();
+
 	resetLedger();
 	resetAgents();
 	await rm(root, { recursive: true, force: true });

@@ -446,7 +446,7 @@ describe("review of a saved shared artifact", () => {
 	test("a saved artifact is accepted only after an exact new reviewer verdict", async () => {
 		const { h, agents, runId } = await resume();
 		const receipt = receiptFor(h, runId, id);
-		expect(h.controller.takeAnswerReviewBatch()).toContain(`SHA-256 ${digest}`);
+		expect(h.controller.takeReviewAttachment("review-call")).toContain(`SHA-256 ${digest}`);
 		agents.push(verdict(h, T0 + 15, true, [scopedEntry(id, receipt, "correct", NOTE)]));
 		await h.turn();
 		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === id))
@@ -479,7 +479,7 @@ describe("review of a saved shared artifact", () => {
 		await answerAttempt(h, runId, "reference", spawnKey, "no-change", "", []);
 		expect(row(h, "new-report")?.state).toBe("unmet");
 		expect(row(h, id)?.state).toBe("reviewable");
-		expect(h.controller.takeAnswerReviewBatch()).toContain(receipt);
+		expect(h.controller.takeReviewAttachment("review-call")).toContain(receipt);
 		await h.controller.finish("interrupted");
 	});
 
@@ -505,7 +505,7 @@ describe("review of a saved shared artifact", () => {
 		const previousReceipt = receiptFor(h, previousRunId, id);
 		const fresh = receiptFor(h, runId, id);
 		expect(fresh).not.toBe(previousReceipt);
-		expect(h.controller.takeAnswerReviewBatch()).toContain(fresh);
+		expect(h.controller.takeReviewAttachment("review-call")).toContain(fresh);
 		agents.push(verdict(h, T0 + 15, true, [scopedEntry(id, previousReceipt, "correct", NOTE)]));
 		await h.turn();
 		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === id)?.state).toBe("reviewable");
@@ -535,7 +535,7 @@ describe("answer review bound to the current submission", () => {
 
 	test("the reviewer's packet quotes the exact answer with its receipt and anchor", async () => {
 		const { h, runId } = await submitted();
-		const packets = h.controller.takeAnswerReviewBatch();
+		const packets = h.controller.takeReviewAttachment("review-call");
 		expect(packets).toContain(ANSWER);
 		expect(packets).toContain(receiptFor(h, runId, "auth"));
 		expect(packets).toContain(`"citation": "${AUTH}:1"`);
@@ -651,7 +651,7 @@ describe("answer review bound to the current submission", () => {
 		// Not restored as reviewable or accepted: the earlier run's receipt cannot be rebound and no packet is offered.
 		expect(reopened?.state).toBe("pending");
 		expect(reopened?.reason).toContain("다시 제출");
-		expect(h.controller.takeAnswerReviewBatch()).toBeUndefined();
+		expect(h.controller.takeReviewAttachment("review-call")).toBeUndefined();
 		// The old run's scoped verdict settles nothing in the new run.
 		agents.push(verdict(h, SUBMITTED + 5, true, [scopedEntry("auth", oldReceipt, "correct")]));
 		await h.turn();
@@ -663,7 +663,7 @@ describe("answer review bound to the current submission", () => {
 		expect(row(h, "auth")?.state).toBe("reviewable");
 		const receipt = receiptFor(h, runId, "auth");
 		expect(receipt).not.toBe(oldReceipt);
-		expect(h.controller.takeAnswerReviewBatch()).toContain(receipt);
+		expect(h.controller.takeReviewAttachment("review-call")).toContain(receipt);
 		agents.push({ ...verdict(h, SUBMITTED + 9, true, [scopedEntry("auth", receipt, "correct")]), id: "Rev5" } as AgentEntry);
 		await h.turn();
 		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "auth")).toMatchObject({ state: "accepted", origin: "review" });
@@ -732,7 +732,7 @@ describe("answer review batches", () => {
 		const { h, agents, runId, ids, spawnKeys } = await reviewable([1], long);
 		const id = ids[0] as string;
 		const receipt = receiptFor(h, runId, id);
-		const batch = h.controller.takeAnswerReviewBatch();
+		const batch = h.controller.takeReviewAttachment("review-call");
 		expect(receiptsIn(batch)).toEqual([receipt]);
 		expect(batch).toContain(`agent://${spawnKeys[0]}`);
 		expect(batch).not.toContain("END");
@@ -747,7 +747,7 @@ describe("answer review batches", () => {
 		const { h, runId, ids } = await reviewable([9], answer);
 		const expected = ids.map(id => receiptFor(h, runId, id)).sort();
 		const batches: string[][] = [];
-		for (let batch = h.controller.takeAnswerReviewBatch(); batch !== undefined; batch = h.controller.takeAnswerReviewBatch()) {
+		for (let batch = h.controller.takeReviewAttachment("review-call"); batch !== undefined; batch = h.controller.takeReviewAttachment("review-call")) {
 			batches.push(receiptsIn(batch));
 			expect(batches.length).toBeLessThanOrEqual(ids.length);
 		}
@@ -764,14 +764,14 @@ describe("answer review batches", () => {
 		const message = h.sent.at(-1) ?? "";
 		expect(message).toContain(`${ids.length} reviewable submissions`);
 		expect(message).toContain(`${batches.length} review tasks`);
-		expect(receiptsIn(h.controller.takeAnswerReviewBatch()).length).toBe(batches[0]?.length);
+		expect(receiptsIn(h.controller.takeReviewAttachment("review-call")).length).toBe(batches[0]?.length);
 		await h.controller.finish("interrupted");
 	});
 
 	test("a batch handed to a reviewer still running is not re-offered when the next round starts", async () => {
 		const answer = `Authentication is turned off. ${"Login is not required anywhere. ".repeat(160)}`;
 		const { h, agents, ids } = await reviewable([9], answer);
-		const first = receiptsIn(h.controller.takeAnswerReviewBatch());
+		const first = receiptsIn(h.controller.takeReviewAttachment("review-call"));
 		agents.push(agentEntry({ id: "RevBusy", name: h.config.roles.reviewer?.agent ?? "storm-reviewer", role: "reviewer", state: "running", requests: 1, lastActivityAt: SUBMITTED }));
 		const before = h.sent.length;
 		await h.turn();
@@ -779,7 +779,7 @@ describe("answer review batches", () => {
 		await until(() => h.sent.length > before);
 		expect(h.sent.at(-1)).toContain(`${ids.length - first.length} reviewable submissions`);
 		const rest: string[] = [];
-		for (let batch = h.controller.takeAnswerReviewBatch(); batch !== undefined; batch = h.controller.takeAnswerReviewBatch()) rest.push(...receiptsIn(batch));
+		for (let batch = h.controller.takeReviewAttachment("review-call"); batch !== undefined; batch = h.controller.takeReviewAttachment("review-call")) rest.push(...receiptsIn(batch));
 		expect(rest).toHaveLength(ids.length - first.length);
 		for (const receipt of first) expect(rest).not.toContain(receipt);
 		await h.controller.finish("interrupted");

@@ -15,7 +15,6 @@ import { AttemptCollector } from "../src/runtime/attempt-collector.ts";
 import { ATTEMPT_REF } from "../src/runtime/attempt-report.ts";
 import { resetAgents } from "../src/runtime/agents.ts";
 import { dependencyBlock, LEDGER_NOTICE_TAG, LEDGER_READY_LEAD } from "../src/runtime/lanes.ts";
-import { resetCloseoutChoices } from "../src/runtime/closeout.ts";
 import { resetLedger } from "../src/runtime/ledger.ts";
 import { CONTINUATION_HEAD, EARLIER_REQUEST_MARKER, findResumeCandidate, resumePointerFile, resumeSpec } from "../src/runtime/resume.ts";
 import { CONTINUE_SAME_TURN, RESUME_POINTER_FAILED } from "../src/runtime/controller.ts";
@@ -61,7 +60,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-	resetCloseoutChoices();
+
 	resetLedger();
 	resetAgents();
 	await rm(root, { recursive: true, force: true });

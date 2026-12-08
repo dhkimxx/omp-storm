@@ -18,7 +18,7 @@ import { CLOSEOUT_TITLE } from "../../src/runtime/closeout.ts";
 import { sessionStoreDir } from "../../src/session-scope.ts";
 import type { Effort, RunSummary, RunRecord, StormConfig, WaitCause } from "../../src/types.ts";
 import { STORM_MARK } from "../../src/view/appearance.ts";
-import { CLOSEOUT_CHOICE_HINT, CLOSEOUT_STATUS_COMMAND } from "../../src/view/closeout.ts";
+import { CLOSEOUT_STATUS_COMMAND } from "../../src/view/closeout.ts";
 import type { LlmEntry, ScriptedTask, Step } from "./fake-llm.ts";
 import { Screen } from "./screen.ts";
 
@@ -65,12 +65,6 @@ export function statusText(frames: readonly Frame[], key = "storm"): string | un
 export const CLOSEOUT_HEADING = CLOSEOUT_TITLE;
 /** The one pointer a closeout card leaves to the detail it no longer carries. */
 export const CLOSEOUT_DETAIL = CLOSEOUT_STATUS_COMMAND;
-
-/** A typed next action as the director submits it in `storm brief`; only `run` and `resume` ever receive a number. */
-export type BriefNext = { kind: "run"; task: string; why?: string } | { kind: "resume" } | { kind: "user"; text: string };
-export const runNext = (task: string, why?: string): BriefNext => (why === undefined ? { kind: "run", task } : { kind: "run", task, why });
-export const RESUME_NEXT: BriefNext = { kind: "resume" };
-export const userNext = (text: string): BriefNext => ({ kind: "user", text });
 
 /** The text of a session message: a plain string, or the joined text parts. */
 export function messageText(content: unknown): string {
@@ -123,26 +117,21 @@ export function closeoutRecords(frames: readonly Frame[], from = 0): StormRecord
 	return stormRecords(frames, from).filter(record => record.details?.kind === "closeout");
 }
 
-/** Numbered offers (`1. …`, `- 2. …`) in a record body; the user-owned line is never numbered. */
-export function numberedOffers(lines: readonly string[]): string[] {
-	return lines.filter(line => /^(?:[-*]\s+)?[1-9][.)]\s/.test(line));
-}
-
 /**
- * The directions a card offers, numbered or not: a host that registered no choice lists them as unnumbered direction
- * lines instead of numbers, so a test asserts the order and kind of what is offered, not one surface's numbering.
+ * The directions a card offers: a card lists them unnumbered, so a test asserts the order and kind of what is offered,
+ * not one surface's numbering.
  */
 export function offeredDirections(lines: readonly string[]): string[] {
-	return lines.filter(line => numberedOffers([line]).length === 1 || /^(?:[-*]\s+)?[^\s:]+ 방향:\s/.test(line));
+	return lines.filter(line => /^(?:[-*]\s+)?[^\s:]+ 방향:\s/.test(line));
 }
 
 /**
- * Whether a settled-run record is the compact one-line tier: one factual body line, no numbered offer, no choice
- * hint, no status pointer. A short clean run gets exactly this, and a card never does.
+ * Whether a settled-run record is the compact one-line tier: one factual body line, no offered direction, no status
+ * pointer. A short clean run gets exactly this, and a card never does.
  */
 export function isOneLineCloseout(record: StormRecord): boolean {
 	const body = closeoutBody(record.text);
-	return body.length === 1 && offeredDirections(body).length === 0 && !record.text.includes(CLOSEOUT_CHOICE_HINT) && !record.text.includes(CLOSEOUT_DETAIL);
+	return body.length === 1 && offeredDirections(body).length === 0 && !record.text.includes(CLOSEOUT_DETAIL);
 }
 
 /** Every object in a parsed JSON value, depth first; a session file's entry shape is the host's, not Storm's. */

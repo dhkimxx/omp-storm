@@ -172,7 +172,7 @@ describe("row 1: a retained artifact is kept, not landed", () => {
 		expect(brief.official.label).toContain(RETAINED_ONLY_VERDICT);
 		expect(brief.official.tone).toBe("accent");
 		expect(brief.retained?.count).toBe(1);
-		const card = renderCloseout(brief, false);
+		const card = renderCloseout(brief);
 		expect(card.markdown).toContain(`${RETAINED_ACCEPTED} 1/1`);
 		expect(card.markdown).toContain("보존:");
 		expect(card.markdown).toContain(digest.slice(0, 12));
@@ -194,7 +194,7 @@ describe("row 1: a retained artifact is kept, not landed", () => {
 		const facts = resultFacts(run);
 		expect(facts.retained.count).toBe(100);
 		expect(facts.retained.capture).toBeDefined();
-		const card = renderCloseout(closeoutBrief(run), false).markdown;
+		const card = renderCloseout(closeoutBrief(run)).markdown;
 		expect(card.split("\n").length).toBeLessThan(20);
 		expect(card.match(/보존:/g)?.length).toBe(1);
 		expect(Buffer.byteLength(closeoutHandoff(run), "utf8")).toBeLessThanOrEqual(CLOSEOUT_HANDOFF_MAX_BYTES);
@@ -215,7 +215,7 @@ describe("row 1: a retained artifact is kept, not landed", () => {
 		const source = path.join(tmp, "I0.patch");
 		await writeFile(source, "LANE-I0\n");
 		const run = { ...fixture([keptRow("i0-patch", "I0", source, sha("LANE-I0\n"))]), status: "stopped" as const, endReason: "no-progress" as const };
-		const card = renderCloseout(closeoutBrief(run), false).markdown;
+		const card = renderCloseout(closeoutBrief(run)).markdown;
 		expect(card).toContain(STOP_SEPARATE_NOTE);
 	});
 });

@@ -1,12 +1,10 @@
 /**
- * A settled run's closeout: the code-built brief every surface reads, the director's bounded draft, the bounded
- * historical handoff a later run or compaction may carry, and the one-shot numbered choice of a shown card.
+ * A settled run's closeout: the code-built brief every surface reads, the director's bounded draft and the bounded
+ * historical handoff a later run or compaction may carry.
  *
  * Official facts come only from the run record: status, end reason, result rows and the snapshot of facts taken at
  * finish (`closeoutFacts`). The director's draft is presentation data; it never changes a count, a state or a tier.
- * Drafts are validated before they are staged, so a malformed or multi-line value can never forge card lines or
- * choices, and the choice state is keyed by the public session id so a selection made in another session can never
- * resolve this session's card.
+ * A stored draft is validated before it is read, so a malformed or multi-line value can never forge card lines.
  */
 import * as path from "node:path";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -33,8 +31,6 @@ import { HANDOFF_RESUME_LABEL } from "./resume.ts";
 import { endLabel, NO_PARENT_CHANGE_HANDOFF, STATUS_LABEL } from "./rounds.ts";
 import { handoffOutcomes, outOfPlanLine, spendText, unplannedLine, unplannedSplit, userDirectedLine } from "./unplanned.ts";
 
-/** Verification is detail, kept for status; it is never repeated on the card. */
-export const CLOSEOUT_TEXT_MAX = 400;
 /** Result and remaining are the only director prose a card carries. */
 export const CLOSEOUT_RESULT_MAX = 240;
 /** One direction's task or user text. */
@@ -92,7 +88,6 @@ interface Bounds {
 	verification: number;
 	next: number;
 }
-const SUBMITTED: Bounds = { result: CLOSEOUT_RESULT_MAX, verification: CLOSEOUT_TEXT_MAX, next: CLOSEOUT_NEXT_MAX };
 const STORED: Bounds = { result: LEGACY_TEXT_MAX, verification: LEGACY_TEXT_MAX, next: LEGACY_NEXT_MAX };
 
 const NEXT_FIELDS: Readonly<Record<CloseoutNext["kind"], readonly string[]>> = {
@@ -155,14 +150,6 @@ function parseDraft(value: unknown, bounds: Bounds, legacy: boolean): CloseoutDr
 		next.push(item);
 	}
 	return { result, verification, ...(remaining !== undefined ? { remaining } : {}), next };
-}
-
-/**
- * `parseCloseout` accepts only a complete, single-line draft with 0–3 distinct typed directions. It never fills a
- * missing field: no draft is the same as no brief, never a synthetic one. Returns undefined for anything else.
- */
-export function parseCloseout(value: unknown): CloseoutDraft | undefined {
-	return parseDraft(value, SUBMITTED, false);
 }
 
 /**
@@ -779,7 +766,7 @@ export function closeoutHandoff(run: RunRecord, integration?: CandidateProjectio
 	return out.join("\n");
 }
 
-// ── Substantive runs and the numbered choice ─────────────────────────────────────────────────────
+// ── Substantive runs ─────────────────────────────────────────────────────────────────────────────
 
 /** Whether a settled run left work worth more than a quiet automatic end: a brief, a result, several lanes, or real work. */
 export function isSubstantiveRun(run: RunRecord): boolean {
@@ -810,15 +797,7 @@ export function isSubstantiveRun(run: RunRecord): boolean {
 	);
 }
 
-interface ShownCloseout {
-	runId: string;
-	actions: readonly CloseoutAction[];
-}
-
-/** The newest shown closeout per public session id; never keyed by cwd or a process-wide "current" run. */
-const shownBySession = new Map<string, ShownCloseout>();
-
-/** The public session identity a shown card is bound to; undefined when the host exposes none. */
+/** The public session identity a Storm surface is bound to; undefined when the host exposes none. */
 export function closeoutSessionId(ctx: ExtensionContext): string | undefined {
 	try {
 		const id = ctx.sessionManager?.getSessionId();
@@ -826,48 +805,4 @@ export function closeoutSessionId(ctx: ExtensionContext): string | undefined {
 	} catch {
 		return undefined;
 	}
-}
-
-/**
- * Makes a shown card's numbered actions answerable in exactly the session that saw it. Returns false when there is
- * nothing to number or the host exposes no public session identity: the card is still useful, but a number from any
- * session must not be resolved as its choice. The caller registers only on an interactive host it actually drew on.
- */
-export function rememberCloseoutReport(ctx: ExtensionContext, runId: string, actions: readonly CloseoutAction[]): boolean {
-	const id = closeoutSessionId(ctx);
-	if (id === undefined) return false;
-	const valid = actions
-		.slice(0, CLOSEOUT_NEXT_COUNT)
-		.filter(action => action.kind === "resume" || (action.kind === "run" && typeof action.task === "string" && action.task !== ""));
-	if (valid.length === 0) {
-		shownBySession.delete(id);
-		return false;
-	}
-	shownBySession.set(id, { runId, actions: valid.map(action => ({ ...action })) });
-	return true;
-}
-
-/**
- * Resolves a freshly submitted number against the most recent same-session card, once. Any other input, any later
- * use, and every approach from another session consume or miss the choice instead of acting on it. Returning
- * undefined never means "choose nothing": the caller must continue with its normal input handling. A `resume` pick
- * still has to pass the caller's exact resume validation for `runId`; a `run` pick is a new task.
- */
-export function takeCloseoutChoice(ctx: ExtensionContext, text: string): { runId: string; action: CloseoutAction } | undefined {
-	const id = closeoutSessionId(ctx);
-	if (id === undefined) return undefined;
-	const pending = shownBySession.get(id);
-	if (pending === undefined) return undefined;
-	shownBySession.delete(id);
-	const picked = text.trim();
-	if (!/^[1-9]$/.test(picked)) return undefined;
-	const action = pending.actions[Number(picked) - 1];
-	return action === undefined ? undefined : { runId: pending.runId, action };
-}
-
-/** Drops pending choices at a session lifecycle boundary; without a usable identity, every session is cleared. */
-export function resetCloseoutChoices(ctx?: ExtensionContext): void {
-	const id = ctx === undefined ? undefined : closeoutSessionId(ctx);
-	if (id === undefined) shownBySession.clear();
-	else shownBySession.delete(id);
 }

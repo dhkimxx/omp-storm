@@ -132,6 +132,16 @@ describe("decideTurn ends", () => {
 		expect(decide({ gate: { state: "none", why: "no-reviewer" } })).toEqual({ action: "end", reason: "no-reviewer" });
 	});
 
+	test("the end order is the gate, then the budget, then the round limit, then the time limit", () => {
+		expect(decide({ gate: { state: "passed" }, overBudget: true, turns: 4, maxRounds: 4 })).toEqual({ action: "end", reason: "verified" });
+		expect(decide({ gate: { state: "none", why: "no-changes" }, overBudget: true })).toEqual({ action: "end", reason: "no-changes" });
+		expect(decide({ overBudget: true, turns: 4, maxRounds: 4, minutes: 1, elapsedMs: 60_000 })).toEqual({ action: "end", reason: "budget" });
+		expect(decide({ turns: 4, maxRounds: 4, minutes: 1, elapsedMs: 60_000 })).toEqual({ action: "end", reason: "round-limit" });
+		// A reached limit is reported before the blocker's wait.
+		const blocked = gate({ cause: "results", result: "r1", resultState: "unmet", resultRemedy: "blocked", resultProgress: "r1|unmet|blocked||" });
+		expect(decide({ gate: blocked, turns: 4, maxRounds: 4 })).toEqual({ action: "end", reason: "round-limit" });
+	});
+
 	test("worker-only changes with nothing declared end as no-declared-results unless the shared tree moved", () => {
 		const workerOnly = gate({ cause: "no-review" });
 		expect(decide({ gate: workerOnly, noDeclaredResults: true })).toEqual({ action: "end", reason: "no-declared-results" });

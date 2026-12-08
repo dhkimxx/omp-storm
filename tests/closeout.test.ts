@@ -1,11 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { describe, expect, test } from "bun:test";
 import {
 	CLOSEOUT_HANDOFF_MAX_BYTES,
-	CLOSEOUT_NEXT_MAX,
-	CLOSEOUT_RESULT_MAX,
-	CLOSEOUT_TEXT_MAX,
-	CLOSEOUT_WHY_MAX,
 	ALL_EXCLUDED_VERDICT,
 	HANDOFF_CHANGE_RECORD_NOTE,
 	SHARED_CHANGE_RISK,
@@ -15,17 +10,13 @@ import {
 	closeoutTargetName,
 	isSubstantiveRun,
 	NO_RESULTS_VERDICT,
-	parseCloseout,
-	rememberCloseoutReport,
-	resetCloseoutChoices,
 	storedCloseout,
-	takeCloseoutChoice,
 	UNKNOWN_CHANGE_RISK,
 } from "../src/runtime/closeout.ts";
 import { CHECKOUT_CLEANUP_NOTE, CHECKOUT_PLACEMENT_NOTE } from "../src/runtime/contract-text.ts";
 import { HANDOFF_RESUME_LABEL } from "../src/runtime/resume.ts";
 import { NO_DECLARED_RESULTS } from "../src/runtime/result-facts.ts";
-import type { CloseoutAction, RunJob, RunPlan, RunRecord, RunResult } from "../src/types.ts";
+import type { RunJob, RunPlan, RunRecord, RunResult } from "../src/types.ts";
 import { plannedResultLabels } from "../src/view/results.ts";
 import { renderCloseout } from "../src/view/closeout.ts";
 import { agentEntry, runRecord, spawnRecord } from "./fixtures.ts";
@@ -41,11 +32,6 @@ const draft = (over: Partial<CloseoutDraft> = {}): CloseoutDraft => ({
 	],
 	...over,
 });
-
-const ctx = (sessionId?: string): ExtensionContext =>
-	({
-		...(sessionId === undefined ? {} : { sessionManager: { getSessionId: () => sessionId } }),
-	}) as unknown as ExtensionContext;
 
 const lane = (name: string, kind: RunPlan["lanes"][number]["kind"] = "code", extra: Partial<RunPlan["lanes"][number]> = {}) => ({
 	name,
@@ -82,86 +68,7 @@ const job = (name: string, status: RunJob["status"]): RunJob => ({
 	finishedAt: null,
 });
 
-const actions: readonly CloseoutAction[] = [
-	{ kind: "run", label: "first", task: "first" },
-	{ kind: "run", label: "second", task: "second" },
-	{ kind: "resume", label: "이어 가기" },
-];
-
-afterEach(() => resetCloseoutChoices());
-
 describe("closeout draft validation", () => {
-	test("trims the fields and accepts 0-3 distinct typed directions", () => {
-		expect(
-			parseCloseout({
-				result: "  결과  ",
-				verification: " 검증 ",
-				remaining: " 남음 ",
-				next: [{ kind: "run", task: " 하나 ", why: " 이유 " }, { kind: "resume" }, { kind: "user", text: "둘" }],
-			}),
-		).toEqual({
-			result: "결과",
-			verification: "검증",
-			remaining: "남음",
-			next: [{ kind: "run", task: "하나", why: "이유" }, { kind: "resume" }, { kind: "user", text: "둘" }],
-		});
-		expect(parseCloseout({ result: "결과", verification: "검증", next: [] })).toEqual({ result: "결과", verification: "검증", next: [] });
-		// A missing list is no direction, never a synthetic one.
-		expect(parseCloseout({ result: "결과", verification: "검증" })).toEqual({ result: "결과", verification: "검증", next: [] });
-		// Explicit undefined fields, as a schema may pass them, are absent.
-		expect(parseCloseout({ result: "결과", verification: "검증", next: [{ kind: "run", task: "a", why: undefined, text: undefined }] })).toEqual({
-			result: "결과",
-			verification: "검증",
-			next: [{ kind: "run", task: "a" }],
-		});
-	});
-
-	test("never synthesizes a missing or empty result or verification", () => {
-		expect(parseCloseout({ verification: "검증", next: [] })).toBeUndefined();
-		expect(parseCloseout({ result: "결과", next: [] })).toBeUndefined();
-		expect(parseCloseout({ result: " ", verification: "검증", next: [] })).toBeUndefined();
-		expect(parseCloseout({ result: "결과", verification: "", next: [] })).toBeUndefined();
-		expect(parseCloseout({ result: "결과", verification: "검증", remaining: "", next: [] })).toBeUndefined();
-	});
-
-	test("rejects wrong shapes, too many or repeated directions, mixed kinds and untyped strings", () => {
-		const base = { result: "결과", verification: "검증" };
-		expect(parseCloseout(undefined)).toBeUndefined();
-		expect(parseCloseout(null)).toBeUndefined();
-		expect(parseCloseout("brief")).toBeUndefined();
-		expect(parseCloseout([1, 2, 3])).toBeUndefined();
-		const run = (task: string) => ({ kind: "run", task });
-		expect(parseCloseout({ ...base, next: [run("a"), run("b"), run("c"), run("d")] })).toBeUndefined();
-		expect(parseCloseout({ ...base, next: [run("a"), run(" A ")] })).toBeUndefined();
-		expect(parseCloseout({ ...base, next: [run("a"), { kind: "user", text: "a" }] })).toBeUndefined();
-		expect(parseCloseout({ ...base, next: [{ kind: "resume" }, { kind: "resume" }] })).toBeUndefined();
-		// New submissions are typed; plain strings are only the legacy stored form.
-		expect(parseCloseout({ ...base, next: ["a", "b", "c"] })).toBeUndefined();
-		expect(parseCloseout({ ...base, next: [{ kind: "resume", task: "x" }] })).toBeUndefined();
-		expect(parseCloseout({ ...base, next: [{ kind: "user", text: "x", task: "y" }] })).toBeUndefined();
-		expect(parseCloseout({ ...base, next: [{ kind: "run", text: "x" }] })).toBeUndefined();
-		expect(parseCloseout({ ...base, next: [{ kind: "stop" }] })).toBeUndefined();
-		expect(parseCloseout({ ...base, next: "a" })).toBeUndefined();
-	});
-
-	test("bounds every field and refuses multi-line or control content", () => {
-		const base = { result: "결과", verification: "검증", next: [] };
-		expect(parseCloseout({ ...base, result: "x".repeat(CLOSEOUT_RESULT_MAX) })).toBeDefined();
-		expect(parseCloseout({ ...base, result: "x".repeat(CLOSEOUT_RESULT_MAX + 1) })).toBeUndefined();
-		expect(parseCloseout({ ...base, remaining: "x".repeat(CLOSEOUT_RESULT_MAX + 1) })).toBeUndefined();
-		expect(parseCloseout({ ...base, verification: "x".repeat(CLOSEOUT_TEXT_MAX) })).toBeDefined();
-		expect(parseCloseout({ ...base, verification: "x".repeat(CLOSEOUT_TEXT_MAX + 1) })).toBeUndefined();
-		expect(parseCloseout({ ...base, next: [{ kind: "run", task: "x".repeat(CLOSEOUT_NEXT_MAX + 1) }] })).toBeUndefined();
-		expect(parseCloseout({ ...base, next: [{ kind: "user", text: "x".repeat(CLOSEOUT_NEXT_MAX + 1) }] })).toBeUndefined();
-		expect(parseCloseout({ ...base, next: [{ kind: "run", task: "t", why: "x".repeat(CLOSEOUT_WHY_MAX + 1) }] })).toBeUndefined();
-		for (const unsafe of ["첫 줄\n둘째 줄", "첫 줄\r둘째 줄", "탭\t문자", "구분\u2028문자", "\u0007벨"]) {
-			expect(parseCloseout({ ...base, result: unsafe })).toBeUndefined();
-			expect(parseCloseout({ ...base, verification: unsafe })).toBeUndefined();
-			expect(parseCloseout({ ...base, next: [{ kind: "run", task: unsafe }] })).toBeUndefined();
-			expect(parseCloseout({ ...base, next: [{ kind: "user", text: unsafe }] })).toBeUndefined();
-		}
-	});
-
 	test("a stored record of the earlier format keeps its three string directions as new-run tasks", () => {
 		const legacy = { result: "r".repeat(300), verification: "v", next: ["first", "second", "x".repeat(240)] };
 		expect(storedCloseout(legacy)).toEqual({
@@ -462,7 +369,7 @@ describe("a run with no declared result rows", () => {
 		expect(brief.official.label).toContain(NO_RESULTS_VERDICT);
 		expect(brief.official.tone).not.toBe("success");
 		expect(brief.actions).toContainEqual({ kind: "resume", label: HANDOFF_RESUME_LABEL });
-		const card = renderCloseout(brief, false).markdown;
+		const card = renderCloseout(brief).markdown;
 		expect(card).toContain(NO_DECLARED_RESULTS);
 		expect(card).not.toContain("0/0");
 		expect(card).not.toContain("수용 0/0");
@@ -559,7 +466,7 @@ describe("closeout residual and facts", () => {
 		// Shared placements only: no checkout qualification, no unverified shared-write risk on a gate-passed end.
 		expect(brief.residual).toEqual([]);
 		expect(brief.official.tone).not.toBe("warning");
-		const card = renderCloseout(brief, false).markdown;
+		const card = renderCloseout(brief).markdown;
 		expect(card).not.toContain("주의:");
 		expect(card).not.toContain(CHECKOUT_CLEANUP_NOTE);
 		expect(card).toContain("보조 활동 1건");
@@ -583,7 +490,7 @@ describe("closeout residual and facts", () => {
 		});
 		const brief = closeoutBrief(run);
 		expect(brief.residual.some(line => line.startsWith("결과와 무관한 도착 1건"))).toBe(true);
-		const card = renderCloseout(brief, false).markdown;
+		const card = renderCloseout(brief).markdown;
 		expect(card).toContain("주의: 결과와 무관한 도착 1건");
 		expect(card).toContain("보조 활동 1건");
 	});
@@ -800,62 +707,6 @@ describe("closeout handoff", () => {
 		const text = closeoutHandoff(record({ status: "done", endReason: "verified", endedAt: after(2), results: [accepted("a")], closeout: draft() }));
 		expect(text).toContain("- Result (director's words, not evidence): API를 추가했습니다.");
 		expect(text).not.toContain("final judgment");
-	});
-});
-
-describe("closeout choice resolution", () => {
-	test("resolves a shown number to its action and run, exactly once", () => {
-		const session = ctx("session-a");
-		expect(rememberCloseoutReport(session, "run-1", actions)).toBe(true);
-		expect(takeCloseoutChoice(session, "1")).toEqual({ runId: "run-1", action: actions[0] });
-		expect(takeCloseoutChoice(session, "2")).toBeUndefined();
-
-		rememberCloseoutReport(session, "run-2", actions);
-		expect(takeCloseoutChoice(session, " 3 ")).toEqual({ runId: "run-2", action: actions[2] });
-		expect(takeCloseoutChoice(session, "1")).toBeUndefined();
-	});
-
-	test("a number past the shown actions, or any other input, consumes the offer without acting", () => {
-		const session = ctx("session-a");
-		rememberCloseoutReport(session, "run-1", actions.slice(0, 1));
-		expect(takeCloseoutChoice(session, "2")).toBeUndefined();
-		expect(takeCloseoutChoice(session, "1")).toBeUndefined();
-		rememberCloseoutReport(session, "run-2", actions);
-		expect(takeCloseoutChoice(session, "other input")).toBeUndefined();
-		expect(takeCloseoutChoice(session, "1")).toBeUndefined();
-		rememberCloseoutReport(session, "run-3", actions);
-		expect(takeCloseoutChoice(session, "0")).toBeUndefined();
-		expect(takeCloseoutChoice(session, "1")).toBeUndefined();
-	});
-
-	test("a newer card replaces the previous one; a card with nothing to number clears it", () => {
-		const session = ctx("session-a");
-		rememberCloseoutReport(session, "run-1", actions);
-		rememberCloseoutReport(session, "run-2", actions.slice(1));
-		expect(takeCloseoutChoice(session, "1")).toEqual({ runId: "run-2", action: actions[1] });
-		rememberCloseoutReport(session, "run-3", actions);
-		expect(rememberCloseoutReport(session, "run-4", [])).toBe(false);
-		expect(takeCloseoutChoice(session, "1")).toBeUndefined();
-	});
-
-	test("another session never resolves, consumes, or reports this session's card", () => {
-		const session = ctx("session-a");
-		rememberCloseoutReport(session, "run-1", actions);
-		expect(takeCloseoutChoice(ctx("session-b"), "1")).toBeUndefined();
-		expect(takeCloseoutChoice(ctx(), "1")).toBeUndefined();
-		expect(takeCloseoutChoice(session, "2")).toEqual({ runId: "run-1", action: actions[1] });
-	});
-
-	test("a host without a public session identity can show the card but never resolve a choice", () => {
-		expect(rememberCloseoutReport(ctx(), "run-1", actions)).toBe(false);
-		expect(takeCloseoutChoice(ctx(), "1")).toBeUndefined();
-	});
-
-	test("a lifecycle reset drops the pending choice for that session", () => {
-		const session = ctx("session-a");
-		rememberCloseoutReport(session, "run-1", actions);
-		resetCloseoutChoices(session);
-		expect(takeCloseoutChoice(session, "1")).toBeUndefined();
 	});
 });
 

@@ -10,7 +10,6 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { resetCloseoutChoices } from "../src/runtime/closeout.ts";
 import {
 	activeLedgerRun,
 	attachPaidAccounting,
@@ -40,7 +39,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-	resetCloseoutChoices();
+
 	resetLedger();
 	await rm(root, { recursive: true, force: true });
 });

@@ -32,7 +32,6 @@ import { listAgents, markAgentsCleaned, noteAgentEnd, resetAgents } from "../src
 import { reservedWorkers } from "../src/policy/spawn.ts";
 import { AttemptCollector } from "../src/runtime/attempt-collector.ts";
 import * as closeoutModule from "../src/runtime/closeout.ts";
-import { resetCloseoutChoices } from "../src/runtime/closeout.ts";
 import { CONTRACT_TAG, ISOLATED_SCOPE } from "../src/runtime/contract-text.ts";
 import { CONTINUE_SAME_TURN, lastRunEndAt, RunController, runSpawns, UNDELIVERED_CHANGE_REASON } from "../src/runtime/controller.ts";
 import * as ledgerModule from "../src/runtime/ledger.ts";
@@ -479,7 +478,6 @@ afterEach(async () => {
 		resetLedger();
 		resetAgents();
 		resetTrialSpawns();
-		resetCloseoutChoices();
 		AgentRegistry.resetGlobalForTests();
 		setAgentDir(beforeAgentDir);
 		if (beforeTmpDir === undefined) delete process.env.TMPDIR;
