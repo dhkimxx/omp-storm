@@ -29,6 +29,7 @@ import { DIRECTOR_EDIT_ENDS, DIRECTOR_EDITING, DIRECTOR_REWRITTEN, DIRECTOR_WRIT
 import { APPROVE } from "../src/proposals/present.ts";
 import { modelMismatchNotice } from "../src/policy/model-check.ts";
 import { listAgents, markAgentsCleaned, noteAgentEnd, resetAgents } from "../src/runtime/agents.ts";
+import { reservedWorkers } from "../src/policy/spawn.ts";
 import { AttemptCollector } from "../src/runtime/attempt-collector.ts";
 import * as closeoutModule from "../src/runtime/closeout.ts";
 import { resetCloseoutChoices } from "../src/runtime/closeout.ts";
@@ -540,6 +541,29 @@ const applyRunPlan = async (omp: ReturnType<typeof fakeOmp>, main: ExtensionCont
 		return reply.text.includes("실행 계획을 적용했습니다");
 	});
 };
+
+/**
+ * The main session's run controller, captured as its run starts through `method`: `/storm stop` is wired in a later
+ * bundle, so a test that must end a run the way the user does calls `stopByUser` on this instance (Esc only interrupts).
+ */
+async function controllerOf(
+	method: "start" | "startWithPlan",
+	run: () => Promise<unknown>,
+): Promise<RunController> {
+	let captured: RunController | undefined;
+	const real = RunController.prototype[method] as unknown as (...args: unknown[]) => unknown;
+	const spy = spyOn(RunController.prototype, method).mockImplementation(function (this: RunController, ...args: unknown[]) {
+		captured = this;
+		return real.apply(this, args);
+	} as never);
+	try {
+		await run();
+	} finally {
+		spy.mockRestore();
+	}
+	if (captured === undefined) throw new Error("the run did not start through the controller");
+	return captured;
+}
 
 describe("a run through the hooks", () => {
 	test("/storm <text> starts it; director rules, spawn policy and the counters hold until the session settles", async () => {
@@ -1611,10 +1635,12 @@ describe("a run through the hooks", () => {
 		const idle = omp.statuses.at(-1);
 		expect(idle).toBeDefined();
 
-		await omp.command("resume me", main);
+		const controller = await controllerOf("start", () => omp.command("resume me", main));
 		const first = activeLedgerRun(project.sessionDir)?.runId;
 		expect(first).toBeDefined();
 		await omp.emit("agent_start", {}, main);
+		// `/storm stop` during the turn decides the interrupted end; that turn's own end closes the run. Esc no longer does.
+		await controller.stopByUser(main);
 		await omp.emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] }, main);
 		expect(await lastRun(project.sessionDir)).toMatchObject({ runId: first as string, status: "stopped", endReason: "interrupted" });
 		expect(activeLedgerRun(project.sessionDir)).toBeUndefined();
@@ -2496,6 +2522,38 @@ describe("what the wiring adds around a run", () => {
 		expect(await omp.tool({ action: "run", task: "again" }, main)).toBe("queued");
 	});
 
+	test("Esc releases the native place a follow-up to a settled worker took, and keeps the run open", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const child = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		await omp.emit("session_start", {}, main);
+		const controller = await controllerOf("start", () => omp.command("manual task", main));
+		await omp.tool({ action: "plan", plan: { lanes: [
+			{ name: "A0", kind: "code", role: "implementer", files: ["a.txt"], goal: "Write a.txt", results: changeFor("a0-change") },
+		], workers: { implementer: 1 } } }, main);
+		const runId = activeLedgerRun(project.sessionDir)?.runId as string;
+		const placed = await omp.emit("tool_call", { toolName: "task", input: { agent: "storm-implementer", name: "A0", task: "Write" } }, main);
+		const handle = placedName(placed, "A0");
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", handle), main))).toBe("route:a/i");
+		const a0 = child.ctx(sub(handle));
+		await child.emit("agent_start", {}, a0);
+		await child.emit("agent_end", {}, a0);
+		// The settled worker holds no native place; omp's one place is free for a follow-up to take.
+		expect(reservedWorkers(runId)).toEqual([]);
+		await omp.emit("agent_start", {}, main);
+		await withActiveSettings(Settings.isolated({ "task.maxConcurrency": 1 }), () =>
+			omp.emit("tool_call", { toolName: "write", toolCallId: "follow-1", input: { path: `agent://${handle}`, content: "more work" } }, main),
+		);
+		expect(reservedWorkers(runId).map(slot => slot.key)).toEqual([handle]);
+		// Esc revokes what the turn only placed: the extension frees the place that follow-up took.
+		await omp.emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] }, main);
+		expect(reservedWorkers(runId)).toEqual([]);
+		// The run is still open: the interrupt only waits for the user.
+		expect(controller.waiting()).toMatchObject({ cause: "interrupt" });
+		await omp.emit("session_shutdown", {}, main);
+	});
+
 	test("the router's side turn: omp journals it outside a run, the run's ledger takes it inside one", async () => {
 		await approve(TEAM);
 		const omp = fakeOmp(project);
@@ -2975,8 +3033,17 @@ describe("automatic delegation", () => {
 		await omp.emit("session_start", {}, main);
 		await omp.emit("before_agent_start", { reason: "prompt", prompt: "old request", systemPrompt: [] }, main);
 		expect((await omp.toolReply(plan, main)).text).toContain("자동 위임 실행");
+		// The run controller itself, captured as the turn it started begins: `/storm stop` is wired in a later bundle.
+		let controller: RunController | undefined;
+		const capture = spyOn(RunController.prototype, "onAgentStart").mockImplementation(function (this: RunController) {
+			controller = this;
+		});
 		await omp.emit("agent_start", {}, main);
-		// Hold the old run's cleanup, after it drops the active ledger but before its terminal handler returns.
+		capture.mockRestore();
+		if (controller === undefined) throw new Error("the run did not start");
+		// `/storm stop` decides the interrupted end; that turn's own end closes the run. Hold the old run's cleanup, after
+		// it drops the active ledger but before its terminal handler returns.
+		await controller.stopByUser(main);
 		holdCloseout = true;
 		const ending = omp.emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] }, main);
 		await finalizing.promise;
@@ -9199,7 +9266,7 @@ describe("direct user intervention through the hooks (I2, I4)", () => {
 			const child = fakeOmp(project);
 			const main = omp.ctx(MAIN);
 			await omp.emit("session_start", {}, main);
-			await omp.command("task", main);
+			const controller = await controllerOf("start", () => omp.command("task", main));
 			await applyRunPlan(omp, main, { lanes: [
 				{ name: "A0", kind: "code", role: "implementer", files: ["a.txt"], goal: "Write a.txt", results: changeFor("a0-change") },
 				{ name: "B0", kind: "code", role: "implementer", files: ["b.txt"], goal: "Write b.txt", results: changeFor("b0-change") },
@@ -9217,8 +9284,9 @@ describe("direct user intervention through the hooks (I2, I4)", () => {
 			const runId = activeLedgerRun(project.sessionDir)?.runId as string;
 			const a0 = idle.A0!;
 			const before = await record(a0.agent.id);
-			// Esc in the main view: the run ends, and drains while B0 is still running.
+			// `/storm stop` in the main view: the run ends, and drains while B0 is still running.
 			await omp.emit("agent_start", {}, main);
+			await controller.stopByUser(main);
 			await omp.emit("agent_end", stoppedByUser, main);
 			expect(getLedgerRun(runId)?.closing).toBe(true);
 			await child.emit("agent_start", {}, a0);
@@ -9238,7 +9306,7 @@ describe("direct user intervention through the hooks (I2, I4)", () => {
 			const omp = fakeOmp(project);
 			const child = fakeOmp(project);
 			const main = omp.ctx(MAIN);
-			await omp.command("manual task", main);
+			const controller = await controllerOf("start", () => omp.command("manual task", main));
 			expect(await omp.tool({ action: "plan", plan: { lanes: [
 				{ name: "A0", kind: "code", role: "implementer", files: ["a.txt"], goal: "Write a.txt", results: changeFor("a0-change") },
 				{ name: "C0", kind: "code", role: "implementer", files: ["c.txt"], goal: "Write c.txt", results: changeFor("c0-change") },
@@ -9257,6 +9325,7 @@ describe("direct user intervention through the hooks (I2, I4)", () => {
 			}
 			const runId = activeLedgerRun(project.sessionDir)?.runId as string;
 			await omp.emit("agent_start", {}, main);
+			await controller.stopByUser(main);
 			await omp.emit("agent_end", stoppedByUser, main);
 			expect(getLedgerRun(runId)?.closing).toBe(true);
 			for (const name of ["A0", "C0"]) {

@@ -666,12 +666,12 @@ function sessionContentionReason(lockPath: string): string {
 }
 
 function readerConflictReason(writer: LeaseRecord, reader: LeaseRecord): string {
-	return `읽기 실행(${reader.runId})이 같은 worktree 경로(${writer.root})를 읽고 있습니다. 쓰기 실행(${writer.runId})은 그 읽기가 끝난 뒤에만 시작할 수 있습니다.`;
+	return `읽기 실행(${reader.runId})이 같은 worktree 경로(${writer.root})를 읽고 있습니다. 쓰기 실행(${writer.runId})은 그 읽기가 끝난 뒤에만 시작할 수 있습니다. 그 세션의 실행이 지시를 기다리는 중일 수 있습니다. 그 세션에서 말을 이어 끝내거나 /storm stop 으로 끝내세요.`;
 }
 
 function writerConflictReason(other: LeaseRecord, pathText: string | undefined): string {
 	const scope = pathText === undefined ? "이 worktree 전체" : `경로 ${pathText}`;
-	return `다른 Storm 실행(${other.runId}, 세션 ${other.sessionId})이 ${withJosa(scope, "을/를")} 쓰고 있습니다. 그 실행이 끝난 뒤 다시 시작하세요.`;
+	return `다른 Storm 실행(${other.runId}, 세션 ${other.sessionId})이 ${withJosa(scope, "을/를")} 쓰고 있습니다. 그 실행이 끝난 뒤 다시 시작하세요. 그 세션의 실행이 지시를 기다리는 중일 수 있습니다. 그 세션에서 말을 이어 끝내거나 /storm stop 으로 끝내세요.`;
 }
 
 function leaseReleaseError(lockPath: string, detail: string): Error {

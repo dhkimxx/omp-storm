@@ -1049,6 +1049,14 @@ type RoundContinue = Extract<TurnDecision, { action: "continue" }>;
 /** The one check-only look a run may take before it ends or waits: the end it stood on, or the wait cause. */
 type ChecksOnly = RunEndReason | { wait: TurnWaitCause };
 
+/** What `/storm stop` (or the hub's stop row) did; the caller picks the message from it (4.6절, 9.1절). */
+export type StopOutcome =
+	| { kind: "stopped"; runId: string }
+	| { kind: "draining"; runId: string; workers: number }
+	| { kind: "cancelled-pending"; runId: string }
+	| { kind: "cancelled-start" }
+	| { kind: "none" };
+
 /** Which round event made a tree observation: the director's turn end, or a round decision's own check. */
 type TreeObservationKind = "director-edit" | "round-check";
 
@@ -1243,6 +1251,8 @@ interface OwnRun {
 	adjusted?: boolean;
 	/** The pending check-only look: an end reason, or the wait cause to enter if the check does not change it. */
 	checksOnly?: ChecksOnly;
+	/** A required check could not take its write claim: the wait this decision enters instead of recording a skip. */
+	checkWait?: WaitCause;
 	/** The pending look timer: the round delay, or the wait while the session is held. */
 	hold?: unknown;
 	/** The last `agent_end` paused the run on async work: a terminal end without a new turn means the user stopped that wait. */
@@ -1354,6 +1364,11 @@ export interface RunControllerDeps {
 	 * every existing attempt/evaluation path then keeps its 0.29.0 behavior. The run's captured session owns the ports.
 	 */
 	integration?(sessionDir: string): IntegrationPorts | undefined;
+	/**
+	 * The calls an interrupt wait revoked (Esc): the extension releases each call's capacity slot and the spawn
+	 * handles it placed. Present in the product's wiring; absent in tests that build the deps directly.
+	 */
+	onRevoked?(runId: string, revoked: { callIds: string[]; handles: string[] }): void;
 }
 
 /** The three external seams C consumes; A/B/E own their implementations. */
@@ -1437,7 +1452,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 
 	/** Why no run can be queued or started now: one run per session, running, queued or starting. */
 	refusal(): string | undefined {
-		if (this.#own) return `이미 Storm 실행(${this.#own.record.runId})이 진행 중입니다.`;
+		if (this.#own) {
+			return `이미 Storm 실행(${this.#own.record.runId})이 열려 있습니다. 대화창에 말하면 그 실행에서 이어집니다. 새 실행으로 하려면 /storm stop 으로 끝낸 뒤 다시 요청하세요.`;
+		}
 		if (this.#pending) return `이미 예약된 Storm 실행(${this.#pending.runId})이 있습니다.`;
 		if (this.#starting) return "이미 Storm 실행을 시작하는 중입니다.";
 		return undefined;
@@ -5600,23 +5617,34 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		}
 		if (own.awaitingRound !== undefined) delete own.awaitingRound;
 		if (own.ending !== undefined) return this.#stop(own, own.ending, ctx);
-		await this.#decide(own, ctx, aborted);
+		if (aborted) {
+			// Esc interrupts the turn, not the run: the run waits for the user's next message, and nothing Storm opened
+			// (a round, a facts turn, a recheck) follows it (4.6절). Work this turn only placed is revoked with it.
+			const running = new Set(
+				(this.deps.agents?.(own.record.runId, own.sessionDir) ?? []).filter(agent => agent.state === "running").map(agent => agent.id),
+			);
+			const revoked = own.lanes.revokePending(running);
+			this.deps.onRevoked?.(own.record.runId, revoked);
+			return this.#enterWaiting(own, "interrupt");
+		}
+		await this.#decide(own, ctx);
 	}
 
 	/**
 	 * The decision after a settled round: the run ends here, waits for the user, or the next round waits out the delay.
 	 * Inside this handler omp is still closing the turn, so nothing is sent from it.
 	 */
-	async #decide(own: OwnRun, ctx: ExtensionContext, aborted: boolean): Promise<void> {
-		if (own.jobFence !== undefined) return this.#stop(own, aborted ? "interrupted" : "no-progress", ctx);
-		// Until WP7 turns an interrupted turn into an `interrupt` wait, Esc still ends the run.
-		if (aborted) return this.#stop(own, "interrupted", ctx);
+	async #decide(own: OwnRun, ctx: ExtensionContext): Promise<void> {
+		// A job whose end is not proven keeps every writer out of its target; the fence releases it with a recheck (4.5절).
+		if (own.jobFence !== undefined) return this.#enterWaiting(own, "job-fence");
 		const turns = own.record.turns ?? 0;
 		// The turn settled: the live line moves to the round decision before any tree read or check starts.
 		this.#emitPhase(own);
-		const { decision, tree } = await this.#roundDecision(own, false);
+		const { decision, tree, wait } = await this.#roundDecision(own, false);
 		// The tree read may have outlasted the round: a new turn or an end decided meanwhile owns the run now.
 		if (!this.#live(own, turns)) return;
+		// The required check could not take the write claim: the run waits for it instead of ending on this look.
+		if (wait !== undefined) return this.#enterWaiting(own, wait);
 		if (decision.action === "end") {
 			// A ready required check is verification, not another model round. Give it one timer look before a budget
 			// end, so a last-round review can still be proven or honestly fail.
@@ -5691,7 +5719,10 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/** The round's decision from the tree now and the gate as the ledger has it after that. */
-	async #roundDecision(own: OwnRun, allowChecks: boolean): Promise<{ decision: TurnDecision; tree: TreeReading | undefined }> {
+	async #roundDecision(
+		own: OwnRun,
+		allowChecks: boolean,
+	): Promise<{ decision: TurnDecision; tree: TreeReading | undefined; wait?: WaitCause }> {
 		await this.#revokeUnlocatedAccepted(own, true);
 		// A director edit's `turn_end` observation may still be reading: this one waits for it, then judges the same
 		// rows once more under the round's own label before the gate reads them.
@@ -5720,6 +5751,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			// The check just ran: a tree-observed row that was waiting for its evidence is settled now, not next round.
 			for (const id of await this.#serializedTreeRefresh(own, "round-check")) treeObserved.add(id);
 		}
+		// A check the run could not start is a wait, not an end and not a tree it skipped: the caller enters it.
+		const checkWait = own.checkWait;
+		delete own.checkWait;
 		// The next round message names exactly what this decision's own round-check observations newly saw.
 		own.treeObserved = [...treeObserved];
 		// Bind any check evidence that arrived after settlement, then the reviewer's current-tree proof, before the gate
@@ -5774,7 +5808,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			parentChanged: treeMoved(currentTree, coverage),
 			directorEdit: own.directorEdit === true,
 		});
-		return { decision, tree: now };
+		return { decision, tree: now, ...(checkWait === undefined ? {} : { wait: checkWait }) };
 	}
 
 	/** A producer need not run again when every result is already held by a validated checkpoint or registration. */
@@ -6101,11 +6135,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				own.checks.set(fingerprint, "skipped");
 				return now;
 			}
-			// Checks run commands in the target: the write claim must already be held before the first one starts.
+			// Checks run commands in the target: the write claim must already be held before the first one starts. A
+			// claim another run holds is no end of this run and no skipped tree: the run waits and asks again later.
 			const upgraded = await this.#upgradeLease(own);
 			if (!upgraded.ok) {
-				own.checks.set(fingerprint, "skipped");
-				this.#stopSoon(own, "interrupted", own.ctx);
+				own.checkWait = own.jobFence !== undefined ? "job-fence" : "lease";
 				return now;
 			}
 			if (this.#own !== own) return now;
@@ -6188,8 +6222,20 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (own.waiting !== undefined) {
 			// The recheck of a wait: live work is not a decision yet, and looking again costs only the work check.
 			if (this.#hasLiveWork(own)) return this.#arm(own, ctx, this.#timings.drainPollMs);
-			const { decision } = await this.#roundDecision(own, true);
+			const { decision, wait } = await this.#roundDecision(own, true);
 			if (!this.#live(own, turns)) return;
+			if (wait !== undefined) {
+				// The check still cannot take the write claim: the wait keeps the cause, and no new wait restarts it.
+				const waiting = own.waiting;
+				if (waiting !== undefined && waiting.cause !== wait) {
+					waiting.cause = wait;
+					own.record.waiting = waiting;
+					this.#scheduleFlush(own);
+					this.#liveStatus(own.ctx, this.active());
+				}
+				this.#syncPause(own);
+				return;
+			}
 			if (decision.action === "end") return this.#stop(own, decision.reason, ctx);
 			if (decision.action === "wait") {
 				const waiting = own.waiting;
@@ -6209,8 +6255,12 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			return;
 		}
 		const checkOnly = own.checksOnly;
-		const { decision } = await this.#roundDecision(own, true);
+		const { decision, wait } = await this.#roundDecision(own, true);
 		if (!this.#live(own, turns)) return;
+		if (wait !== undefined) {
+			delete own.checksOnly;
+			return this.#enterWaiting(own, wait);
+		}
 		if (checkOnly !== undefined) {
 			delete own.checksOnly;
 			// Verification-only: the check outcome may verify, end on the limit, or leave the run waiting. Never send a
@@ -6234,6 +6284,37 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	/** Whether this session's run is draining: the end is decided and owned work still has to settle. Tools read it. */
 	ending(): boolean {
 		return this.#own?.ending !== undefined;
+	}
+
+	/**
+	 * `/storm stop` and the hub's stop row: the one way the user ends a run (Esc only interrupts its turn). A turn in
+	 * progress ends when its aborted turn settles; otherwise the run ends now, draining owned work if there is any.
+	 * A queued or starting run is cancelled before it opens a record. (4.6절, 9.1절)
+	 */
+	async stopByUser(ctx: ExtensionContext): Promise<StopOutcome> {
+		const own = this.#own;
+		if (own !== undefined) {
+			const runId = own.record.runId;
+			if (own.inTurn) {
+				own.ending ??= "interrupted";
+				ctx.abort();
+				return { kind: "stopped", runId };
+			}
+			await this.#stop(own, "interrupted", ctx);
+			if (this.#own !== own) return { kind: "stopped", runId };
+			const workers = (this.deps.agents?.(runId, own.sessionDir) ?? []).filter(agent => agent.state === "running").length;
+			return { kind: "draining", runId, workers: Math.max(1, workers) };
+		}
+		if (this.#pending !== undefined) {
+			const { runId } = this.#pending;
+			this.#pending = undefined;
+			return { kind: "cancelled-pending", runId };
+		}
+		if (this.#starting) {
+			this.#generation += 1;
+			return { kind: "cancelled-start" };
+		}
+		return { kind: "none" };
 	}
 
 	/**
@@ -6351,8 +6432,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// Exact native receipts settled since the last event decide whether this round may still be sent.
 		this.#ingestPaid(own);
 		if (own.ending !== undefined || this.#own !== own) return;
-		const ui = this.deps.ui(ctx);
 		const { gate, round } = decision;
+		// A send that starts no turn is no round: the baseline and the adjustment this message would consume go back to
+		// what they were, so the next decision still sends this round (4.5절).
+		const progressBefore = own.progress;
+		const adjustedBefore = own.adjusted;
 		// The decision's own numbers become the baseline this round is judged from; the witness carries across a round
 		// that named none, so a later result gate counts only a genuinely changed one.
 		const seen = own.lastSeen ?? own.progress;
@@ -6401,13 +6485,22 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		this.deps.pi.sendUserMessage(extra === "" ? base : `${base}\n\n${extra}`).catch((error: unknown) => {
 			// No turn started from this message: a later user turn must not be mistaken for the scheduled round.
 			if (own.awaitingRound === round) delete own.awaitingRound;
-			// The user interrupted the prompt's setup: no round started, so nothing about it is unverified progress.
+			// Nothing was sent, so the call that changes the tree never happened: judge the same round next time.
+			if (progressBefore === undefined) delete own.progress;
+			else own.progress = progressBefore;
+			if (adjustedBefore === true) own.adjusted = true;
+			else delete own.adjusted;
+			// The user interrupted the prompt's setup: no round started, so nothing about it is unverified progress, and
+			// Storm opens no turn of its own after it (4.6절).
 			if (promptDropped(error)) {
-				this.#stopSoon(own, "interrupted", ctx);
+				this.#enterWaiting(own, "interrupt");
 				return;
 			}
-			ui.notify(`라운드 메시지를 보내지 못했습니다: ${errorText(error)}`, "warning");
-			this.#stopSoon(own, "no-progress", ctx);
+			this.#enterWaiting(own, "send-failed");
+			// The round did not go: the baseline this message would have fixed does not stand, so the wait's own look
+			// sends the same round again instead of judging it against numbers no message moved (4.5절).
+			const baseline = progressBefore ?? own.lastSeen;
+			if (baseline !== undefined) own.progress = { ...baseline, from: "wait" };
 		});
 	}
 
