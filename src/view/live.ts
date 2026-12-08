@@ -35,7 +35,7 @@ import {
 import type { CandidateProjection } from "../runtime/integration-controller-port.ts";
 import type { LaneReadinessView } from "../runtime/lanes.ts";
 import type { RunRecord } from "../types.ts";
-import { RUN_APPEARANCE, STORM_MARK, waitingLook, waitingOf, type RunPhase } from "./appearance.ts";
+import { RUN_APPEARANCE, settlingLook, STORM_MARK, waitingLook, waitingOf, type RunPhase } from "./appearance.ts";
 import { LANE_MIN_COLUMNS, type LaneFrameOptions, laneViewBlinkDelay, laneViewFrame, laneViewLiveliness, laneViewParts } from "./lane/frame.ts";
 import type { LaneSnapshot, LaneTrack } from "./lane/model.ts";
 import { LaneTimeline } from "./lane/timeline.ts";
@@ -980,9 +980,10 @@ class LiveRunWidget {
 			...(this.#integration === undefined ? {} : { integration: this.#integration }),
 			...(lookup === undefined ? {} : { lookup }),
 		});
-		// A waiting run says so in the phase's place; the key carries it, so the wait itself repaints.
-		const waiting = waitingLook(this.#record, phase);
-		return waiting === undefined ? facts : { ...facts, phase: waiting, key: `${facts.key}|${waiting.label}|${waiting.tone}` };
+		// A waiting run, or a gate end still waiting on its workers, says so in the phase's place; the key carries it,
+		// so the wait itself repaints.
+		const look = waitingLook(this.#record, phase) ?? settlingLook(this.#record, phase);
+		return look === undefined ? facts : { ...facts, phase: look, key: `${facts.key}|${look.label}|${look.tone}` };
 	}
 
 	/** Wake when a lane goes quiet or at the next eyelid edge, without a repeating frame timer for a resting stage. */

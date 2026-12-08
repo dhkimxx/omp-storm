@@ -188,7 +188,15 @@ function normalizeWaiting(value: unknown): RunWaitingState | undefined {
 	const v = value as Record<string, unknown>;
 	if (!isTime(v.since) || typeof v.cause !== "string" || !WAIT_CAUSES.includes(v.cause)) return undefined;
 	const round = typeof v.round === "number" && Number.isFinite(v.round) ? Math.max(0, Math.trunc(v.round)) : 0;
-	return { since: v.since, cause: v.cause as WaitCause, round, ...(isTime(v.idleSince) ? { idleSince: v.idleSince } : {}) };
+	// A `config` wait names why the plan does not fit the team config; views read it, so a readable short string stays.
+	const reason = typeof v.reason === "string" && v.reason.trim() !== "" ? v.reason : undefined;
+	return {
+		since: v.since,
+		cause: v.cause as WaitCause,
+		round,
+		...(isTime(v.idleSince) ? { idleSince: v.idleSince } : {}),
+		...(reason === undefined ? {} : { reason }),
+	};
 }
 
 function normalizeConfigHistory(value: unknown): NonNullable<RunRecord["configHistory"]> | undefined {
