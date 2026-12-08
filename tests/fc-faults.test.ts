@@ -82,7 +82,12 @@ describe("fault 3: a plan-less run whose workers finished is not a stall", () =>
 		await h.turn();
 		h.timers.fire();
 		await until(() => h.sent.length === 1);
-		// The next turn moves nothing the team owns: the run waits instead of ending as a stall.
+		// The next turn moves nothing the team owns: Storm asks for the owed review once more.
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		expect(h.sent[1]).toContain("[storm:review]");
+		// The second review round moves nothing either: the run waits instead of ending as a stall.
 		await h.turn();
 		await until(() => h.controller.waiting()?.cause === "stalled");
 		const live = h.controller.active();

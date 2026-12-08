@@ -453,7 +453,7 @@ describe("review of a saved shared artifact", () => {
 			.toMatchObject({ state: "accepted", origin: "review", proof: { item: { digest } } });
 	});
 
-	test("the next round queues independent review instead of another producer (review nudge off (WP9))", async () => {
+	test("the next round queues independent review instead of another producer", async () => {
 		const { h, runId } = await resume({ rounds: 2 });
 		const admission = await h.controller.prepareAttempt({
 			runId, lane: "reference", spawnKey: "reference", parentId: "main", dispatch: "rerun",
@@ -461,11 +461,13 @@ describe("review of a saved shared artifact", () => {
 		});
 		expect(admission).toMatchObject({ ok: false, reason: expect.stringContaining("독립 리뷰") });
 		const before = h.sent.length;
-		// Only a review is left; without the review nudge the quiet turn waits instead of asking again.
+		// Only a review is left: Storm sends a review round and hands the tree task to the reviewer's call.
 		await h.turn();
-		await until(() => h.controller.waiting()?.cause === "stalled");
-		expect(h.sent).toHaveLength(before);
-		expect(h.controller.active()).toMatchObject({ status: "running", waiting: { cause: "stalled" } });
+		h.timers.fire();
+		await until(() => h.sent.length === before + 1);
+		expect(h.sent[before]?.split("\n")[0]).toContain('round="2/2"');
+		expect(h.sent[before]).toContain("Review is the next step");
+		expect(h.controller.takeReviewAttachment("rev-call")).toContain(id);
 		await h.controller.finish("interrupted");
 	});
 

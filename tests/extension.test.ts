@@ -2018,10 +2018,10 @@ describe("a run through the hooks", () => {
 		vi.useFakeTimers();
 		await omp.emit("agent_start", {}, main);
 		await omp.emit("agent_end", {}, main);
-		// The commit is an outside change with no team activity to attribute: the run waits instead of sending a round.
-		expect(omp.sent).toHaveLength(1);
+		// The commit is an outside change with no team activity to attribute: the next round is Storm's review round.
 		vi.advanceTimersByTime(ROUND_DELAY_MS * 3);
-		expect(omp.sent).toHaveLength(1);
+		await until(() => omp.sent.length === 2);
+		expect(omp.sent[1]).toContain("[storm:review]");
 
 		// The reviewer starts after the change, so its baseline includes the committed work.
 		await child.emit("before_agent_start", { systemPrompt: [] }, rev);
@@ -2034,7 +2034,7 @@ describe("a run through the hooks", () => {
 		expect(listAgents({ scope: project.sessionDir }).find(agent => agent.id === "Rev")?.lastVerdict?.tree).toBe(`${reading?.state.diff}:${reading?.state.files}`);
 		await omp.emit("agent_start", {}, main);
 		await omp.emit("agent_end", {}, main);
-		expect(await lastRun(project.sessionDir)).toMatchObject({ status: "done", endReason: "verified", turns: 1 });
+		expect(await lastRun(project.sessionDir)).toMatchObject({ status: "done", endReason: "verified", turns: 2 });
 	});
 
 	test("a commit after a passing verdict costs no extra round", async () => {
@@ -2054,10 +2054,11 @@ describe("a run through the hooks", () => {
 		vi.useFakeTimers();
 		await omp.emit("agent_start", {}, main);
 		await omp.emit("agent_end", {}, main);
-		// A tree move no worker recorded waits for the user; it does not buy a round.
+		// A tree move no worker recorded is no progress, but the review of that tree is still owed: one review round.
 		expect(omp.sent).toHaveLength(1);
 		vi.advanceTimersByTime(ROUND_DELAY_MS * 3);
-		expect(omp.sent).toHaveLength(1);
+		await until(() => omp.sent.length === 2);
+		expect(omp.sent[1]).toContain("[storm:review]");
 
 		await child.emit("tool_result", { toolName: "yield", input: { data: { overall_correctness: "correct" } }, isError: false, content: [] }, rev);
 		await child.emit("agent_end", {}, rev);
@@ -2069,7 +2070,7 @@ describe("a run through the hooks", () => {
 		await git(project.root, "commit", "-m", "commit after the verdict");
 		await omp.emit("agent_start", {}, main);
 		await omp.emit("agent_end", {}, main);
-		expect(await lastRun(project.sessionDir)).toMatchObject({ status: "done", endReason: "verified", turns: 1 });
+		expect(await lastRun(project.sessionDir)).toMatchObject({ status: "done", endReason: "verified", turns: 2 });
 	});
 
 	test("a reviewer in another work tree cannot stamp the run's main tree it never saw", async () => {

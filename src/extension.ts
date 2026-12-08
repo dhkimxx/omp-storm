@@ -4631,8 +4631,10 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			if (timeUp()) return lostCall(CALL_TIME_UP);
 			// A lane that started ahead of a prerequisite says so in this call's own result.
 			if (placed.notes !== undefined && typeof event.toolCallId === "string") startNotes.set(`${runId}\0${event.toolCallId}`, placed.notes);
-			// The approved reviewer gets the exact submissions it must judge with its own task, not only an id or hash.
-			const finalInput = withAnswerReviewTask(placed.input, approvedReviewer(config), () => runs.takeAnswerReviewBatch());
+			// The approved reviewer gets Storm's tree review task for this round and the exact submissions it must judge
+			// with its own task, not only an id or hash. The call id lets a failed call return the task.
+			const taskCall = typeof event.toolCallId === "string" ? event.toolCallId : "";
+			const finalInput = withAnswerReviewTask(placed.input, approvedReviewer(config), () => runs.takeReviewAttachment(taskCall));
 			// Arm the exact director Settings observation after placement, still before omp resolves policy/adopts the
 			// items. The spawn hook reads this same observation; a change through the hook (ABA included) refuses the
 			// launch. Without the bound integration runtime the row's existing 0.29 behavior is unchanged.
@@ -4988,7 +4990,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		// A work-bearing follow-up that wakes the approved reviewer carries the next unsent batch of answer packets in that
 		// one message, so a resumed reviewer session judges exact submissions too. A progress note stays a quiet note.
 		if (content !== undefined && !progress && followAgent !== undefined && followAgent.name === approvedReviewer(config)) {
-			const packets = runs.takeAnswerReviewBatch();
+			const attachCall = typeof event.toolCallId === "string" ? event.toolCallId : "";
+			const packets = runs.takeReviewAttachment(attachCall);
 			if (packets !== undefined) content = `${content.trimEnd()}\n\n${packets}`;
 		}
 		// A1-5: the lane's name is the director's key, not the host's handle. A follow-up addressed to the lane is sent
