@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test, vi } from "bun:test";
 import type { AsyncJobSnapshot, CompactOptions, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -1424,24 +1424,61 @@ describe("lease, drain and required checks", () => {
 		expect(h.leases.released).toEqual([runId]);
 	});
 
-	test("a verified run that had to drain rechecks its proof before keeping the label", async () => {
+	test("a gate end with a running worker waits for settlement instead of stopping the run", async () => {
 		const agents: AgentEntry[] = [writer(), verdict(T0 + 1, true, "d1:f0"), agentEntry({ id: "Slow", role: "explorer", state: "running" })];
 		let tree = treeOf("d0", "f0");
 		const h = session({ agents, tree: () => treeAt(tree) });
 		const runId = await h.start();
 		tree = treeOf("d1", "f0");
 		await h.turn();
-		// The gate passed, but an owned worker was still running: finalization waits instead of recording verified.
-		expect(getLedgerRun(runId)?.closing).toBe(true);
+		// The gate passed, but an owned worker still runs: nothing is closed, aborted or refused while it settles.
+		expect(getLedgerRun(runId)?.closing).toBe(false);
+		expect(h.controller.ending()).toBe(false);
 		expect(h.leases.released).toEqual([]);
 		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "running" });
+		expect(h.timers.delays()).toEqual([DEFAULT_TIMINGS.drainPollMs]);
+		// The worker ends and the tree changed: the proof no longer covers it, so the run stays open for a decision.
 		tree = treeOf("d2", "f0");
 		agents[2]!.state = "idle";
 		h.timers.fire();
+		await until(() => h.controller.waiting() !== undefined || h.sent.length > 1);
+		expect((await readRun(h.sessionDir, runId))?.endedAt).toBeUndefined();
+		expect(h.controller.ending()).toBe(false);
+		expect(h.leases.released).toEqual([]);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a gate end verifies once its last owned worker has ended", async () => {
+		const agents: AgentEntry[] = [writer(), verdict(T0 + 1, true, "d1:f0"), agentEntry({ id: "Slow", role: "explorer", state: "running" })];
+		let tree = treeOf("d0", "f0");
+		const h = session({ agents, tree: () => treeAt(tree) });
+		const runId = await h.start();
+		tree = treeOf("d1", "f0");
+		await h.turn();
+		agents[2]!.state = "idle";
+		h.timers.fire();
 		await until(async () => (await readRun(h.sessionDir, runId))?.status !== "running");
-		expect(await readRun(h.sessionDir, runId)).toMatchObject({ endReason: "no-progress" });
+		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "done", endReason: "verified" });
+		// The close ran after the confirmation, and the lease was released exactly once.
 		await until(() => h.leases.released.length === 1);
 		expect(h.leases.released).toEqual([runId]);
+	});
+
+	test("a settlement wait past thirty seconds names the workers it still waits for", async () => {
+		let now = T0;
+		const agents: AgentEntry[] = [writer(), verdict(T0 + 1, true, "d1:f0"), agentEntry({ id: "Slow", role: "explorer", state: "running" })];
+		let tree = treeOf("d0", "f0");
+		const h = session({ agents, now: () => now, tree: () => treeAt(tree) });
+		await h.start();
+		tree = treeOf("d1", "f0");
+		await h.turn();
+		expect(h.controller.active()?.settling).toBeUndefined();
+		now += 29_000;
+		expect(h.controller.active()?.settling).toBeUndefined();
+		now += 2_000;
+		// View-only: the wait's start and the workers it still waits on, never a record field.
+		expect(h.controller.active()?.settling).toEqual({ workers: 1, since: new Date(T0).toISOString() });
+		await h.controller.finish("interrupted");
 	});
 
 	test("a planned lane that never started waits even when the team has no reviewer role", async () => {
@@ -5259,7 +5296,7 @@ describe("declared results", () => {
 		expect(row?.reason).toBeUndefined();
 	});
 
-	test("a verified close cannot race an attempt whose terminal settlement never arrived", async () => {
+	test("a close that never saw the terminal settlement closes the attempt itself and no late delivery resurrects it", async () => {
 		const h = session({ agents: [] });
 		const runId = await h.start();
 		const plan = planFor(
@@ -5268,9 +5305,9 @@ describe("declared results", () => {
 		);
 		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
 		expect(await h.controller.prepareAttempt({ runId, lane: "write", spawnKey: "SpawnP", parentId: "main", dispatch: "d15", followUp: false, artifactMode: "shared", startedAt: T0 })).toEqual({ ok: true });
-		// The terminal async delivery is still in flight when the run tries to close as verified.
-		const final = await h.controller.finish("verified");
-		expect(final).toMatchObject({ status: "stopped", endReason: "no-progress" });
+		// The terminal async delivery is still in flight when the user ends the run.
+		const final = await h.controller.finish("interrupted");
+		expect(final).toMatchObject({ status: "stopped", endReason: "interrupted" });
 		const record = await readRun(h.sessionDir, runId);
 		const row = record?.results?.find(item => item.id === "report-change");
 		expect(row).toMatchObject({ state: "unmet", finalized: "unsettled" });
@@ -5496,6 +5533,50 @@ describe("the director's path edit and the run", () => {
 		workers: {},
 		lanes: [{ name: "experiment", kind: "run", role: "quick", job: "experiment", results: [{ id: "experiment-outcome", kind: "answer", criterion: "record observed outcome", contains: "OK" }] }],
 	};
+
+	test("a job fence holds the run in a wait, and the proven end re-judges the wait it held", async () => {
+		const real = process.kill.bind(process);
+		let stuck = true;
+		const spy = spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number) => {
+			if (stuck && pid < 0 && signal === 0) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+			return real(pid, signal as NodeJS.Signals | number);
+		}) as typeof process.kill);
+		const config: StormConfig = {
+			...SESSION_TEAM,
+			jobs: [{ name: "experiment", argv: ["/bin/sh", "-c", "sleep 30 >/dev/null 2>&1 & echo OK; exit 0"] }],
+		};
+		const h = session({ config, timings: { ...DEFAULT_TIMINGS, killGraceMs: 50, hardTeardownMs: 100, groupSettleMs: 10 } });
+		try {
+			await h.start();
+			// A job lane with no declared result: the fence is the only reason the run cannot round.
+			const plan: RunPlan = {
+				submittedAt: "2026-11-20T09:00:00.000Z",
+				workers: {},
+				lanes: [{ name: "experiment", kind: "run", role: "quick", job: "experiment" }],
+			};
+			expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+			const lanes = h.controller.runLanes()!;
+			h.controller.onAgentStart();
+			expect(await h.controller.executeJobs(h.ctx, ["experiment"], () => true)).toMatchObject({ ok: true });
+			expect(lanes.liveHolders(["fence"])).toBe(1);
+			await h.controller.onAgentEnd({}, h.ctx);
+			// The unproven end keeps the run waiting for the fence instead of sending a round or ending.
+			await until(() => h.controller.waiting()?.cause === "job-fence");
+			expect(h.sent).toHaveLength(1);
+			expect(h.controller.ending()).toBe(false);
+			// The OS proves the group empty: the fence lifts, the wait looks again, and the next round goes.
+			stuck = false;
+			await until(() => h.timers.pending() > 0);
+			h.timers.fire();
+			// The wait is judged again without the fence: the unfinished lane is what it now waits on.
+			await until(() => h.controller.waiting()?.cause === "stalled");
+			expect(h.sent).toHaveLength(1);
+			expect(lanes.liveHolders(["fence", "job"])).toBe(0);
+		} finally {
+			spy.mockRestore();
+			await h.controller.finish("interrupted");
+		}
+	}, 20_000);
 
 	test("a job batch is refused while the director edits, in words that say so, and starts when the edit's turn is over", async () => {
 		const h = session({ config: jobTeam(10) });

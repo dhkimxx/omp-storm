@@ -602,8 +602,9 @@ describe("controller requirement ledger", () => {
 		expect(row(h, "b-result")?.lane).toBeUndefined();
 		expect(row(h, "b-result")?.reason).toContain("계획에서 빠진");
 		expect(row(h, "a-result")).toMatchObject({ state: "accepted", contentVersion: aVersion });
-		const final = await h.controller.finish("verified");
-		expect(final?.endReason).toBe("no-progress");
+		// The obligation has no lane left, so a forced close keeps it unmet in the record instead of a verified label.
+		const final = await h.controller.finish("interrupted");
+		expect(final?.endReason).toBe("interrupted");
 		expect(final?.status).not.toBe("done");
 		expect(final?.results?.find(item => item.id === "b-result")).toMatchObject({ state: "unmet", identity: bIdentity });
 	});

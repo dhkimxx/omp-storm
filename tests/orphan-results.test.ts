@@ -137,7 +137,7 @@ function verdict(at: number, tree: string): AgentEntry {
 
 const reviewLane = (name = "review") => ({ name, kind: "review" as const, role: "reviewer", goal: "Review the tree" });
 
-test("B2: a reverted accepted change after its lane leaves the plan closes no-progress, row unmet", async () => {
+test("B2: a reverted accepted change after its lane leaves the plan reopens the row at close", async () => {
 	const agents: AgentEntry[] = [];
 	const h = session(agents);
 	const runId = await h.start();
@@ -156,8 +156,8 @@ test("B2: a reverted accepted change after its lane leaves the plan closes no-pr
 	expect(row(h, "orphan-change")).toMatchObject({ state: "accepted", contract });
 	await writeFile(path.join(root, target), "ORIGINAL\n");
 
-	const final = await h.controller.finish("verified");
-	expect(final?.endReason).toBe("no-progress");
+	const final = await h.controller.finish("interrupted");
+	expect(final?.endReason).toBe("interrupted");
 	expect(final?.status).not.toBe("done");
 	const reopened = final?.results?.find(item => item.id === "orphan-change");
 	expect(reopened).toMatchObject({ state: "unmet", identity: accepted?.identity, contract });
@@ -194,15 +194,16 @@ test("B2: the same reverted orphan is not verified by a normal turn with a corre
 
 	await h.turn();
 	h.timers.fire();
-	await until(async () => (await readRun(h.sessionDir, runId))?.endedAt !== undefined);
-	const final = await readRun(h.sessionDir, runId);
-	expect(final?.endReason).not.toBe("verified");
-	expect(final?.status).not.toBe("done");
-	expect(final?.results?.find(item => item.id === "turn-change")).toMatchObject({ state: "unmet" });
-	expect(final?.results?.find(item => item.id === "turn-change")?.reason).toContain("확인되지 않았습니다");
+	// The confirm's re-read opens the row, so no verified record appears and the run stays open.
+	expect((await readRun(h.sessionDir, runId))?.endedAt).toBeUndefined();
+	expect(h.controller.directing()).toBe(true);
+	const reopened = h.controller.active()?.results?.find(item => item.id === "turn-change");
+	expect(reopened).toMatchObject({ state: "unmet" });
+	expect(reopened?.reason).toContain("확인되지 않았습니다");
+	await h.controller.finish("interrupted");
 });
 
-test("B2: a vanished retained artifact is not verified after its isolated lane leaves the plan", async () => {
+test("B2: a vanished retained artifact is reopened at close after its isolated lane leaves the plan", async () => {
 	const agents: AgentEntry[] = [];
 	const h = session(agents);
 	const runId = await h.start();
@@ -237,8 +238,8 @@ test("B2: a vanished retained artifact is not verified after its isolated lane l
 		expect(await h.controller.setPlan(h.ctx, planFor([reviewLane()], { reviewer: 1 }))).toEqual({ ok: true });
 		await rm(patchPath, { force: true });
 
-		const final = await h.controller.finish("verified");
-		expect(final?.endReason).toBe("no-progress");
+		const final = await h.controller.finish("interrupted");
+		expect(final?.endReason).toBe("interrupted");
 		const reopened = final?.results?.find(item => item.id === "experiment-patch");
 		expect(reopened).toMatchObject({ state: "unmet" });
 		expect(reopened?.reason).toContain("보존된 산출물");
@@ -388,8 +389,8 @@ test("B2 dependencies: an orphaned producer reversion reopens its accepted consu
 	expect(row(h, "p-change")).toMatchObject({ state: "accepted", contract: { id: "p-change", kind: "change" } });
 
 	await writeFile(path.join(root, producerFile), "ORIGINAL\n");
-	const final = await h.controller.finish("verified");
-	expect(final?.endReason).toBe("no-progress");
+	const final = await h.controller.finish("interrupted");
+	expect(final?.endReason).toBe("interrupted");
 	expect(final?.results?.find(item => item.id === "p-change")).toMatchObject({ state: "unmet" });
 	expect(final?.results?.find(item => item.id === "c-change")).toMatchObject({ state: "unmet" });
 	expect(final?.results?.find(item => item.id === "c-change")?.reason).toContain("선행 입력");
@@ -427,8 +428,8 @@ test("B2 review-origin: a review-accepted orphan reopens when the tree digest it
 	expect(await h.controller.setPlan(h.ctx, planFor([reviewLane()], { reviewer: 1 }))).toEqual({ ok: true });
 	tree = treeOf("d1", "f1");
 	await writeFile(path.join(root, target), "reverted\n");
-	const final = await h.controller.finish("verified");
-	expect(final?.endReason).toBe("no-progress");
+	const final = await h.controller.finish("interrupted");
+	expect(final?.endReason).toBe("interrupted");
 	expect(final?.status).not.toBe("done");
 	const reopened = final?.results?.find(item => item.id === "quality-change");
 	expect(reopened).toMatchObject({ state: "reviewable", contract });

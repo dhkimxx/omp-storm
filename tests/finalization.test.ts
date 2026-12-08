@@ -1,7 +1,7 @@
 /**
- * Finalization evidence for S1/S3: a verified close waits for an in-flight settlement, re-locates accepted machines
- * evidence (shared change, retained artifact) at the gate, keeps an answer's own proof, and leaves an independent
- * accepted result alone when another result vanishes.
+ * Finalization evidence for S1/S3: a confirmed verified close still closes an unsettled assignment, a gate end's
+ * re-read re-locates accepted machines evidence (shared change, retained artifact) before the end is final, an
+ * answer's own proof is kept, and an independent accepted result is left alone when another result vanishes.
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { AttemptSettlement } from "../src/runtime/attempt-bridge.ts";
@@ -111,29 +111,39 @@ async function settleThenRace() {
 	return { h, runId, settling, spawnKey, target };
 }
 
-test("finish(verified) waits for an in-flight settlement and records its unmet outcome", async () => {
-	const { h, runId, settling, spawnKey, target } = await settleThenRace();
+test("a confirmed verified end skips the second proof read but still closes an assignment that never settled", async () => {
+	const h = session();
+	const runId = await h.start();
+	const { patchPath, spawnKey } = await acceptedArtifact(h, runId);
+	// A follow-up of the accepted row is prepared and its terminal settlement never arrives before the turn settles.
+	expect(await h.controller.prepareAttempt({ runId, lane: "experiment", spawnKey, parentId: "main", dispatch: "late", followUp: true, artifactMode: "isolated", startedAt: T0 + 2 })).toEqual({ ok: true });
 
-	const early = await h.controller.finish("verified");
-	expect(early).toBeUndefined();
-	// Nothing is persisted as a finished record while the settlement is still evaluating.
-	expect((await readRun(h.sessionDir, runId))?.endedAt).toBeUndefined();
-	await settling;
-
-	h.timers.fire();
-	await until(async () => (await readRun(h.sessionDir, runId))?.endedAt !== undefined);
+	// The gate says verified with every row accepted, so the end is confirmed; the close steps still run.
+	await h.turn();
 	const final = await readRun(h.sessionDir, runId);
-	expect(final?.endReason).not.toBe("verified");
-	expect(final).toMatchObject({ status: "stopped", endReason: "no-progress" });
-	expect(final?.results?.find(item => item.id === "race-change")).toMatchObject({ state: "unmet", attemptId: `job:c2:${spawnKey}` });
-	expect(await readFile(path.join(root, target), "utf8")).toBe("BAD\n");
-	// The lease was released exactly once, by the one finalization that wrote the record.
+	expect(final).toMatchObject({ status: "done", endReason: "verified" });
+	expect(final?.results?.find(item => item.id === "experiment-patch")).toMatchObject({ state: "accepted" });
+	expect(final?.results?.find(item => item.id === "experiment-patch")?.finalized).toBeUndefined();
+	// No assignment is left open by the close: the run closed this dispatch itself, as unsettled.
+	expect(final?.dispatches?.find(entry => entry.dispatchId === "late")).toMatchObject({ state: "unsettled" });
 	await until(() => h.leases.released.length === 1);
 	expect(h.leases.released).toEqual([runId]);
 
-	// A repeated delivery for the consumed dispatch cannot change the finished record.
-	await h.controller.settleAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "c2", startedAt: T0 + 2, observedAt: T0 + 3, report: report({ runId, spawnKey, attemptId: `job:c2:${spawnKey}`, observedAt: T0 + 3 }), citations: [] });
-	expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "race-change")).toMatchObject({ state: "unmet", attemptId: `job:c2:${spawnKey}` });
+	// A late settlement after the record is written changes nothing.
+	const late = await h.controller.settleAttempt({
+		runId,
+		lane: "experiment",
+		spawnKey,
+		parentId: "main",
+		dispatch: "late",
+		startedAt: T0 + 2,
+		observedAt: T0 + 3,
+		report: report({ runId, spawnKey, attemptId: `job:late:${spawnKey}`, observedAt: T0 + 3 }),
+		citations: [],
+	});
+	expect(late).toBeUndefined();
+	expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "experiment-patch")).toMatchObject({ state: "accepted" });
+	await rm(patchPath, { force: true });
 });
 
 test("a limit close waits for the settlement and no late delivery rewrites the finished record", async () => {
@@ -156,7 +166,7 @@ test("a limit close waits for the settlement and no late delivery rewrites the f
 	expect(JSON.stringify(await readRun(h.sessionDir, runId))).toBe(before);
 });
 
-test("a reverted shared change reopens at the verified gate and blocks a result consumer, keeping an independent result", async () => {
+test("a reverted shared change reopens for a consumer and at close, keeping an independent result", async () => {
 	const agents: AgentEntry[] = [];
 	const h = session(agents);
 	const runId = await h.start();
@@ -218,16 +228,17 @@ test("a reverted shared change reopens at the verified gate and blocks a result 
 		expect(blocked.reason).toContain("reverted");
 	}
 
-	const final = await h.controller.finish("verified");
-	expect(final).toMatchObject({ status: "stopped", endReason: "no-progress" });
-	expect(final?.results?.find(item => item.id === "a-change")).toMatchObject({ state: "unmet" });
+	const final = await h.controller.finish("interrupted");
+	expect(final).toMatchObject({ status: "stopped", endReason: "interrupted" });
+	// The close's own re-read reopens A and its consumer, and marks the hold it revoked; C is independent.
+	expect(final?.results?.find(item => item.id === "a-change")).toMatchObject({ state: "unmet", finalized: "revoked" });
 	const dependent = final?.results?.find(item => item.id === "d-change");
 	expect(dependent).toMatchObject({ state: "unmet" });
 	expect(dependent?.reason).toContain("선행 결과가 바뀌어");
 	expect(final?.results?.find(item => item.id === "c-change")).toMatchObject({ state: "accepted" });
 	expect(await readFile(path.join(root, c), "utf8")).toBe("CGOOD\n");
 	const persisted = await readRun(h.sessionDir, runId);
-	expect(persisted?.endReason).toBe("no-progress");
+	expect(persisted?.endReason).toBe("interrupted");
 	expect(persisted?.results?.find(item => item.id === "c-change")).toMatchObject({ state: "accepted" });
 	// A row finalization did not change carries no marker.
 	expect(persisted?.results?.find(item => item.id === "c-change")?.finalized).toBeUndefined();
@@ -281,10 +292,14 @@ test("an ordinary turn cannot verify a tree whose accepted shared change was rev
 	await h.turn();
 
 	const final = await readRun(h.sessionDir, runId);
-	expect(final?.endReason).not.toBe("verified");
-	expect(final?.results?.find(item => item.id === "a-change")).toMatchObject({ state: "unmet" });
-	expect(final?.results?.find(item => item.id === "b-change")).toMatchObject({ state: "accepted" });
+	// The gate looked passed at the decision, but the confirm's re-read reopened A and the run stays open.
+	expect(final?.endedAt).toBeUndefined();
+	expect(h.controller.directing()).toBe(true);
+	const live = h.controller.active();
+	expect(live?.results?.find(item => item.id === "a-change")).toMatchObject({ state: "unmet" });
+	expect(live?.results?.find(item => item.id === "b-change")).toMatchObject({ state: "accepted" });
 	expect(await readFile(path.join(root, "a.txt"), "utf8")).toBe("ORIGINAL-A\n");
+	await h.controller.finish("interrupted");
 });
 
 async function retainedPlan(h: FakeSession) {
@@ -308,6 +323,41 @@ async function retainedPlan(h: FakeSession) {
 	if (typeof spawnKey !== "string") throw new Error("the lane binding has no task name");
 	lanes.admit({ spawnKey, agent: "storm-implementer", outcome: "routed" });
 	agents.push(agentEntry({ id: spawnKey, name: "storm-implementer", role: "implementer", state: "idle", requests: 1, lastActivityAt: T0 + 1 }));
+	return { agents, patch, patchPath, plan, spawnKey };
+}
+
+/** One isolated artifact lane and its accepted patch source, with no consumer: the gate can pass on it alone. */
+async function acceptedArtifact(h: FakeSession, runId: string) {
+	const patchPath = path.join(os.tmpdir(), `storm-final-confirmed-${Date.now()}-${Math.random().toString(16).slice(2)}.patch`);
+	const patch = ["diff --git a/experiment.txt b/experiment.txt", "new file mode 100644", "--- /dev/null", "+++ b/experiment.txt", "@@ -0,0 +1 @@", "+experiment change", ""].join("\n");
+	await writeFile(patchPath, patch);
+	const agents: AgentEntry[] = [];
+	const plan = planFor(
+		[{ name: "experiment", kind: "run", role: "implementer", files: ["experiment.txt"], isolationReason: "result stays outside",
+			results: [{ id: "experiment-patch", kind: "artifact", criterion: "patch carries experiment change", path: "experiment.txt", contains: "experiment change" }] }],
+		{ implementer: 1 },
+	);
+	expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+	const lanes = h.controller.runLanes();
+	if (lanes === undefined) throw new Error("the run has no lane matcher");
+	const bound = lanes.assign({ name: "experiment", agent: "storm-implementer" }, plan, h.config, { host: { enabled: true, apply: false } });
+	if (!bound.ok) throw new Error(bound.reason);
+	const spawnKey = (bound.input as Record<string, unknown>).name;
+	if (typeof spawnKey !== "string") throw new Error("the lane binding has no task name");
+	lanes.admit({ spawnKey, agent: "storm-implementer", outcome: "routed" });
+	agents.push(agentEntry({ id: spawnKey, name: "storm-implementer", role: "implementer", state: "idle", requests: 1, lastActivityAt: T0 + 1 }));
+	expect(await h.controller.prepareAttempt({ runId, lane: "experiment", spawnKey, parentId: "main", dispatch: "artifact", followUp: false, artifactMode: "isolated", startedAt: T0 })).toEqual({ ok: true });
+	await settle(h, {
+		runId,
+		lane: "experiment",
+		spawnKey,
+		parentId: "main",
+		dispatch: "artifact",
+		startedAt: T0,
+		observedAt: T0 + 1,
+		report: report({ runId, spawnKey, attemptId: `job:ja:${spawnKey}`, artifacts: [{ kind: "patch", path: patchPath, bytes: Buffer.byteLength(patch), capturedAt: T0 + 1, source: "task-result" }] }),
+		citations: [],
+	});
 	return { agents, patch, patchPath, plan, spawnKey };
 }
 
@@ -344,32 +394,23 @@ test("a valid retained-only artifact stays accepted at the verified gate and sat
 	await rm(patchPath, { force: true });
 });
 
-test("a vanished retained artifact is not verified and reopens its row", async () => {
+test("a vanished retained artifact keeps a verified gate end from being final and reopens its row", async () => {
 	const h = session();
 	const runId = await h.start();
-	const { patch, patchPath, spawnKey } = await retainedPlan(h);
-	expect(await h.controller.prepareAttempt({ runId, lane: "experiment", spawnKey, parentId: "main", dispatch: "artifact", followUp: false, artifactMode: "isolated", startedAt: T0 })).toEqual({ ok: true });
-	await settle(h, {
-		runId,
-		lane: "experiment",
-		spawnKey,
-		parentId: "main",
-		dispatch: "artifact",
-		startedAt: T0,
-		observedAt: T0 + 1,
-		report: report({ runId, spawnKey, attemptId: `job:ja:${spawnKey}`, artifacts: [{ kind: "patch", path: patchPath, bytes: Buffer.byteLength(patch), capturedAt: T0 + 1, source: "task-result" }] }),
-		citations: [],
-	});
+	const { patchPath } = await acceptedArtifact(h, runId);
 	await rm(patchPath, { force: true });
 
-	const final = await h.controller.finish("verified");
-	expect(final).toMatchObject({ status: "stopped", endReason: "no-progress" });
-	const row = final?.results?.find(item => item.id === "experiment-patch");
+	// The gate's decision looks passed (the row still stands accepted), but the confirm re-reads the proof: the row
+	// reopens and the run stays open instead of recording a verified end.
+	await h.turn();
+	expect((await readRun(h.sessionDir, runId))?.endedAt).toBeUndefined();
+	expect(h.controller.directing()).toBe(true);
+	const row = h.controller.active()?.results?.find(item => item.id === "experiment-patch");
 	expect(row).toMatchObject({ state: "unmet" });
 	expect(row?.reason).toContain("보존");
-	// Finalization reopened accepted evidence: the closeout can tell it apart from a judged miss.
-	expect(row?.finalized).toBe("revoked");
-	expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "experiment-patch")?.finalized).toBe("revoked");
+
+	await h.controller.finish("interrupted");
+	expect((await readRun(h.sessionDir, runId))?.endReason).toBe("interrupted");
 });
 
 test("an accepted answer is proof at the verified gate and is not treated like a missing patch", async () => {
@@ -474,13 +515,13 @@ test("an ordinary turn that races a settlement is re-gated after the barrier ins
 	await writeFile(path.join(root, target), "BAD\n");
 	const settling = h.controller.settleAttempt({ runId, lane: "write", spawnKey, parentId: "main", dispatch: "t2", startedAt: T0 + 2, observedAt: T0 + 3, report: report({ runId, spawnKey, attemptId: `job:t2:${spawnKey}`, observedAt: T0 + 3 }), citations: [] });
 	await h.turn();
-	// The turn's verified decision waits for the settlement instead of writing the older accepted row.
-	expect((await readRun(h.sessionDir, runId))?.endedAt).toBeUndefined();
 	await settling;
 	h.timers.fire();
-	await until(async () => (await readRun(h.sessionDir, runId))?.endedAt !== undefined);
-
-	const final = await readRun(h.sessionDir, runId);
-	expect(final?.endReason).not.toBe("verified");
-	expect(final?.results?.find(item => item.id === "turn-change")).toMatchObject({ state: "unmet" });
+	await until(() => h.controller.active()?.results?.find(item => item.id === "turn-change")?.state === "unmet");
+	// The settlement's own outcome is what the next decision reads: no verified record, and the run is still open.
+	expect((await readRun(h.sessionDir, runId))?.endedAt).toBeUndefined();
+	expect(h.controller.directing()).toBe(true);
+	expect(h.controller.active()?.results?.find(item => item.id === "turn-change")).toMatchObject({ state: "unmet" });
+	expect(h.leases.released).toEqual([]);
+	await h.controller.finish("interrupted");
 });

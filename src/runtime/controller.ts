@@ -132,7 +132,6 @@ import {
 	decideTurn,
 	END_STATUS,
 	endLabel,
-	NO_DECLARED_END_REASON,
 	stopWords,
 	lastWriterChangeAt,
 	gateCounts,
@@ -298,6 +297,17 @@ const workerEndWatchers = sharedMap<string, () => void>("storm.controller.worker
 const userWaits = sharedMap<string, Set<string>>("storm.controller.userWaits");
 /** How long a stopping run keeps its scope, lease and accounting while owned work settles. */
 const DRAIN_MAX_MS = 30_000;
+/**
+ * The end reasons a gate itself decided. These confirm before the irreversible stop: owned work waits in a settlement
+ * wait, never a drain. A forced or limit end keeps the draining `finish` path (3.4절).
+ */
+const GATE_END_REASONS: Readonly<Partial<Record<RunEndReason, true>>> = {
+	verified: true,
+	"no-changes": true,
+	unreviewed: true,
+	"no-reviewer": true,
+	"no-declared-results": true,
+};
 /** What the director reads about the ledger in one request: a few lines, never a dump. */
 const NOTICE_MAX_CHARS = 900;
 /**
@@ -1225,6 +1235,10 @@ interface OwnRun {
 	planless?: boolean;
 	/** Why the run is over, decided while a turn was still running: that turn's end finishes it, its last message counted. */
 	ending?: RunEndReason;
+	/** A gate's end owned work still delays: the run stays open and the end is judged again once nothing is left (3.4절). */
+	settleEnd?: true;
+	/** When that settlement wait began: view-only, `/storm status` reports it past 30 seconds (3.4절 8번). */
+	settleSince?: number;
 	/** Most rounds the run may take, fixed at start: a team edited mid-run must not move the goal posts. Absent: no cap. */
 	maxRounds?: number;
 	/** The user's wall-time limit in minutes, when the request stated one. */
@@ -1488,13 +1502,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/** This session's run with live spend from the ledger, and the round in flight for the status line. */
-	active(): (RunRecord & Pick<StatusView, "runRound">) | undefined {
+	active(): (RunRecord & Pick<StatusView, "runRound" | "settling">) | undefined {
 		const own = this.#own;
 		if (!own) return undefined;
 		if (own.paid !== undefined) this.#ingestPaid(own);
 		const live = getLedgerRun(own.record.runId);
 		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
-		const record: RunRecord & Pick<StatusView, "runRound"> = {
+		const record: RunRecord & Pick<StatusView, "runRound" | "settling"> = {
 			...own.record,
 			costUsd: live?.costUsd ?? own.record.costUsd,
 			costByModel: { ...(live?.costByModel ?? own.record.costByModel) },
@@ -1506,6 +1520,12 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (own.checkEvidence?.length) record.checks = own.checkEvidence;
 		// The round Storm has sent and whose turn is still the run's: view-only, never a field of the record on disk.
 		if (own.roundInFlight !== undefined) record.runRound = (own.record.turns ?? 0) + 1;
+		// A settlement wait past the drain's own patience says what still keeps the gate's end from being final (3.4절 8번).
+		if (own.settleEnd === true) {
+			const now = this.deps.now();
+			const since = own.settleSince ?? now;
+			if (now - since >= DRAIN_MAX_MS) record.settling = { workers: this.#settlingWorkers(own), since: iso(since) };
+		}
 		return record;
 	}
 
@@ -2163,6 +2183,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (!own) return;
 		this.#disarm(own);
 		this.#exitWaiting(own);
+		// A new turn owns the run before the gate's end was final: that end is judged again when this turn settles (3.4절 6번).
+		delete own.settleEnd;
+		delete own.settleSince;
 		own.awaitingAsync = false;
 		delete own.checksOnly;
 		if (own.awaitingRound !== undefined) {
@@ -5654,7 +5677,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				this.#arm(own, ctx, this.#timings.roundDelayMs);
 				return;
 			}
-			return this.#stop(own, decision.reason, ctx);
+			return this.#confirmEnd(own, decision.reason, ctx);
 		}
 		if (decision.action === "wait") {
 			// A check may still turn this wait into a pass: look once before telling the user the run is stalled.
@@ -6216,8 +6239,16 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 * round. The only place a round message is sent from.
 	 */
 	async #look(own: OwnRun, ctx: ExtensionContext): Promise<void> {
+		// A settlement wait looks at owned work first, before a hold: the gate's end is judged again once nothing is
+		// left, and a held session must not keep a settled run from ending (3.4절 2번).
+		const settling = own.settleEnd === true;
+		if (settling) {
+			if (this.#hasLiveWork(own)) return this.#arm(own, ctx, this.#timings.drainPollMs);
+			delete own.settleEnd;
+			delete own.settleSince;
+		}
 		// A held session is no round, and a tree read is two git processes: wait out the hold before deciding.
-		if (this.#held(ctx)) return this.#arm(own, ctx, this.#timings.holdMs);
+		if (!settling && this.#held(ctx)) return this.#arm(own, ctx, this.#timings.holdMs);
 		const turns = own.record.turns ?? 0;
 		if (own.waiting !== undefined) {
 			// The recheck of a wait: live work is not a decision yet, and looking again costs only the work check.
@@ -6236,7 +6267,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				this.#syncPause(own);
 				return;
 			}
-			if (decision.action === "end") return this.#stop(own, decision.reason, ctx);
+			if (decision.action === "end") return this.#confirmEnd(own, decision.reason, ctx);
 			if (decision.action === "wait") {
 				const waiting = own.waiting;
 				if (waiting !== undefined && waiting.cause !== decision.cause) {
@@ -6249,7 +6280,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				this.#syncPause(own);
 				return;
 			}
-			// A turn opens this round, and the wait ends with it.
+			// A turn opens this round, and the wait ends with it. A settled end re-judged here still honors a held turn.
+			if (settling && this.#held(ctx)) return this.#arm(own, ctx, this.#timings.holdMs);
 			this.#exitWaiting(own);
 			this.#sendRound(own, ctx, decision);
 			return;
@@ -6265,12 +6297,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			delete own.checksOnly;
 			// Verification-only: the check outcome may verify, end on the limit, or leave the run waiting. Never send a
 			// model round from here, and never schedule a second look for the same tree.
-			if (decision.action === "end") return this.#stop(own, decision.reason, ctx);
+			if (decision.action === "end") return this.#confirmEnd(own, decision.reason, ctx);
 			const wait = typeof checkOnly === "object" ? checkOnly.wait : undefined;
-			return wait === undefined ? this.#stop(own, checkOnly as RunEndReason, ctx) : this.#enterWaiting(own, wait);
+			return wait === undefined ? this.#confirmEnd(own, checkOnly as RunEndReason, ctx) : this.#enterWaiting(own, wait);
 		}
-		if (decision.action === "end") return this.#stop(own, decision.reason, ctx);
+		if (decision.action === "end") return this.#confirmEnd(own, decision.reason, ctx);
 		if (decision.action === "wait") return this.#enterWaiting(own, decision.cause);
+		if (settling && this.#held(ctx)) return this.#arm(own, ctx, this.#timings.holdMs);
 		this.#sendRound(own, ctx, decision);
 	}
 
@@ -6535,11 +6568,47 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		return Math.max(1, planned > 0 ? planned : workerRange("reviewer", own.config.roles.reviewer).max);
 	}
 
+	/**
+	 * Confirms the end a gate decided before anything irreversible happens (3.4절). Owned work still running keeps the
+	 * run open in a settlement wait and the end is judged again when nothing is left; a `verified` end re-reads its
+	 * proof once while the run can still be re-judged. A forced or limit end keeps the draining path.
+	 */
+	async #confirmEnd(own: OwnRun, reason: RunEndReason, ctx: ExtensionContext): Promise<void> {
+		if (this.#own !== own) return;
+		if (GATE_END_REASONS[reason] !== true) return this.#stop(own, reason, ctx);
+		if (this.#hasLiveWork(own)) return this.#waitSettlement(own, ctx);
+		if (reason === "verified") {
+			// The evidence read once more while the stop is still reversible: a row whose source vanished reopens here.
+			await this.#revokeUnlocatedAccepted(own);
+			if (this.#own !== own || own.ending !== undefined || own.inTurn) return;
+			if (this.#hasLiveWork(own)) return this.#waitSettlement(own, ctx);
+		}
+		const turns = own.record.turns ?? 0;
+		// One synchronous span after the last read: this run, nothing owned left, and the rows a `verified` end needs.
+		if (!this.#live(own, turns)) return;
+		if (this.#hasLiveWork(own)) return this.#waitSettlement(own, ctx);
+		const rows = own.record.results ?? [];
+		if (reason === "verified" && rows.some(row => row.scope !== "excluded-by-user" && row.state !== "accepted")) {
+			// The proof no longer covers the rows: never a verified label. The next look judges them as they are now.
+			this.#arm(own, ctx, this.#timings.roundDelayMs);
+			return;
+		}
+		await this.#stop(own, reason, ctx, true);
+	}
+
+	/** Keeps the gate's end open until owned work settles: scope, lease and ledger stay as they are (3.4절 1번). */
+	#waitSettlement(own: OwnRun, ctx: ExtensionContext): void {
+		own.settleEnd = true;
+		own.settleSince ??= this.deps.now();
+		this.#liveStatus(own.ctx, this.active());
+		this.#arm(own, ctx, this.#timings.drainPollMs);
+	}
+
 	/** Ends `own` for `reason` unless an earlier reason stands; a run that is no longer this session's is left alone. */
-	async #stop(own: OwnRun, reason: RunEndReason, ctx: ExtensionContext): Promise<void> {
+	async #stop(own: OwnRun, reason: RunEndReason, ctx: ExtensionContext, confirmed = false): Promise<void> {
 		if (this.#own !== own) return;
 		own.ending ??= reason;
-		await this.finish(own.ending, ctx);
+		await this.finish(own.ending, ctx, confirmed);
 	}
 
 	/** An automatic start becomes ordinary work only at its own tool's accepted reply. */
@@ -6556,7 +6625,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/** Ends this session's run (if any), writes its record and reports the summary. */
-	async finish(reason: RunEndReason, ctx?: ExtensionContext): Promise<RunRecord | undefined> {
+	async finish(reason: RunEndReason, ctx?: ExtensionContext, confirmed = false): Promise<RunRecord | undefined> {
 		// A queued run belongs to the session that shut down or switched; the next one starts clean.
 		if (reason === "shutdown") this.#pending = undefined;
 		const running = this.#finishing;
@@ -6588,14 +6657,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#deferFinalize(own);
 			return undefined;
 		}
-		const task = (async () => {
-			let finalReason = own.ending ?? reason;
-			// What each row held before the drain recheck re-reads anything: a result that recheck reopens (an edited
-			// answer source, a reverted change) is still marked revoked in the final record.
-			const held = this.#heldStates(own);
-			if (finalReason === "verified" && own.drained === true) finalReason = await this.#recheckVerified(own);
-			return this.#finalize(own, finalReason, own.finishCtx, held);
-		})();
+		const task = this.#finalize(own, own.ending ?? reason, own.finishCtx, undefined, confirmed);
 		this.#finishing = task;
 		try {
 			return await task;
@@ -6643,50 +6705,15 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const running = this.#finishing;
 		if (running !== undefined) return running;
 		if (this.#own !== own) return undefined;
-		const task = (async () => {
-			let finalReason = own.ending ?? "no-progress";
-			const held = this.#heldStates(own);
-			if (finalReason === "verified" && own.drained === true) finalReason = await this.#recheckVerified(own);
-			return this.#finalize(own, finalReason, own.finishCtx, held);
-		})();
+		const reason = own.ending;
+		if (reason === undefined) return undefined;
+		const task = this.#finalize(own, reason, own.finishCtx);
 		this.#finishing = task;
 		try {
 			return await task;
 		} finally {
 			if (this.#finishing === task) this.#finishing = undefined;
 		}
-	}
-
-	/**
-	 * A would-be verified run that drained rechecks the current tree and proof before keeping that label. A verdict or
-	 * check bound to the pre-drain tree is not replayed as authority for the tree that remains.
-	 */
-	async #recheckVerified(own: OwnRun): Promise<RunEndReason> {
-		await this.#revokeUnlocatedAccepted(own, true);
-		const now = await this.#treeAt(own.root, own.base);
-		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
-		const planLanes = this.#planLanes(own, agents);
-		await this.#refreshCheckedResults(own);
-		this.#refreshResultReviews(own, agents, now?.state);
-		await this.#refreshAnswerReviews(own, agents);
-		const coverage = this.#coverage(own, now?.state, planLanes);
-		const gate = reviewGate(
-			agents,
-			own.config,
-			{
-				...(own.tree !== undefined ? { start: own.tree } : {}),
-				...(now !== undefined ? { now: now.state } : {}),
-			},
-			coverage,
-			{ directorEdit: own.directorEdit === true },
-		);
-		if (gate.state === "passed") return own.planless === true && (own.record.results?.length ?? 0) === 0 ? NO_DECLARED_END_REASON : "verified";
-		if (gate.state === "none") {
-			if (gate.why === "no-changes") return "no-changes";
-			if (gate.why === "quick-only") return "unreviewed";
-			return "no-reviewer";
-		}
-		return "no-progress";
 	}
 
 	/** Forgets every dialog key of `own`: a settled, aborted, switched or finished run must not keep claiming a wait. */
@@ -6734,6 +6761,15 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (own.shownPhase === phase) return;
 		own.shownPhase = phase;
 		this.#liveStatus(own.ctx, this.active());
+	}
+
+	/** How many workers a settlement wait still waits on, for the status view; a wait on owned work counts at least one. */
+	#settlingWorkers(own: OwnRun): number {
+		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
+		const running = agents.filter(agent => agent.state === "running").length;
+		// A settlement, a check or a job batch is work a worker started even when no agent entry still says running.
+		const extra = own.settling.size + (own.checking !== undefined || own.jobBatch === true ? 1 : 0);
+		return Math.max(1, running + extra);
 	}
 
 	/** Whether this run still owns live work: a running agent, a running check, a settlement being evaluated, or a bound job. */
@@ -7139,13 +7175,15 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 
 	/**
 	 * Writes the final record and releases the lease; only runs after owned work has settled. `heldBefore` is the row
-	 * baseline taken before a drain recheck, so a result that recheck already reopened is still marked revoked.
+	 * baseline taken before a drain recheck, so a result that recheck already reopened is still marked revoked. A
+	 * `confirmed` end already read its rows at the gate: only the full evidence re-read is skipped, never a close step.
 	 */
 	async #finalize(
 		own: OwnRun,
 		reason: RunEndReason,
 		ctx: ExtensionContext | undefined,
 		heldBefore?: ReadonlyMap<RunResult, RunResult["state"]>,
+		confirmed = false,
 	): Promise<RunRecord | undefined> {
 		if (this.#own !== own) return undefined;
 		// A settlement that entered `settleAttempt` after the caller's live-work check is still current evidence. Keep the
@@ -7204,8 +7242,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const held = new Map(this.#heldStates(own));
 		// A row the drain recheck already reopened keeps the state it held before that recheck.
 		for (const [row, state] of heldBefore ?? []) if (held.has(row)) held.set(row, state);
-		// No verified close can race an attempt whose terminal metadata never arrived: the row is unmet, and the run
-		// records the honest no-progress end instead of a stale verification label.
+		// No close may leave an attempt's terminal metadata unread: the row is unmet, and the record carries that state
+		// instead of the row's last accepted one.
 		await this.#dropUnchangedEndedTurns(own);
 		this.#closePendingAttempts(own);
 		this.#closeUnintegrated(own);
@@ -7213,9 +7251,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		this.#syncResults(own);
 		// Every final record carries current evidence, not the row's last accepted state: a later write may have
 		// reverted a shared change or removed the retained patch, even when the producing lane is no longer planned.
-		// Vanished evidence reopens the row and what consumed its version; a verified label additionally requires every
-		// row to still be accepted after that re-read.
-		await this.#revokeUnlocatedAccepted(own);
+		// Only a verified end confirmed at the gate read this already while the stop was still reversible; any other
+		// end re-reads here and marks the rows it reopens, its reason unchanged (3.4절 5번).
+		if (!(confirmed && reason === "verified")) await this.#revokeUnlocatedAccepted(own);
 		for (const row of own.record.results ?? []) {
 			const before = held.get(row);
 			if (row.finalized !== undefined || row.scope === "excluded-by-user" || before === undefined) continue;
@@ -7225,13 +7263,6 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				row.finalized = "revoked";
 			}
 		}
-		const finalRows = own.record.results ?? [];
-		const inScopeRows = finalRows.filter(row => row.scope !== "excluded-by-user");
-		// Excluded rows are not proof obligations, but they are never proof either: when every declared result was
-		// excluded, a gate with no in-scope result evidence must not turn into `verified`.
-		const onlyExcluded = finalRows.length > 0 && inScopeRows.length === 0;
-		let finalReason: RunEndReason =
-			reason === "verified" && (onlyExcluded || inScopeRows.some(row => row.state !== "accepted")) ? "no-progress" : reason;
 		const spawns = spawnsByRun.get(own.record.runId) ?? [];
 		forgetTrialSpawns(own.sessionDir, spawns.flatMap(spawn => (spawn.spawnKey === undefined ? [] : [spawn.spawnKey])));
 		const seen = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
@@ -7256,8 +7287,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const record: RunRecord = {
 			...own.record,
 			endedAt: iso(this.deps.now()),
-			status: ledger?.exceeded ? "budget-exceeded" : END_STATUS[finalReason],
-			endReason: finalReason,
+			status: ledger?.exceeded ? "budget-exceeded" : END_STATUS[reason],
+			endReason: reason,
 			costUsd: ledger?.costUsd ?? own.record.costUsd,
 			costByModel: { ...(ledger?.costByModel ?? own.record.costByModel) },
 			spawns,
@@ -7304,7 +7335,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			if (cleaned.length) markAgentsCleaned(cleaned, this.deps.now(), own.sessionDir);
 			// A resume is offered only for the exact run the session's own trusted candidate search returns now, with
 			// the same ordering the resume path validates against. Read while the record and pointers are settled.
-			if (ctx !== undefined && !quietAuto && finalReason !== "shutdown" && resumableRun(record)) {
+			if (ctx !== undefined && !quietAuto && reason !== "shutdown" && resumableRun(record)) {
 				const candidate = await findResumeCandidate(own.sessionDir, { repoId: own.repoId, root: own.root }).catch(() => undefined);
 				resumable = candidate?.runId === record.runId;
 			}
@@ -7316,7 +7347,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// identity that differs from the one that directed the run is the same case even when the reason was not shutdown.
 		const showingSession = ctx === undefined ? undefined : closeoutSessionId(ctx);
 		const sameSession = own.sessionId === showingSession;
-		if (ctx !== undefined && finalReason !== "shutdown" && sameSession && !quietAuto) {
+		if (ctx !== undefined && reason !== "shutdown" && sameSession && !quietAuto) {
 			const brief = closeoutBrief(record, {
 				resumable,
 				...(integrationProjection === undefined || integrationProjection.kind === "not-recorded"
