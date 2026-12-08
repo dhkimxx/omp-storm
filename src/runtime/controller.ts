@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { ApprovalStore } from "../approval/store.ts";
+import { shortHash } from "../config/canonical.ts";
 import { MAX_CHECK_NAME_LENGTH } from "../config/schema.ts";
 import { docsEnabled } from "../policy/docs.ts";
 import { clearRunReads, openRunReads } from "../policy/reads.ts";
@@ -123,7 +124,7 @@ import { activeLedgerRun, attachPaidAccounting, endLedgerRun, getLedgerRun, type
 import { bindPaidAttemptAdapter, PAID_ATTEMPT_REFUSAL_TAG, PAID_ATTEMPT_UNKNOWN_MODEL, type PaidAttemptAdapter, type PaidAttemptBindOptions, type PaidAttemptBindResult, type PaidAttemptDelta, type PaidAttemptMetadata } from "./paid-attempt-adapter.ts";
 import type { AttemptUnplannedDelivery } from "./attempt-collector.ts";
 import { activitySettlementNotice, UNPLANNED_MAX, unplannedNotice } from "./unplanned.ts";
-import { reviewLine } from "./review.ts";
+import { reviewEvidenceOf, reviewLine, type ReviewEvidenceEntry } from "./review.ts";
 import {
 	buildRoundMessage,
 	decideTurn,
@@ -1059,8 +1060,14 @@ function configRefusalReason(text: string): string {
 	return compactResultReason(redacted);
 }
 
+/** A config rebind found the plan no longer runnable under the newly approved team (4.9절 5번). */
+const REBIND_PLAN_FAILED = "계획의 레인 가운데 새 설정에서 실행할 수 없는 것이 있습니다.";
+
 /** A decision to send another round, as `decideTurn` hands it over. */
 type RoundContinue = Extract<TurnDecision, { action: "continue" }>;
+
+/** A turn decision plus the config wait the round rules add: a plan the new team cannot run takes no round (4.9절). */
+type RunDecision = TurnDecision | { action: "wait"; cause: "config"; gate: Extract<Gate, { state: "unverified" }> };
 
 /** The one check-only look a run may take before it ends or waits: the end it stood on, or the wait cause. */
 type ChecksOnly = RunEndReason | { wait: TurnWaitCause };
@@ -1286,6 +1293,14 @@ interface OwnRun {
 	reviewTask?: { text: string; handed?: string };
 	/** Review rounds in a row sent without a new verdict: the ask cap counts these (4.3절 (다)). */
 	reviewAsks?: number;
+	/** Verdicts given before this moment no longer prove a review: a config rebind re-asks for a passing one (4.9절). */
+	reviewFloor?: number;
+	/** The approved config the run is bound to no longer fits its plan; decisions wait with `config` (4.9절). */
+	rebindFailed?: { hash: string; reason: string };
+	/** Bumped by every rebind; a decision that started before it backs out after its awaits (`#live`). */
+	rebindEpoch?: number;
+	/** Rows a rebind demoted to `reviewable`: the same prompt must not set them aside (4.9절). */
+	rebindDemoted?: Set<string>;
 	/** The review-ask cap put the run in this wait; the facts digest tells that wait apart (4.3절 (다)). */
 	reviewCapped?: true;
 	/** The digest of the official facts the director's last request carried (5.2절). Memory only. */
@@ -3789,16 +3804,19 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/**
-	 * The turn's first ordinary prompt, while this session's run is open (4.11절 2번). A prompt that returns from a wait
-	 * absorbs the wait's own late numbers into the baseline, so only what this turn does counts as progress, and sets
-	 * the open rows aside: the user asked about something else, and Storm does not restart that work on its own.
+	 * The turn's first ordinary prompt, while this session's run is open (4.11절 2번). A team the user approved again
+	 * applies to this open run first (4.9절); then a prompt that returns from a wait absorbs the wait's own late numbers
+	 * into the baseline, so only what this turn does counts as progress, and sets the open rows aside: the user asked
+	 * about something else, and Storm does not restart that work on its own.
 	 */
-	async onUserPrompt(_ctx: ExtensionContext): Promise<void> {
+	async onUserPrompt(ctx: ExtensionContext): Promise<void> {
 		const own = this.#own;
 		if (own === undefined || own.ending !== undefined) return;
+		await this.#rebindIfNeeded(own, ctx);
+		if (this.#own !== own || own.ending !== undefined) return;
 		const since = own.progress;
 		if (since === undefined || since.from !== "wait") return;
-		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
+		const agents = this.#reviewEvidence(own, this.deps.agents?.(own.record.runId, own.sessionDir) ?? []);
 		const counts = gateCounts(agents, own.config);
 		const next: TurnBaseline = {
 			...since,
@@ -3811,11 +3829,101 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// The witness is the next decision's to name; keeping it would compare two different requirements' evidence.
 		delete next.result;
 		own.progress = next;
+		// A row the rebind just sent back to review is not work this user set aside: the next decision must ask for it.
 		const open = (own.record.results ?? [])
-			.filter(row => row.scope !== "excluded-by-user" && row.state !== "accepted")
+			.filter(row => row.scope !== "excluded-by-user" && row.state !== "accepted" && !(own.rebindDemoted?.has(row.id) ?? false))
 			.map(row => row.id);
 		if (open.length > 0) own.setAside = new Set(open);
 		else delete own.setAside;
+		this.#scheduleFlush(own);
+		this.#liveStatus(own.ctx, this.active());
+	}
+
+	/**
+	 * Re-binds the run to the team config the user approved again, when 4.9절's five conditions hold. The caller's turn
+	 * continues under the new binding; nothing is sent from here.
+	 */
+	async #rebindIfNeeded(own: OwnRun, ctx: ExtensionContext): Promise<boolean> {
+		if (this.#own !== own || own.ending !== undefined) return false;
+		const state = await this.deps.loadState(ctx).catch(() => undefined);
+		if (state === undefined || this.#own !== own || own.ending !== undefined) return false;
+		// 1. The same session's target: another team's approval never authorizes this work tree.
+		if (state.sessionDir !== own.sessionDir || state.repo.repoId !== own.repoId || state.repo.root !== own.root) return false;
+		// 2. Valid and approved now. An unapproved edit is a spawn refusal, not a rebind.
+		const gate = teamGate(state);
+		if (!gate.ok || !isApproved(state)) return false;
+		// 3. Only a different approved config rebinds. The same hash again releases a marked plan failure.
+		if (gate.hash === own.record.configHash) {
+			if (own.rebindFailed !== undefined) {
+				delete own.rebindFailed;
+				this.#scheduleFlush(own);
+				this.#liveStatus(own.ctx, this.active());
+			}
+			return false;
+		}
+		// 4. Workers started under the old config finish first; their results stay pinned to that binding.
+		if (this.#hasLiveWork(own)) return false;
+		// 5. The plan still has to stand under the new config. A run without a plan has nothing to fit.
+		const plan = own.record.plan === undefined ? undefined : normalizeCheckpointPlan(gate.config, own.record.plan);
+		if (own.record.plan !== undefined && plan === undefined) {
+			own.rebindFailed = { hash: gate.hash, reason: REBIND_PLAN_FAILED };
+			this.#scheduleFlush(own);
+			this.#liveStatus(own.ctx, this.active());
+			return false;
+		}
+		delete own.rebindFailed;
+		await this.#rebind(own, gate.config, gate.hash, plan);
+		return true;
+	}
+
+	/**
+	 * Applies the newly approved config to this run (4.9절). Everything the config itself states changes in one
+	 * synchronous span, with the rebind epoch moving so a decision already reading the tree backs out after its await;
+	 * the plan and the rows are re-read after that, and a stop or another plan meanwhile ends the rebind.
+	 */
+	async #rebind(own: OwnRun, config: StormConfig, hash: string, plan: RunPlan | undefined): Promise<void> {
+		if (this.#own !== own || own.ending !== undefined) return;
+		this.#disarm(own);
+		own.rebindEpoch = (own.rebindEpoch ?? 0) + 1;
+		const now = this.deps.now();
+		(own.record.configHistory ??= []).push({ hash: own.record.configHash, until: iso(now) });
+		own.record.configHash = hash;
+		own.config = config;
+		// The old team's checks and passing verdicts prove nothing under the new one.
+		own.checks.clear();
+		delete own.checkEvidence;
+		own.reviewFloor = now;
+		own.reviewAsks = 0;
+		const demoted = new Set<string>();
+		for (const row of own.record.results ?? []) {
+			// The submission stays where it is; only its verdict is re-asked (4.9절).
+			if (row.state !== "accepted" || row.origin !== "review") continue;
+			row.state = "reviewable";
+			row.origin = row.observedAfter?.kind === "director-edit" || row.observedAfter?.kind === "round-check" ? "tree" : "attempt";
+			row.reason = compactResultReason("팀 설정이 바뀌어 리뷰를 다시 받아야 합니다.");
+			delete row.reviewTree;
+			delete row.remedy;
+			delete row.retryRoute;
+			delete row.unblock;
+			demoted.add(row.id);
+		}
+		own.rebindDemoted = demoted;
+		own.notices.push(
+			`[storm] 팀 설정이 다시 승인되어 이 실행이 새 설정(${shortHash(hash)})을 따릅니다. 이전 설정의 리뷰 통과와 검사 보고는 근거로 쓰지 않습니다. 현재 트리의 리뷰를 다시 받으세요.`,
+		);
+		delete own.rebindFailed;
+		this.#scheduleFlush(own);
+		this.#liveStatus(own.ctx, this.active());
+		// A plan the new config can run replaces the old one through the same path a submission takes.
+		const revision = own.planRevision;
+		if (plan !== undefined) {
+			const applied = await this.#adoptPlan(own, plan, own.record.plan, ledgerInputSatisfaction(own.record.results, () => false), own.ctx);
+			if (!applied || this.#own !== own || own.ending !== undefined || own.planRevision !== revision + 1) return;
+		}
+		// Every remaining accepted row is re-read against the current evidence; a job receipt under a changed
+		// definition reopens its row here (4.9절).
+		await this.#revokeUnlocatedAccepted(own);
+		if (this.#own !== own) return;
 		this.#scheduleFlush(own);
 		this.#liveStatus(own.ctx, this.active());
 	}
@@ -5342,10 +5450,27 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			[...(readiness?.values() ?? [])].flatMap(lane => lane.results.filter(result => result.integrated).map(result => result.id)),
 		);
 		const satisfied = ledgerInputSatisfaction(own.record.results, id => integrated.has(id));
-		// A stopping run blocks new spawns; its plan is no longer authority for them.
-		if (!setLedgerPlan(own.record.runId, plan)) {
-			return { ok: false, reason: "실행이 끝나는 중이라 계획을 적용하지 않았습니다." };
-		}
+		const adopted = await this.#adoptPlan(own, plan, previousPlan, satisfied, ctx);
+		if (!adopted) return { ok: false, reason: "실행이 끝나는 중이라 계획을 적용하지 않았습니다." };
+		// A plan that now fits a newly approved config releases the `config` wait the old one held: every condition is
+		// read again right after a successful registration (4.9절).
+		if (this.#own === own && await this.#rebindIfNeeded(own, ctx) && own.waiting !== undefined) this.#recheckWaiting(own, ctx);
+		return { ok: true };
+	}
+
+	/**
+	 * Applies an already validated plan to the run: the spawn ledger sees it before anything else, rows follow it,
+	 * newly declared paths are fixed in the baseline, and a retry its route no longer matches is dropped. False when the
+	 * run is stopping and the plan is no longer authority (4.9절 reuses this path after a rebind).
+	 */
+	async #adoptPlan(
+		own: OwnRun,
+		plan: RunPlan,
+		previousPlan: RunPlan | undefined,
+		satisfied: InputSatisfaction,
+		ctx: ExtensionContext,
+	): Promise<boolean> {
+		if (!setLedgerPlan(own.record.runId, plan)) return false;
 		own.record.plan = plan;
 		own.planRevision += 1;
 		// Required results are obligations, not plan text: adding a lane seeds pending rows, and a removed lane keeps
@@ -5376,7 +5501,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// A pending retry is valid only against the contract, route and inputs it was granted for.
 		this.#revalidateRetry(own, ctx);
 		this.#scheduleFlush(own);
-		return { ok: true };
+		return true;
 	}
 
 	/**
@@ -5882,18 +6007,19 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// A job whose end is not proven keeps every writer out of its target; the fence releases it with a recheck (4.5절).
 		if (own.jobFence !== undefined) return this.#enterWaiting(own, "job-fence");
 		const turns = own.record.turns ?? 0;
+		const epoch = own.rebindEpoch ?? 0;
 		// The turn settled: the live line moves to the round decision before any tree read or check starts.
 		this.#emitPhase(own);
 		const { decision, tree, wait } = await this.#roundDecision(own, false);
-		// The tree read may have outlasted the round: a new turn or an end decided meanwhile owns the run now.
-		if (!this.#live(own, turns)) return;
+		// The tree read may have outlasted the round: a new turn, a rebind or an end decided meanwhile owns the run now.
+		if (!this.#live(own, turns, epoch)) return;
 		// The required check could not take the write claim: the run waits for it instead of ending on this look.
 		if (wait !== undefined) return this.#enterWaiting(own, wait);
 		if (decision.action === "end") {
 			// A ready required check is verification, not another model round. Give it one timer look before a budget
 			// end, so a last-round review can still be proven or honestly fail.
 			if ((decision.reason === "round-limit" || decision.reason === "no-progress") && this.#hasPendingCheck(own, tree)) {
-				if (!this.#live(own, turns)) return;
+				if (!this.#live(own, turns, epoch)) return;
 				own.checksOnly = decision.reason;
 				this.#arm(own, ctx, this.#timings.roundDelayMs);
 				return;
@@ -5901,9 +6027,10 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			return this.#confirmEnd(own, decision.reason, ctx);
 		}
 		if (decision.action === "wait") {
-			// A check may still turn this wait into a pass: look once before telling the user the run is stalled.
-			if (this.#hasPendingCheck(own, tree)) {
-				if (!this.#live(own, turns)) return;
+			// A check may still turn this wait into a pass: look once before telling the user the run is stalled. A
+			// config wait has nothing to check: only a replan or a new config releases it (4.9절).
+			if (decision.cause !== "config" && this.#hasPendingCheck(own, tree)) {
+				if (!this.#live(own, turns, epoch)) return;
 				own.checksOnly = { wait: decision.cause };
 				this.#arm(own, ctx, this.#timings.roundDelayMs);
 				return;
@@ -5922,7 +6049,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (own.ending !== undefined || own.abort.signal.aborted) return false;
 		// The decision's own reading: a second read in the same host handler could double a slow repository's wait.
 		if (now === undefined) return false;
-		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
+		const agents = this.#reviewEvidence(own, this.deps.agents?.(own.record.runId, own.sessionDir) ?? []);
 		const planLanes = this.#planLanes(own, agents);
 		if (planLanes?.some(lane => lane.state !== "done")) return false;
 		const fingerprint = treeFingerprint(now.state);
@@ -5940,9 +6067,49 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		return gate.state === "unverified" && gate.cause === "coverage";
 	}
 
-	/** Whether `own` is still what the decision was taken from: this session's run, the same round, and not already ending. */
-	#live(own: OwnRun, turns: number): boolean {
-		return this.#own === own && !own.inTurn && own.ending === undefined && (own.record.turns ?? 0) === turns;
+	/** Whether `own` is still what the decision was taken from: this session's run, the same round, no rebind since, and not already ending. */
+	#live(own: OwnRun, turns: number, epoch: number): boolean {
+		return this.#own === own && !own.inTurn && own.ending === undefined &&
+			(own.record.turns ?? 0) === turns && (own.rebindEpoch ?? 0) === epoch;
+	}
+
+	/**
+	 * The ledger evidence a gate may read. After a rebind, a passing verdict given before `reviewFloor` no longer proves
+	 * a review (`correct` only): an `incorrect` verdict and every P0 finding stay, so an open finding is never cleared
+	 * by a config change (4.9절).
+	 */
+	#reviewEvidence(own: OwnRun, agents: readonly AgentEntry[]): readonly AgentEntry[] {
+		const floor = own.reviewFloor;
+		if (floor === undefined) return agents;
+		return agents.map(agent => {
+			const ledger = reviewEvidenceOf(agent);
+			// An unreadable log proves nothing by itself; never make it look cleaner by dropping entries.
+			if (!ledger.complete) return agent;
+			const dropped = ledger.records.filter(record => record.correct === true && record.at < floor &&
+				!record.findings.some(finding => finding.priority === 0));
+			const verdict = agent.lastVerdict;
+			// An open P0 on that verdict is not filtered: a config change never clears a finding (4.9절).
+			const verdictRecord = verdict === undefined ? undefined :
+				ledger.records.findLast(record => record.at === verdict.at && record.correct !== undefined);
+			const verdictP0 = verdictRecord?.findings.some(finding => finding.priority === 0) ?? false;
+			const staleVerdict = verdict !== undefined && verdict.correct && verdict.at < floor && !verdictP0;
+			if (dropped.length === 0 && !staleVerdict) return agent;
+			const kept = ledger.records.filter(record => !dropped.includes(record));
+			const next: ReviewEvidenceEntry = { ...agent, reviewLog: kept };
+			let removed = dropped.length;
+			if (staleVerdict) {
+				delete next.lastVerdict;
+				if (verdict !== undefined && !dropped.some(record => record.at === verdict.at)) removed += 1;
+			}
+			if (agent.review !== undefined && removed > 0) {
+				next.review = {
+					...agent.review,
+					reviews: Math.max(0, agent.review.reviews - removed),
+					passed: Math.max(0, agent.review.passed - removed),
+				};
+			}
+			return next;
+		});
 	}
 
 	/**
@@ -5966,13 +6133,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	async #roundDecision(
 		own: OwnRun,
 		allowChecks: boolean,
-	): Promise<{ decision: TurnDecision; tree: TreeReading | undefined; wait?: WaitCause }> {
+	): Promise<{ decision: RunDecision; tree: TreeReading | undefined; wait?: WaitCause }> {
 		await this.#revokeUnlocatedAccepted(own, true);
 		// A director edit's `turn_end` observation may still be reading: this one waits for it, then judges the same
 		// rows once more under the round's own label before the gate reads them.
 		const treeObserved = new Set<string>(await this.#serializedTreeRefresh(own, "round-check"));
 		let now = await this.#treeAt(own.root, own.base);
-		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
+		const agents = this.#reviewEvidence(own, this.deps.agents?.(own.record.runId, own.sessionDir) ?? []);
 		const planLanes = this.#planLanes(own, agents);
 		const tree = {
 			...(own.tree !== undefined ? { start: own.tree } : {}),
@@ -6048,7 +6215,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			since,
 			now: { edits, ledger, counts },
 			allExcluded: rows.length > 0 && rows.every(row => row.scope === "excluded-by-user"),
-			adjusted: own.adjusted === true,
+			// A rebind is a new external fact like the user's own adjustment: the rows it demoted must reach review.
+			adjusted: own.adjusted === true || (own.rebindDemoted?.size ?? 0) > 0,
 			reviewerUsable,
 			reviewAsks: own.reviewAsks ?? 0,
 			// Only R9's plan-less door takes the zero-row end: a manual or planned run may still verify through its
@@ -6057,11 +6225,21 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			parentChanged: treeMoved(currentTree, coverage),
 			directorEdit: own.directorEdit === true,
 		});
-		if (process.env.STORM_DEBUG_DECISION === "1") console.error("DECISION", decision.action, (decision as any).cause ?? (decision as any).reason ?? "", (decision as any).review === true ? "review" : "", "gate", (gate as any).cause, "by", (gate as any).by, "asks", own.reviewAsks, "turns", own.record.turns, "roundInFlight", own.roundInFlight, "waiting", own.waiting?.cause);
+		// A plan that no longer fits the approved config takes no round: the wait names it and a replan or a new config
+		// releases it (4.1절 5번, 4.9절). An end is unchanged: a passed or exhausted run still ends.
+		const decided: RunDecision =
+			own.rebindFailed !== undefined && decision.action !== "end"
+				? { action: "wait", cause: "config", gate: decision.gate }
+				: decision;
+		if (process.env.STORM_DEBUG_DECISION === "1") {
+			const detail = decided.action === "continue" ? `review=${decided.review === true}` : decided.action === "wait" ? `cause=${decided.cause}` : `reason=${decided.reason}`;
+			const gateDetail = gate.state === "unverified" ? `${gate.cause} by ${gate.by ?? ""}` : gate.state;
+			console.error("DECISION", decided.action, detail, "gate", gateDetail, "asks", own.reviewAsks, "turns", own.record.turns, "roundInFlight", own.roundInFlight, "waiting", own.waiting?.cause);
+		}
 		// The review-ask cap put the run in this wait: the facts digest names it once (4.3절 (다)).
-		if (decision.action === "wait" && reviewOwed && (own.reviewAsks ?? 0) >= REVIEW_ASK_MAX) own.reviewCapped = true;
+		if (decided.action === "wait" && decided.cause !== "config" && reviewOwed && (own.reviewAsks ?? 0) >= REVIEW_ASK_MAX) own.reviewCapped = true;
 		else delete own.reviewCapped;
-		return { decision, tree: now, ...(checkWait === undefined ? {} : { wait: checkWait }) };
+		return { decision: decided, tree: now, ...(checkWait === undefined ? {} : { wait: checkWait }) };
 	}
 
 	/** A producer need not run again when every result is already held by a validated checkpoint or registration. */
@@ -6089,11 +6267,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// A resultless review lane may be satisfied by the run's own review, not only by a settlement under the lane's
 		// name: the approved reviewer that wrote nothing and delivered a verdict is the review such a lane declares.
 		const reviewer = usableRole(own.config, "reviewer")?.agent;
-		const reviewed = reviewer !== undefined && agents.some(agent =>
+		const reviewed = reviewer !== undefined && this.#reviewEvidence(own, agents).some(agent =>
 			agent.role === "reviewer" && agent.name === reviewer && (agent.changes ?? 0) === 0 && (agent.review?.reviews ?? 0) > 0);
 		for (const lane of plan.lanes) {
-			if (lane.job !== undefined && own.record.jobs?.some(job => job.name === lane.job && job.lane === lane.name && job.status === "passed" &&
-				(own.restoredLanes.has(lane.name) || job.attemptId?.startsWith(`job:${own.record.runId}:`)))) remaining.delete(lane.name);
+			// A job receipt proves this lane only under the same approved definition: a rebind to a changed job reopens it.
+			const job = lane.job === undefined ? undefined : own.config.jobs?.find(candidate => candidate.name === lane.job);
+			if (lane.job !== undefined && job !== undefined && own.record.jobs?.some(receipt => receipt.name === lane.job && receipt.lane === lane.name &&
+				receipt.status === "passed" && receipt.jobSha256 === jobDigest(job) &&
+				(own.restoredLanes.has(lane.name) || receipt.attemptId?.startsWith(`job:${own.record.runId}:`)))) remaining.delete(lane.name);
 			if (this.#hasKeptLaneResults(own, lane)) remaining.delete(lane.name);
 			const declared = (lane.results ?? []).filter(result => !excludedIds.has(result.id));
 			if (declared.length > 0 && lane.job === undefined) {
@@ -6481,20 +6662,16 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// A held session is no round, and a tree read is two git processes: wait out the hold before deciding.
 		if (!settling && this.#held(ctx)) return this.#arm(own, ctx, this.#timings.holdMs);
 		const turns = own.record.turns ?? 0;
+		const epoch = own.rebindEpoch ?? 0;
 		if (own.waiting !== undefined) {
 			// The recheck of a wait: live work is not a decision yet, and looking again costs only the work check.
 			if (this.#hasLiveWork(own)) return this.#arm(own, ctx, this.#timings.drainPollMs);
 			const { decision, wait } = await this.#roundDecision(own, true);
-			if (!this.#live(own, turns)) return;
+			if (!this.#live(own, turns, epoch)) return;
 			if (wait !== undefined) {
 				// The check still cannot take the write claim: the wait keeps the cause, and no new wait restarts it.
 				const waiting = own.waiting;
-				if (waiting !== undefined && waiting.cause !== wait) {
-					waiting.cause = wait;
-					own.record.waiting = waiting;
-					this.#scheduleFlush(own);
-					this.#liveStatus(own.ctx, this.active());
-				}
+				if (waiting !== undefined && waiting.cause !== wait) this.#retargetWait(own, waiting, wait);
 				// The facts turn is decided only once the recheck has ended in a wait: a round must not race it (5.3절).
 				this.#factsAfterWait(own, ctx, wait);
 				this.#syncPause(own);
@@ -6503,12 +6680,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			if (decision.action === "end") return this.#confirmEnd(own, decision.reason, ctx);
 			if (decision.action === "wait") {
 				const waiting = own.waiting;
-				if (waiting !== undefined && waiting.cause !== decision.cause) {
-					waiting.cause = decision.cause;
-					own.record.waiting = waiting;
-					this.#scheduleFlush(own);
-					this.#liveStatus(own.ctx, this.active());
-				}
+				if (waiting !== undefined && waiting.cause !== decision.cause) this.#retargetWait(own, waiting, decision.cause);
 				// The recheck's own wait decides whether this wait now owes a facts turn (5.3절 (1), 5.4절).
 				this.#factsAfterWait(own, ctx, decision.cause);
 				// The work that kept the wait from pausing is gone: count this time as waiting, not as work.
@@ -6523,7 +6695,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		}
 		const checkOnly = own.checksOnly;
 		const { decision, wait } = await this.#roundDecision(own, true);
-		if (!this.#live(own, turns)) return;
+		if (!this.#live(own, turns, epoch)) return;
 		if (wait !== undefined) {
 			delete own.checksOnly;
 			return this.#enterWaiting(own, wait);
@@ -6594,9 +6766,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const seen = own.lastSeen ?? own.progress;
 		if (seen !== undefined) own.progress = { ...seen, from: "wait" };
 		own.adjusted = false;
-		const waiting: RunWaitingState = { since: iso(this.deps.now()), cause, round: own.record.turns ?? 0 };
-		own.waiting = waiting;
-		own.record.waiting = waiting;
+		// The rebind's demotion has reached a decision; the next wait is a fresh baseline.
+		delete own.rebindDemoted;
+		this.#setWait(own, cause);
 		this.#syncPause(own);
 		this.#scheduleFlush(own);
 		this.#liveStatus(own.ctx, this.active());
@@ -6608,6 +6780,28 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			return;
 		}
 		this.#scheduleFacts(own, cause);
+	}
+
+	/** Writes the wait's persisted state; a `config` wait names why the plan no longer fits (4.9절, 6.2절). */
+	#setWait(own: OwnRun, cause: WaitCause): void {
+		const waiting: RunWaitingState = {
+			since: iso(this.deps.now()),
+			cause,
+			round: own.record.turns ?? 0,
+			...(cause === "config" && own.rebindFailed !== undefined ? { reason: own.rebindFailed.reason } : {}),
+		};
+		own.waiting = waiting;
+		own.record.waiting = waiting;
+	}
+
+	/** Points an open wait at the cause a recheck decided, refreshing what releases it (a config wait names its plan). */
+	#retargetWait(own: OwnRun, waiting: RunWaitingState, cause: WaitCause): void {
+		waiting.cause = cause;
+		if (cause === "config" && own.rebindFailed !== undefined) waiting.reason = own.rebindFailed.reason;
+		else delete waiting.reason;
+		own.record.waiting = waiting;
+		this.#scheduleFlush(own);
+		this.#liveStatus(own.ctx, this.active());
 	}
 
 	/** Leaves the wait at any turn start; the open pause closes with it. */
@@ -6831,7 +7025,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (send === undefined || this.#own !== own || own.ending !== undefined) return;
 		const digest = this.#factsDigest(own, cause);
 		const seq = (own.factsSeq ?? 0) + 1;
-		const content = buildStormFacts({ run: own.record, mode: "wait", seq, digest, cause });
+		const content = buildStormFacts({
+			run: own.record,
+			mode: "wait",
+			seq,
+			digest,
+			cause,
+			...(cause === "config" && own.waiting?.reason !== undefined ? { reason: own.waiting.reason } : {}),
+		});
 		own.factsSeq = seq;
 		own.factsOut = { seq, digest };
 		try {
@@ -6960,6 +7161,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const seen = own.lastSeen ?? own.progress;
 		if (seen !== undefined) own.progress = { ...seen, from: "round" };
 		own.adjusted = false;
+		// The rebind's demotion reaches the round it was kept for; this round's verdicts are under the new config.
+		delete own.rebindDemoted;
 		// Only a review repair needs a reviewer name; a lane or check repair round has no review to request.
 		const reviewer = usableRole(own.config, "reviewer")?.agent;
 		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
@@ -7144,6 +7347,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (this.#own !== own) return;
 		if (GATE_END_REASONS[reason] !== true) return this.#stop(own, reason, ctx);
 		if (this.#hasLiveWork(own)) return this.#waitSettlement(own, ctx);
+		// A rebind during the proof read below judges the rows again; this end is then no longer the decision's.
+		const epoch = own.rebindEpoch ?? 0;
 		if (reason === "verified") {
 			// The evidence read once more while the stop is still reversible: a row whose source vanished reopens here.
 			await this.#revokeUnlocatedAccepted(own);
@@ -7152,7 +7357,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		}
 		const turns = own.record.turns ?? 0;
 		// One synchronous span after the last read: this run, nothing owned left, and the rows a `verified` end needs.
-		if (!this.#live(own, turns)) return;
+		if (!this.#live(own, turns, epoch)) return;
 		if (this.#hasLiveWork(own)) return this.#waitSettlement(own, ctx);
 		const rows = own.record.results ?? [];
 		if (reason === "verified" && rows.some(row => row.scope !== "excluded-by-user" && row.state !== "accepted")) {

@@ -6055,6 +6055,232 @@ describe("review rounds and the user's most recent request", () => {
 	});
 });
 
+describe("config rebind", () => {
+	const ownerId = "rebind-owner";
+	const at = (config: StormConfig): ProjectState => approvedState(root, config, { sessionId: ownerId });
+	const row = { id: "a", kind: "change" as const, criterion: "a.txt holds the edit", path: "a.txt" };
+	const plan = (): RunPlan => planFor([{ name: "write", kind: "code", role: "implementer", files: ["a.txt"], results: [row] }], { implementer: 1 });
+	const check = (script: string) => ({ name: "unit", argv: ["/bin/sh", "-c", script] });
+
+	test("a team approved again rebinds the run: its check runs, its old pass is re-asked, and the end record names the new hash", async () => {
+		const failing: StormConfig = { ...SESSION_TEAM, requiredChecks: [check("echo old >> check-log; exit 1")] };
+		const passing: StormConfig = { ...SESSION_TEAM, requiredChecks: [check("echo new >> check-log; exit 0")] };
+		let state = at(failing);
+		const agents: AgentEntry[] = [];
+		let tree = treeOf("d0", "f0");
+		const h = session({ sessionId: ownerId, config: failing, agents, tree: () => treeAt(tree), loadState: async () => state });
+		const runId = await h.start();
+		expect(await h.controller.setPlan(h.ctx, plan())).toEqual({ ok: true });
+		await writeFile(path.join(root, "a.txt"), "A\n");
+		tree = treeOf("d1", "f0");
+		await h.controller.refreshDirectorTree(runId);
+		const F1 = treeFingerprint(tree);
+		agents.push(writer({ changes: 1, lastChangeAt: T0 + 1 }));
+		agents.push(verdict(T0 + 2, true, F1));
+		await h.turn();
+		const handoff = h.sent.length;
+		h.timers.fire();
+		// The old team's failing check keeps the run open; the decision's own round goes before the next turn.
+		await until(() => h.sent.length === handoff + 1);
+		await h.turn();
+		// The quiet repair round is what waits, with the row already accepted by the old team's reviewer.
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		expect(h.controller.active()?.results?.find(item => item.id === "a")).toMatchObject({ state: "accepted", origin: "review" });
+		expect(readFileSync(path.join(root, "check-log"), "utf8")).toContain("old");
+
+		const oldHash = configHash(failing);
+		state = at(passing);
+		await h.controller.onUserPrompt(h.ctx);
+		expect(h.controller.active()?.configHash).toBe(configHash(passing));
+		expect(h.controller.active()?.configHistory).toEqual([{ hash: oldHash, until: expect.any(String) }]);
+		expect(h.controller.active()?.setAside).toBeUndefined();
+		expect(h.controller.takeNotices()).toContain("[storm] 팀 설정이 다시 승인되어");
+		// The pass the old team's reviewer gave is not proof for the new binding: the submission is judged again.
+		expect(h.controller.active()?.results?.find(item => item.id === "a")).toMatchObject({ state: "reviewable" });
+
+		await h.turn();
+		expect(h.controller.active()?.endReason).toBeUndefined();
+		h.timers.fire();
+		await until(() => h.sent.some(text => text.includes("[storm:review]")));
+		// The review round's reviewer gives a verdict under the new binding: the run verifies with the new hash.
+		agents.push(verdict(Date.now() + 1, true, F1));
+		await h.turn();
+		// The new team's check has not run for this tree yet: its look is what verifies the run.
+		h.timers.fire();
+		await until(async () => (await readRun(h.sessionDir, runId))?.endReason === "verified");
+		const record = await readRun(h.sessionDir, runId);
+		expect(record).toMatchObject({
+			status: "done",
+			endReason: "verified",
+			configHash: configHash(passing),
+			configHistory: [{ hash: oldHash, until: expect.any(String) }],
+		});
+		expect(readFileSync(path.join(root, "check-log"), "utf8")).toContain("new");
+	});
+
+	test("a plan that no longer fits the newly approved team waits with config, even when the turn made progress", async () => {
+		const base = SESSION_TEAM;
+		const disabled: StormConfig = { ...SESSION_TEAM, disabledRoles: ["implementer"] };
+		let state = at(base);
+		const agents: AgentEntry[] = [];
+		const h = session({ sessionId: ownerId, config: base, agents, loadState: async () => state });
+		await h.start();
+		expect(await h.controller.setPlan(h.ctx, plan())).toEqual({ ok: true });
+		agents.push(writer({ changes: 1, lastChangeAt: T0 + 1 }));
+		state = at(disabled);
+		await h.controller.onUserPrompt(h.ctx);
+		// No rebind: the plan cannot run under the new team, and the binding is unchanged until it can.
+		expect(h.controller.active()?.configHash).toBe(configHash(base));
+		const before = h.sent.length;
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "config");
+		expect(h.controller.waiting()?.reason).toBe("계획의 레인 가운데 새 설정에서 실행할 수 없는 것이 있습니다.");
+		expect(h.controller.active()?.waiting).toMatchObject({ cause: "config", reason: expect.any(String) });
+		expect(h.sent).toHaveLength(before);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a replan that fits the newly approved team releases the config wait", async () => {
+		const base = SESSION_TEAM;
+		const disabled: StormConfig = { ...SESSION_TEAM, disabledRoles: ["implementer"] };
+		let state = at(base);
+		const h = session({ sessionId: ownerId, config: base, loadState: async () => state });
+		await h.start();
+		expect(await h.controller.setPlan(h.ctx, plan())).toEqual({ ok: true });
+		state = at(disabled);
+		await h.controller.onUserPrompt(h.ctx);
+		expect(h.controller.active()?.configHash).toBe(configHash(base));
+		const replan: RunPlan = planFor([{ name: "judge", kind: "review", role: "reviewer", goal: "look around" }], { reviewer: 1 });
+		expect(await h.controller.setPlan(h.ctx, replan)).toEqual({ ok: true });
+		// The successful registration retried the rebind: the new team is binding and the plan failure is gone.
+		expect(h.controller.active()?.configHash).toBe(configHash(disabled));
+		expect(h.controller.active()?.configHistory).toEqual([{ hash: configHash(base), until: expect.any(String) }]);
+		await h.controller.finish("interrupted");
+	});
+
+	test("a team fixed again and approved releases the config wait on the next prompt", async () => {
+		const base = SESSION_TEAM;
+		const disabled: StormConfig = { ...SESSION_TEAM, disabledRoles: ["implementer"] };
+		const fixed: StormConfig = { ...SESSION_TEAM, rounds: 9 };
+		let state = at(base);
+		const agents: AgentEntry[] = [];
+		const h = session({ sessionId: ownerId, config: base, agents, loadState: async () => state });
+		await h.start();
+		expect(await h.controller.setPlan(h.ctx, plan())).toEqual({ ok: true });
+		agents.push(writer({ changes: 1, lastChangeAt: T0 + 1 }));
+		state = at(disabled);
+		await h.controller.onUserPrompt(h.ctx);
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "config");
+		state = at(fixed);
+		await h.controller.onUserPrompt(h.ctx);
+		expect(h.controller.active()?.configHash).toBe(configHash(fixed));
+		expect(h.controller.active()?.configHistory).toEqual([
+			{ hash: configHash(base), until: expect.any(String) },
+		]);
+		await h.turn();
+		await until(() => h.controller.waiting() !== undefined);
+		expect(h.controller.waiting()?.cause).not.toBe("config");
+		await h.controller.finish("interrupted");
+	});
+
+	test("a decision reading the tree when the rebind lands is not applied", async () => {
+		const base = SESSION_TEAM;
+		const next: StormConfig = { ...SESSION_TEAM, rounds: 9 };
+		let state = at(base);
+		const held = Promise.withResolvers<TreeReading | undefined>();
+		let reads = 0;
+		const h = session({
+			sessionId: ownerId,
+			config: base,
+			agents: [writer()],
+			tree: () => (++reads === 2 ? held.promise : treeAt()),
+			loadState: async () => state,
+		});
+		await h.start();
+		const before = h.sent.length;
+		const turn = h.turn();
+		await until(() => reads === 2);
+		state = at(next);
+		await h.controller.onUserPrompt(h.ctx);
+		expect(h.controller.active()?.configHash).toBe(configHash(next));
+		held.resolve(treeAt());
+		await turn;
+		// The decision that read the old binding backs out: no round was sent and no wait was entered for it.
+		expect(h.sent).toHaveLength(before);
+		expect(h.controller.waiting()).toBeUndefined();
+		await h.controller.finish("interrupted");
+	});
+
+	test("an open P0 survives a rebind until a new review on the same tree closes it", async () => {
+		const base = SESSION_TEAM;
+		const next: StormConfig = { ...SESSION_TEAM, rounds: 9 };
+		let state = at(base);
+		const agents: AgentEntry[] = [];
+		let tree = treeOf("d0", "f0");
+		const h = session({ sessionId: ownerId, config: base, agents, tree: () => treeAt(tree), loadState: async () => state });
+		const runId = await h.start();
+		expect(await h.controller.setPlan(h.ctx, plan())).toEqual({ ok: true });
+		await writeFile(path.join(root, "a.txt"), "A\n");
+		tree = treeOf("d1", "f0");
+		await h.controller.refreshDirectorTree(runId);
+		const F1 = treeFingerprint(tree);
+		agents.push(writer({ changes: 1, lastChangeAt: T0 + 1 }));
+		const p0 = {
+			...agentEntry({
+				id: "Rev", name: "storm-reviewer", role: "reviewer",
+				review: { reviews: 1, passed: 1, failed: 0, findings: [1, 0, 0, 0] },
+				lastVerdict: { at: T0 + 2, correct: true, tree: F1 },
+			}),
+			reviewLog: [{ at: T0 + 2, correct: true, findings: [{ priority: 0 as const }], tree: F1 }],
+		};
+		agents.push(p0);
+		await h.turn();
+		expect(h.controller.active()?.results?.find(item => item.id === "a")).toMatchObject({ state: "reviewable" });
+
+		state = at(next);
+		await h.controller.onUserPrompt(h.ctx);
+		expect(h.controller.active()?.configHash).toBe(configHash(next));
+		// The old passing verdict is re-asked, but its finding is not: the row waits for a new review of this tree.
+		await h.turn();
+		expect(h.controller.active()?.results?.find(item => item.id === "a")).toMatchObject({ state: "reviewable" });
+		expect(h.controller.active()?.endReason).toBeUndefined();
+		agents.push(verdict(Date.now() + 1, true, F1, { id: "Rev2" }));
+		await h.turn();
+		await until(async () => (await readRun(h.sessionDir, runId))?.endReason === "verified");
+	});
+
+	test("a job receipt survives a rebind under the same definition and reopens its lane under a changed one", async () => {
+		const same: StormConfig = { ...SESSION_TEAM, rounds: 9, jobs: [{ name: "experiment", argv: ["/bin/sh", "-c", "echo OK"] }] };
+		const jobPlan: RunPlan = {
+			submittedAt: new Date(T0).toISOString(),
+			workers: {},
+			lanes: [{ name: "experiment", kind: "run", role: "quick", job: "experiment", results: [{ id: "out", kind: "answer", criterion: "record the output", contains: "OK" }] }],
+		};
+		let state = at(same);
+		const h = session({ sessionId: ownerId, config: same, loadState: async () => state });
+		const runId = await h.start();
+		expect(await h.controller.setPlan(h.ctx, jobPlan)).toEqual({ ok: true });
+		expect(await h.controller.executeJobs(h.ctx, ["experiment"], () => true)).toMatchObject({ ok: true });
+		expect(h.controller.active()?.results?.find(item => item.id === "out")).toMatchObject({ state: "accepted" });
+
+		const other: StormConfig = { ...same, rounds: 8, jobs: [{ name: "experiment", argv: ["/bin/sh", "-c", "echo OK"] }] };
+		state = at(other);
+		await h.controller.onUserPrompt(h.ctx);
+		expect(h.controller.active()?.configHash).toBe(configHash(other));
+		expect(h.controller.active()?.results?.find(item => item.id === "out")).toMatchObject({ state: "accepted" });
+
+		const changed: StormConfig = { ...same, rounds: 8, jobs: [{ name: "experiment", argv: ["/bin/sh", "-c", "echo OK2"] }] };
+		state = at(changed);
+		await h.controller.onUserPrompt(h.ctx);
+		expect(h.controller.active()?.configHash).toBe(configHash(changed));
+		await until(() => h.controller.active()?.results?.find(item => item.id === "out")?.state === "unmet");
+		expect(h.controller.active()?.results?.find(item => item.id === "out")?.reason).toContain("정형 작업");
+		expect(await readRun(h.sessionDir, runId)).toMatchObject({ status: "running" });
+		await h.controller.finish("interrupted");
+	});
+});
+
 describe("facts delivery", () => {
 	/** A read lease whose write upgrade is refused, as another session's run holding the target would refuse it. */
 	const lockedLease = (input: AcquireRunLeaseInput): AcquireRunLeaseResult => {

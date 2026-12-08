@@ -1018,6 +1018,8 @@ export interface RunWaitingState {
 	round: number;
 	/** ISO 8601 start of the open pause: present while waiting with no live work. */
 	idleSince?: string;
+	/** A `config` wait names why the current plan does not fit the newly approved team config (4.9절). */
+	reason?: string;
 }
 
 /** `<sessionDir>/state/runs/<runId>.json`: what one Storm run did and under which approval. */

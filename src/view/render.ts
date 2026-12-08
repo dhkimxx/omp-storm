@@ -28,6 +28,7 @@ import type {
 	RoleConfig,
 	RunRecord,
 	RunSpendNote,
+	RunWaitingState,
 	RunPlan,
 	ShadowInfo,
 	SpawnRecord,
@@ -566,7 +567,8 @@ function waitCauseText(cause: WaitCause, counts: ResultProgress["counts"]): stri
 }
 
 /** What releases the wait (4.5절's last column); a blocked result names its own condition when the record has one. */
-function waitReleaseText(cause: WaitCause, facts: ResultFacts): string {
+function waitReleaseText(wait: RunWaitingState, facts: ResultFacts): string {
+	const cause = wait.cause;
 	if (cause === "stalled") return "대화창에 말하면 이어집니다";
 	if (cause === "blocked") {
 		const row = facts.progress.rows.find(entry => !entry.excluded && entry.remedy === "blocked" && entry.unblock !== undefined);
@@ -576,7 +578,8 @@ function waitReleaseText(cause: WaitCause, facts: ResultFacts): string {
 	if (cause === "send-failed") return "대화창에 말하면 이어집니다. 대기 중 워커가 끝나면 라운드를 다시 보냅니다";
 	if (cause === "job-fence") return "정형 작업의 끝이 확인되면 다시 판정합니다. 확인할 수 없으면 /storm stop";
 	if (cause === "lease") return "다른 세션의 실행이 끝난 뒤 대화창에 말하면 이어집니다";
-	return "지금 계획이 새 팀 설정에서 성립하지 않습니다 · 팀 설정을 다시 고치거나 계획을 바꾸도록 말하세요. 안 되면 /storm stop 뒤 이어가기";
+	const reason = wait.reason === undefined || wait.reason.trim() === "" ? "" : `: ${wait.reason}`;
+	return `지금 계획이 새 팀 설정에서 성립하지 않습니다${reason} · 팀 설정을 다시 고치거나 계획을 바꾸도록 말하세요. 안 되면 /storm stop 뒤 이어가기`;
 }
 
 /**
@@ -598,7 +601,7 @@ function waitingLines(run: RunRecord, view: StatusView, now: number): Array<{ te
 		if (view.setAside !== undefined && view.setAside > 0) {
 			out.push({ text: `- 미뤄 둔 결과 ${Math.floor(view.setAside)}건 · 다시 시키면 이어집니다`, tone: "warning" });
 		}
-		out.push({ text: `- 풀리는 조건: ${waitReleaseText(wait.cause, facts)}`, tone: "muted" });
+		out.push({ text: `- 풀리는 조건: ${waitReleaseText(wait, facts)}`, tone: "muted" });
 		out.push({ text: "- 끝내려면: /storm stop (대화창에 말하면 이 실행에서 이어집니다)", tone: "muted" });
 	}
 	const settling = view.settling;
