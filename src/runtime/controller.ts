@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { ApprovalStore } from "../approval/store.ts";
+import { shortHash } from "../config/canonical.ts";
 import { MAX_CHECK_NAME_LENGTH } from "../config/schema.ts";
 import { docsEnabled } from "../policy/docs.ts";
 import { clearRunReads, openRunReads } from "../policy/reads.ts";
@@ -24,9 +25,11 @@ import type { ContinuedRun, RunRequestResult } from "../tool/host.ts";
 import type {
 	AgentEntry,
 	BudgetConfig,
+	CloseoutBrief,
 	CloseoutFacts,
 	DispatchRecord,
 	LiveCheck,
+	LiveRunRecord,
 	PlanLane,
 	PlanLaneResult,
 	RanModel,
@@ -41,6 +44,8 @@ import type {
 	RunResult,
 	RunSpec,
 	RunAdjustment,
+	RunWaitingState,
+	WaitCause,
 	Exec,
 	SpawnBlockCode,
 	SpawnRecord,
@@ -78,20 +83,16 @@ import { runRequiredChecks, trackUnprovenCheck, uncertainCheckBlock, type CheckR
 import { forgetTrialSpawns } from "./trials.ts";
 import { runConfiguredJob, targetJobBlock } from "./job-executor.ts";
 import {
-	CLOSEOUT_TITLE,
 	closeoutBrief,
-	type CloseoutDraft,
 	closeoutHandoff,
 	closeoutSessionId,
 	closeoutTargetName,
 	isSubstantiveRun,
-	parseCloseout,
-	rememberCloseoutReport,
-	resetCloseoutChoices,
 	stormStopNotice,
 	WORKER_STOP_LABEL,
 } from "./closeout.ts";
-import { renderCloseout } from "../view/closeout.ts";
+import { buildStormFacts, closeoutBriefing, FACTS_TYPE, factsDigest, officialLine, openingBriefing, type SeenFacts } from "./briefing.ts";
+import { buildReviewBrief, type ReviewBriefLane, type ReviewBriefRow } from "./review-brief.ts";
 import { checkpointGuidance, shouldCheckpoint } from "./checkpoint.ts";
 import {
 	captureCheckpointProof,
@@ -123,28 +124,32 @@ import { activeLedgerRun, attachPaidAccounting, endLedgerRun, getLedgerRun, type
 import { bindPaidAttemptAdapter, PAID_ATTEMPT_REFUSAL_TAG, PAID_ATTEMPT_UNKNOWN_MODEL, type PaidAttemptAdapter, type PaidAttemptBindOptions, type PaidAttemptBindResult, type PaidAttemptDelta, type PaidAttemptMetadata } from "./paid-attempt-adapter.ts";
 import type { AttemptUnplannedDelivery } from "./attempt-collector.ts";
 import { activitySettlementNotice, UNPLANNED_MAX, unplannedNotice } from "./unplanned.ts";
-import { reviewLine } from "./review.ts";
+import { reviewEvidenceOf, reviewLine, type ReviewEvidenceEntry } from "./review.ts";
 import {
 	buildRoundMessage,
-	decideRound,
+	decideTurn,
 	END_STATUS,
 	endLabel,
-	NO_DECLARED_END_REASON,
 	stopWords,
 	lastWriterChangeAt,
+	gateCounts,
 	maxRounds,
+	reviewDue,
 	reviewGate,
 	reviewProof,
+	REVIEW_ASK_MAX,
 	STATUS_LABEL,
 	treeFingerprint,
 	treeMoved,
+	ZERO_BASELINE,
 	type CoverageCheck,
 	type CoverageInput,
 	type CoverageLane,
 	type CoverageResult,
 	type Gate,
-	type RoundDecision,
-	type RoundProgress,
+	type TurnBaseline,
+	type TurnDecision,
+	type TurnWaitCause,
 } from "./rounds.ts";
 import { answerReviewAnchor, answerReviewPacket, answerReviewReceipt, answerReviewVerdict, type AnswerReviewSubject } from "./answer-review.ts";
 import { captureSharedBaseline, evaluateSettledResults, ISOLATED_CHANGE_REASON, observeExistingArtifact, resultContractIdentity, verifyAnswerReceipt, type AnswerCitation, type ApprovedCheckEvidence, type ArtifactEvidenceSource, type ResultBaseline, type ResultEvidenceItem } from "./result-evidence.ts";
@@ -166,7 +171,7 @@ import type {
 } from "./integration-controller-port.ts";
 import { buildHandoff, discardStartRecord, newRunId, pruneRuns, publishRun, readRun, REQUEST_LIMIT, resumableRun, RUN_KEEP, writeRun } from "./run.ts";
 import { captureDeclaredPaths, captureRunBaseline, ensureBaselineForLane, type RunBaselineSnapshot } from "./run-baseline.ts";
-import { carryGoal } from "./goal.ts";
+import { activeMs, carryGoal } from "./goal.ts";
 import { appendRunIndex, summarizeForIndex } from "./run-index.ts";
 import { discardStartPointer, findResumeCandidate, handoffSpec, noteResumePointer, protectedResumeRunIds, resumeSpec, trustedResume, type ResumeTarget } from "./resume.ts";
 import type { TreeReading, TreeState } from "./tree.ts";
@@ -280,12 +285,28 @@ const liveWriters = sharedMap<string, () => void>("storm.controller.liveWriters"
  */
 const phaseWatchers = sharedMap<string, () => void>("storm.controller.phaseWatchers");
 /**
+ * A waiting run's recheck after a worker's turn ends, keyed by run id. A child session's extension instance cannot
+ * reach the controller that owns the run, so the notification is a module function over this shared map.
+ */
+const workerEndWatchers = sharedMap<string, () => void>("storm.controller.workerEndWatchers");
+/**
  * View-only keys of the host dialogs this process's live run is waiting on. A key exists only while its run has a
  * phase watcher, so an event that outlives its run cannot mark the next one as waiting.
  */
 const userWaits = sharedMap<string, Set<string>>("storm.controller.userWaits");
 /** How long a stopping run keeps its scope, lease and accounting while owned work settles. */
 const DRAIN_MAX_MS = 30_000;
+/**
+ * The end reasons a gate itself decided. These confirm before the irreversible stop: owned work waits in a settlement
+ * wait, never a drain. A forced or limit end keeps the draining `finish` path (3.4절).
+ */
+const GATE_END_REASONS: Readonly<Partial<Record<RunEndReason, true>>> = {
+	verified: true,
+	"no-changes": true,
+	unreviewed: true,
+	"no-reviewer": true,
+	"no-declared-results": true,
+};
 /** What the director reads about the ledger in one request: a few lines, never a dump. */
 const NOTICE_MAX_CHARS = 900;
 /**
@@ -296,6 +317,14 @@ export const UNDELIVERED_CHANGE_REASON = "사용자가 허브에서 시작한 �
 
 /** Why a run does not open while omp's plan mode is on; the same rule as the automatic start's. */
 export const PLAN_MODE_START_REFUSAL = "omp 계획 모드가 켜져 있어 시작하지 않았습니다. 계획 모드를 끝낸 뒤 다시 하세요.";
+
+/**
+ * Whether Storm's progress messages (the handoff, rounds and adjustment nudges) take the hidden channel in a TUI
+ * (6.5절). The host spike confirmed a hidden `nextTurn` message opens a turn and the model reads its text; the visible
+ * path stays for RPC/ACP/print, for a host or fake without `sendMessage`, for a run that already fell back, and for the
+ * one message after the active tool list changed since the last prepared turn (whose system block would be missing).
+ */
+export const HIDDEN_ROUNDS = true;
 
 /**
  * The fence a lane goes back to when a prepared dispatch is dropped: the newest attempt that is still real, whether it
@@ -336,6 +365,15 @@ function unsettleDispatch(record: RunRecord, dispatch: string): void {
 export function touchRun(runId: string): void {
 	liveWriters.get(runId)?.();
 	phaseWatchers.get(runId)?.();
+}
+
+/**
+ * Tells the run that one of its workers' turns ended, so a wait can look again without a turn. A child session calls
+ * this from its own extension instance: only the watcher the owning controller registered for this exact run id hears
+ * it, and a run that has finished has none.
+ */
+export function noteWorkerEnd(runId: string): void {
+	workerEndWatchers.get(runId)?.();
 }
 
 /**
@@ -1022,8 +1060,25 @@ function configRefusalReason(text: string): string {
 	return compactResultReason(redacted);
 }
 
-/** A decision to send another round, as `decideRound` hands it over. */
-type RoundContinue = Extract<RoundDecision, { action: "continue" }>;
+/** A config rebind found the plan no longer runnable under the newly approved team (4.9절 5번). */
+const REBIND_PLAN_FAILED = "계획의 레인 가운데 새 설정에서 실행할 수 없는 것이 있습니다.";
+
+/** A decision to send another round, as `decideTurn` hands it over. */
+type RoundContinue = Extract<TurnDecision, { action: "continue" }>;
+
+/** A turn decision plus the config wait the round rules add: a plan the new team cannot run takes no round (4.9절). */
+type RunDecision = TurnDecision | { action: "wait"; cause: "config"; gate: Extract<Gate, { state: "unverified" }> };
+
+/** The one check-only look a run may take before it ends or waits: the end it stood on, or the wait cause. */
+type ChecksOnly = RunEndReason | { wait: TurnWaitCause };
+
+/** What `/storm stop` (or the hub's stop row) did; the caller picks the message from it (4.6절, 9.1절). */
+export type StopOutcome =
+	| { kind: "stopped"; runId: string }
+	| { kind: "draining"; runId: string; workers: number }
+	| { kind: "cancelled-pending"; runId: string }
+	| { kind: "cancelled-start" }
+	| { kind: "none" };
 
 /** Which round event made a tree observation: the director's turn end, or a round decision's own check. */
 type TreeObservationKind = "director-edit" | "round-check";
@@ -1083,6 +1138,17 @@ interface PaidAttemptBinding {
 type PaidAttemptBindOutcome =
 	| { readonly ok: true; readonly binding?: PaidAttemptBinding }
 	| { readonly ok: false; readonly reason: string };
+
+/** One hidden progress message: its kind, its pending watch timer and what a lost send must put back (6.5절). */
+interface HiddenDelivery {
+	kind: "handoff" | "round" | "adjust";
+	/** Armed while the sent message has not opened a turn. */
+	watch?: unknown;
+	/** Restores what the message consumed when it never opened a turn (or its turn was the user's). */
+	rollback?: () => void;
+	/** A lost round's baseline, the one its visible catch would keep instead of the decision's numbers. */
+	baseline?: TurnBaseline;
+}
 
 interface OwnRun {
 	record: RunRecord;
@@ -1168,8 +1234,6 @@ interface OwnRun {
 	jobUnproven?: { open: number; hard: boolean };
 	/** The compact evidence of the latest check report, written with every live and final record. */
 	checkEvidence?: RunCheckEvidence[];
-	/** The last valid closeout brief submitted for this run; the final record only, never a status change. */
-	closeout?: CloseoutDraft;
 	/** The context of the first stop, reused when the run finalizes after a deferred drain. */
 	finishCtx?: ExtensionContext;
 	/** A stopping run's detached recheck timer; it never blocks a shutdown or an agent_end handler. */
@@ -1177,10 +1241,6 @@ interface OwnRun {
 	/** Polls spent waiting for owned work; after the timeout the deferral is reported once. */
 	drainPolls?: number;
 	drainWarned?: boolean;
-	/** A verified run that had to wait for owned work rechecks its proof before it may keep that label. */
-	drained?: boolean;
-	/** The end a round-limit/no-progress decision would take if the one pending check-only look cannot verify. */
-	checksOnlyEnd?: RunEndReason;
 	/** The handoff turn has begun; settles before it do not count. */
 	turnStarted: boolean;
 	/** A main turn is running: between an `agent_start` and the terminal `agent_end` after it. */
@@ -1189,12 +1249,31 @@ interface OwnRun {
 	roundInFlight?: number;
 	/** A Storm round (or the initial handoff) was sent and its turn has not started yet. */
 	awaitingRound?: number;
+	/**
+	 * A Storm message went through the hidden channel and its turn is not confirmed yet (6.5절). The watch timer
+	 * fails it when no turn opens; `roundSeen` confirms it from the turn's first request and restores what it consumed
+	 * when the turn was the user's instead.
+	 */
+	delivery?: HiddenDelivery;
+	/** The active tool list the last prepared turn ran with; a different list sends one message visibly first. */
+	preparedTools?: readonly string[];
+	/** This run's remaining progress messages take the visible path after a hidden one was lost (6.5절). */
+	visibleRounds?: true;
 	/** Started inside a running turn as an automatic probe: it sends no handoff and keeps routine ends out of the transcript. */
 	auto?: boolean;
+	/**
+	 * The user turn that opened this automatic run has not been judged yet: that turn is not a Storm round, so its
+	 * quiet end cannot be the run's verdict (4.1절 4-11, 4.4절). Cleared by the first decision.
+	 */
+	openingTurn?: true;
 	/** Opened by R9's plan-less automatic door (`startPlanless`), not the manual branch that also has no plan. */
 	planless?: boolean;
 	/** Why the run is over, decided while a turn was still running: that turn's end finishes it, its last message counted. */
 	ending?: RunEndReason;
+	/** A gate's end owned work still delays: the run stays open and the end is judged again once nothing is left (3.4절). */
+	settleEnd?: true;
+	/** When that settlement wait began: view-only, `/storm status` reports it past 30 seconds (3.4절 8번). */
+	settleSince?: number;
 	/** Most rounds the run may take, fixed at start: a team edited mid-run must not move the goal posts. Absent: no cap. */
 	maxRounds?: number;
 	/** The user's wall-time limit in minutes, when the request stated one. */
@@ -1207,10 +1286,55 @@ interface OwnRun {
 	runBaseline?: RunBaselineSnapshot;
 	/** The one declaration-time capture in flight: attempts and further plans wait on it before reading `runBaseline`. */
 	baselineCapture?: Promise<void>;
-	/** The team's activity when Storm sent its last round message: what the next round is expected to move. */
-	progress?: RoundProgress;
-	/** Rounds in a row that moved nothing, as of the last round sent; memory only, a resumed run starts at 0. */
-	stalled?: number;
+	/** The team's activity when Storm last fixed the baseline a turn is judged from. */
+	progress?: TurnBaseline;
+	/** The numbers the last turn decision saw; a round or a wait is confirmed from these. */
+	lastSeen?: TurnBaseline;
+	/** The gate the last turn decision read; memory only, never a record field. */
+	lastGate?: Gate;
+	/** This review round's tree review task, until it is handed to a reviewer call; `handed` is that call's id. */
+	reviewTask?: { text: string; handed?: string };
+	/** Review rounds in a row sent without a new verdict: the ask cap counts these (4.3절 (다)). */
+	reviewAsks?: number;
+	/** Verdicts given before this moment no longer prove a review: a config rebind re-asks for a passing one (4.9절). */
+	reviewFloor?: number;
+	/** The approved config the run is bound to no longer fits its plan; decisions wait with `config` (4.9절). */
+	rebindFailed?: { hash: string; reason: string };
+	/** Bumped by every rebind; a decision that started before it backs out after its awaits (`#live`). */
+	rebindEpoch?: number;
+	/** Rows a rebind demoted to `reviewable`: the same prompt must not set them aside (4.9절). */
+	rebindDemoted?: Set<string>;
+	/** The review-ask cap put the run in this wait; the facts digest tells that wait apart (4.3절 (다)). */
+	reviewCapped?: true;
+	/** The digest of the official facts the director's last request carried (5.2절). Memory only. */
+	briefed?: string;
+	/** The wait decided to owe a facts turn; the look sends it through the hold gate (5.4절). */
+	factsDue?: true;
+	/** A facts block sent but not yet seen in a request; its digest and seq are matched when it is seen. */
+	factsOut?: SeenFacts;
+	/** The last facts block sequence this run sent; a later block supersedes an earlier one. */
+	factsSeq?: number;
+	/** The wait was left: this turn's request decides whether a facts block is already stale (5.3절 (2)). */
+	attachCheck?: true;
+	/** The attachment this turn chose: every request of the turn sees the same text, cleared at its end. */
+	attach?: string;
+	/** Open rows the user came back from a wait without touching: rounds do not restart them (4.11절). Memory only. */
+	setAside?: Set<string>;
+	/** The wait the run is in for the user; `record.waiting` is its persisted copy. */
+	waiting?: RunWaitingState;
+	/**
+	 * View-only: rows (or 1 for a run with none) the stalled wait still needs a review for. The wait's gate decides it;
+	 * never written to the record (`StatusView.reviewNeeded`).
+	 */
+	reviewNeed?: number | undefined;
+	/** Director-path edit commits in this run: the baseline counter `noteDirectorEdit` raises. */
+	edits: number;
+	/** The user adjusted the run (exclude, retry) since the baseline was fixed. */
+	adjusted?: boolean;
+	/** The pending check-only look: an end reason, or the wait cause to enter if the check does not change it. */
+	checksOnly?: ChecksOnly;
+	/** A required check could not take its write claim: the wait this decision enters instead of recording a skip. */
+	checkWait?: WaitCause;
 	/** The pending look timer: the round delay, or the wait while the session is held. */
 	hold?: unknown;
 	/** The last `agent_end` paused the run on async work: a terminal end without a new turn means the user stopped that wait. */
@@ -1244,8 +1368,6 @@ interface OwnRun {
 	treeObserved?: string[];
 	/** Results whose replacement worker was already told about once; a later spawn does not repeat the notice. */
 	replacementNoticed: Set<string>;
-	/** The final record is being built; no new settlement, capture update or selection may mutate the run. */
-	finalizing?: true;
 }
 
 type Refusal = Extract<RunRequestResult, { ok: false }>;
@@ -1268,7 +1390,22 @@ const REAL_TIMERS: RunTimers = {
 };
 
 export interface RunControllerDeps {
-	pi: Pick<ExtensionAPI, "sendUserMessage">;
+	pi: Pick<ExtensionAPI, "sendUserMessage"> & {
+		/** Optional: with it a facts turn opens hidden; without it facts ride an attach and rounds stay visible (WP10). */
+		sendMessage?: ExtensionAPI["sendMessage"];
+		/**
+		 * The active tool list the host has right now. A hidden turn reuses the previous turn's system prompt, so a
+		 * list that changed since the last prepared turn sends one message visibly, letting preparation run again (6.5절).
+		 */
+		getActiveTools?: () => readonly string[] | undefined;
+	};
+	/** A test's switch for the hidden channel; the product's `HIDDEN_ROUNDS` when absent. */
+	hiddenRounds?: boolean;
+	/**
+	 * The decision-ask contract appended to a manual run's hidden handoff (DECISION_INSTRUCTION's text), so the
+	 * director keeps its rules even when no prepared turn carried them (6.5절).
+	 */
+	handoffContract?: () => string;
 	ui(ctx: ExtensionContext): UiPort;
 	loadState(ctx: ExtensionContext): Promise<ProjectState>;
 	now(): number;
@@ -1322,6 +1459,11 @@ export interface RunControllerDeps {
 	 * every existing attempt/evaluation path then keeps its 0.29.0 behavior. The run's captured session owns the ports.
 	 */
 	integration?(sessionDir: string): IntegrationPorts | undefined;
+	/**
+	 * The calls an interrupt wait revoked (Esc): the extension releases each call's capacity slot and the spawn
+	 * handles it placed. Present in the product's wiring; absent in tests that build the deps directly.
+	 */
+	onRevoked?(runId: string, revoked: { callIds: string[]; handles: string[] }): void;
 }
 
 /** The three external seams C consumes; A/B/E own their implementations. */
@@ -1363,6 +1505,12 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	#recentIntegration: { sessionDir: string; runId: string; state: IntegrationRunState; rows?: readonly RunResult[] } | undefined;
 	/** The last exact projection C computed for the live run; views never read the journal themselves. */
 	#lastProjection: { runId: string; projection: CandidateProjection } | undefined;
+	/** The projection of the last run this session finished: the status line's past-tense brief (5.3절). */
+	#settled: { sessionId: string; brief: CloseoutBrief } | undefined;
+	/** A closed run's facts block, kept until it is sent or the user's turn carries it (5.4절). */
+	#closingFacts: { sessionId: string; ctx: ExtensionContext; content: string; attached?: true } | undefined;
+	/** The closing facts timer: it belongs to the controller, not to the run that ended. */
+	#closingTimer: unknown;
 
 	constructor(private readonly deps: RunControllerDeps) {
 		this.#timings = deps.timings ?? DEFAULT_TIMINGS;
@@ -1405,7 +1553,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 
 	/** Why no run can be queued or started now: one run per session, running, queued or starting. */
 	refusal(): string | undefined {
-		if (this.#own) return `이미 Storm 실행(${this.#own.record.runId})이 진행 중입니다.`;
+		if (this.#own) {
+			return `이미 Storm 실행(${this.#own.record.runId})이 열려 있습니다. 대화창에 말하면 그 실행에서 이어집니다. 새 실행으로 하려면 /storm stop 으로 끝낸 뒤 다시 요청하세요.`;
+		}
 		if (this.#pending) return `이미 예약된 Storm 실행(${this.#pending.runId})이 있습니다.`;
 		if (this.#starting) return "이미 Storm 실행을 시작하는 중입니다.";
 		return undefined;
@@ -1438,14 +1588,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			: { results: own.record.results ?? [], unplanned: own.record.unplanned ?? [] };
 	}
 
-	/** This session's run with live spend from the ledger. */
-	active(): RunRecord | undefined {
+	/** This session's run with live spend from the ledger, and the round in flight for the status line. */
+	active(): LiveRunRecord | undefined {
 		const own = this.#own;
 		if (!own) return undefined;
 		if (own.paid !== undefined) this.#ingestPaid(own);
 		const live = getLedgerRun(own.record.runId);
 		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
-		const record: RunRecord = {
+		const record: LiveRunRecord = {
 			...own.record,
 			costUsd: live?.costUsd ?? own.record.costUsd,
 			costByModel: { ...(live?.costByModel ?? own.record.costByModel) },
@@ -1455,6 +1605,18 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const spend = spendNote(live);
 		if (spend !== undefined) record.spend = spend;
 		if (own.checkEvidence?.length) record.checks = own.checkEvidence;
+		// The round Storm has sent and whose turn is still the run's: view-only, never a field of the record on disk.
+		if (own.roundInFlight !== undefined) record.runRound = (own.record.turns ?? 0) + 1;
+		// Rows the user returned from a wait without touching: view-only, the wait's own line names them (6.1절).
+		if (own.setAside !== undefined && own.setAside.size > 0) record.setAside = own.setAside.size;
+		// A stalled wait that still owes a review says how many rows wait on it, even when every row is accepted (4.3절 (다)).
+		if (own.reviewNeed !== undefined) record.reviewNeeded = own.reviewNeed;
+		// A settlement wait past the drain's own patience says what still keeps the gate's end from being final (3.4절 8번).
+		if (own.settleEnd === true) {
+			const now = this.deps.now();
+			const since = own.settleSince ?? now;
+			if (now - since >= DRAIN_MAX_MS) record.settling = { workers: this.#settlingWorkers(own), since: iso(since) };
+		}
 		return record;
 	}
 
@@ -1873,6 +2035,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				startableTold: new Set(),
 				writersTold: new Set(),
 				restoredLanes: new Set(),
+				edits: 0,
 				settling: new Set(),
 				abort: new AbortController(),
 				checks: new Map(),
@@ -1880,7 +2043,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				// waiting for a handoff turn that will never begin.
 				turnStarted: auto,
 				inTurn: auto,
-				...(auto ? { auto, roundInFlight: 1 } : {}),
+				...(auto ? { auto, roundInFlight: 1, openingTurn: true as const } : {}),
 				...(mode.kind === "planless" ? { planless: true } : {}),
 				...(roundLimit === undefined ? {} : { maxRounds: roundLimit }),
 				awaitingAsync: false,
@@ -1948,6 +2111,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			}
 			// Seed the record while no live writer can observe it or schedule a flush.
 			this.#syncResults(own);
+			// The first turn is judged from what the team had done when the run started. A restored `accepted` row must
+			// not look like first-turn progress, and a wait entered before any judgement still has a baseline to confirm.
+			own.progress = own.lastSeen = { ...ZERO_BASELINE, ledger: this.#ledgerMark(own) };
 			let written = false;
 			let pointed = false;
 			const assertLive = (): void => {
@@ -1979,9 +2145,16 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			own.lease = lease;
 			lease = undefined;
 			if (mode.authorize !== undefined) own.provisional = true;
+			// A new run ends the previous one's past-tense line and any facts block it had not sent yet (5.4절).
+			this.#settled = undefined;
+			this.#disarmClosing();
+			this.#closingFacts = undefined;
+			// The director knows the state it inherited from the handoff or the resume answer: the start digest is its baseline.
+			own.briefed = this.#factsDigest(own);
 			this.#own = own;
 			userWaits.delete(runId);
 			phaseWatchers.set(runId, () => this.#emitPhase(own));
+			workerEndWatchers.set(runId, () => this.#recheckWaiting(own, own.ctx));
 			try {
 				startLedgerRun({
 					runId,
@@ -2014,17 +2187,31 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				await this.#stop(own, "start-failed", ctx).catch(() => undefined);
 				return refuse(`실행을 기록하지 못해 시작하지 않았습니다: ${errorText(error)}`);
 			}
-			liveWriters.set(runId, () => this.#scheduleFlush(own));
+			liveWriters.set(runId, () => {
+				// `touchRun` is the cheap notification a worker's start or end arrives through: a wait's pause follows it.
+				this.#syncPause(own);
+				this.#scheduleFlush(own);
+			});
 			own.shownPhase = this.#phaseOf(own);
 			this.#liveStatus(own.ctx, this.active());
 			if (handoff !== undefined) {
-				ui.notify(`Storm 실행을 시작합니다(${runId}).`);
 				own.awaitingRound = 1;
-				this.deps.pi.sendUserMessage(handoff).catch((error: unknown) => {
-					delete own.awaitingRound;
-					ui.notify(`실행 계약을 보내지 못했습니다: ${errorText(error)}`, "error");
-					this.#stopSoon(own, "start-failed", ctx);
-				});
+				// A manual run may open with no prepared turn to carry the decision contract: the hidden text carries it.
+				const canHide = this.#canHide(own, ctx);
+				const contract = canHide && mode.kind === "manual" ? this.deps.handoffContract?.() : undefined;
+				const hidden = contract === undefined || contract === "" ? handoff : `${handoff}\n\n${contract}`;
+				const restore = (): void => {
+					if (own.awaitingRound === 1) delete own.awaitingRound;
+				};
+				if (canHide && this.#deliver(own, ctx, "handoff", hidden)) {
+					this.#watchDelivery(own, ctx, "handoff", restore);
+				} else {
+					this.deps.pi.sendUserMessage(handoff).catch((error: unknown) => {
+						restore();
+						ui.notify(`실행 계약을 보내지 못했습니다: ${errorText(error)}`, "error");
+						this.#stopSoon(own, "start-failed", ctx);
+					});
+				}
 			}
 			if (continuing !== undefined && continued !== undefined) {
 				if (handoffContinuation) {
@@ -2101,10 +2288,32 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 
 	onAgentStart(): void {
 		const own = this.#own;
+		// A turn that opens first supersedes a closing facts timer, even after the run closed: its request carries the block.
+		if (this.#closingFacts !== undefined) {
+			this.#disarmClosing();
+			this.#closingFacts.attached = true;
+		}
 		if (!own) return;
 		this.#disarm(own);
+		this.#exitWaiting(own);
+		// A pending facts turn gives way to the user's own turn; the request attachment covers what it would have said.
+		delete own.factsDue;
+		// The attachment belongs to the turn that chose it: this one decides anew.
+		delete own.attach;
+		// A new turn owns the run before the gate's end was final: that end is judged again when this turn settles (3.4절 6번).
+		delete own.settleEnd;
+		delete own.settleSince;
 		own.awaitingAsync = false;
-		delete own.checksOnlyEnd;
+		delete own.checksOnly;
+		// A hidden send's watch ends at the turn it opens; its first request decides whether the turn carried the text.
+		if (own.delivery !== undefined) this.#disarmDelivery(own);
+		// Only a prepared turn carries the Storm system block: a hidden turn reuses the previous turn's prompt, so the
+		// list to compare a later hidden send against is the one the last prepared turn ran with (6.5절).
+		else if (own.factsOut === undefined) {
+			const prepared = this.deps.pi.getActiveTools?.();
+			if (prepared === undefined) delete own.preparedTools;
+			else own.preparedTools = prepared;
+		}
 		if (own.awaitingRound !== undefined) {
 			own.roundInFlight = own.awaitingRound;
 			delete own.awaitingRound;
@@ -2115,6 +2324,33 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		own.turnStarted = true;
 		own.inTurn = true;
 		this.#emitPhase(own);
+	}
+
+	/**
+	 * The context hook's answer for the first request of a turn that opened while a hidden round was pending (6.5절):
+	 * `found` confirms the request carried this run's message and the round stands. Otherwise the turn is the user's,
+	 * not the round: its round mark is dropped so it is not counted, and what the send consumed goes back.
+	 */
+	roundSeen(found: boolean): void {
+		const own = this.#own;
+		const delivery = own?.delivery;
+		if (own === undefined || delivery === undefined) return;
+		if (found) {
+			this.#clearDelivery(own);
+			return;
+		}
+		// An adjustment nudge is not a round: its turn is confirmed by starting and no round mark is at stake.
+		if (delivery.kind === "adjust") return;
+		this.#clearDelivery(own);
+		own.visibleRounds = true;
+		delete own.awaitingRound;
+		// The user's own turn must not become the round this message was meant to open.
+		delete own.roundInFlight;
+		delivery.rollback?.();
+		if (delivery.kind === "handoff") {
+			this.deps.ui(own.ctx).notify("실행 계약을 보내지 못했습니다: 보낸 메시지가 턴에 실리지 않았습니다.", "error");
+			this.#stopSoon(own, "start-failed", own.ctx);
+		}
 	}
 
 	/** True while this session runs Storm: the main session directs and does not change files itself. */
@@ -2394,7 +2630,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (own === undefined || own.record.runId !== input.runId) {
 			return { ok: false, reason: "이 실행은 더 이상 진행 중이 아닙니다." };
 		}
-		if (own.ending !== undefined || own.abort.signal.aborted || own.finalizing === true) {
+		if (own.ending !== undefined || own.abort.signal.aborted) {
 			return { ok: false, reason: "실행이 끝나는 중이라 새 작업의 기준선을 만들지 않았습니다." };
 		}
 		// No write-capable attempt starts under a read claim: a plan that can change the target is upgraded before its
@@ -2555,6 +2791,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			attemptSnapshot: capture.baseline,
 			...(retryTaken === undefined ? {} : { retryTaken }),
 		});
+		// The user's message reached this row's lane: the set-aside hold is over (4.11절).
+		this.#releaseSetAside(own, ...results.map(result => result.id));
 		this.#scheduleFlush(own);
 		return { ok: true };
 	}
@@ -2567,7 +2805,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 */
 	async discardAttempt(input: { runId: string; dispatch: string }): Promise<void> {
 		const own = this.#own;
-		if (own === undefined || own.record.runId !== input.runId || own.finalizing === true) return;
+		if (own === undefined || own.record.runId !== input.runId) return;
 		this.#dropAttempt(own, input.dispatch);
 	}
 
@@ -2638,7 +2876,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const previous = own.treeRefresh;
 		const run = (async (): Promise<string[]> => {
 			if (previous !== undefined) await previous.catch(() => []);
-			if (this.#own !== own || own.finalizing === true) return [];
+			if (this.#own !== own) return [];
 			return this.#refreshTreeResults(own, kind);
 		})();
 		const tracked = run.finally(() => {
@@ -2664,14 +2902,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 */
 	async closeUndeliveredAttempt(input: { runId: string; dispatch: string }): Promise<void> {
 		const own = this.#own;
-		if (own === undefined || own.record.runId !== input.runId || own.finalizing === true) return;
+		if (own === undefined || own.record.runId !== input.runId) return;
 		const prepared = own.attempts.get(input.dispatch);
 		if (prepared === undefined) return;
 		// Each named result has its own fence: a newer attempt that named only a sibling does not supersede this turn.
 		const supersededAtEntry = prepared.results.every(result => prepared.epoch < (own.resultEpoch.get(result.id) ?? 0));
 		const unchanged = supersededAtEntry || (await this.#writePlaceUnchanged(own, prepared));
 		// The read awaited: a delivery may have settled the dispatch, or the run may have ended, meanwhile.
-		if (this.#own !== own || own.finalizing === true || own.attempts.get(input.dispatch) !== prepared) return;
+		if (this.#own !== own || own.attempts.get(input.dispatch) !== prepared) return;
 		if (unchanged || prepared.results.every(result => prepared.epoch < (own.resultEpoch.get(result.id) ?? 0))) {
 			this.#dropAttempt(own, input.dispatch);
 			this.#wakeSettlementWaiters();
@@ -2726,7 +2964,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 */
 	async settleAttempt(input: AttemptSettlement): Promise<void> {
 		const own = this.#own;
-		if (own === undefined || own.record.runId !== input.runId || own.finalizing === true) return;
+		if (own === undefined || own.record.runId !== input.runId) return;
 		const prepared = own.attempts.get(input.dispatch);
 		if (prepared === undefined) return;
 		own.attempts.delete(input.dispatch);
@@ -2826,6 +3064,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#scheduleFlush(own);
 		} finally {
 			own.settling.delete(prepared.lane);
+			this.#recheckWaiting(own, own.ctx);
 			// Queued before the settlement is reported done, so whoever awaited it (a `wait` result, a pushed delivery)
 			// finds the notice when it comes to deliver it. Never lets a failed read hide or break the settlement.
 			if (decided) await this.#noteLedgerChange(own, prepared, input.dispatch).catch(() => undefined);
@@ -3081,6 +3320,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const own = this.#own;
 		if (own === undefined || (runId !== undefined && own.record.runId !== runId)) return;
 		own.directorEdit = true;
+		own.edits += 1;
 	}
 
 	/** Whether the director committed one of its own path edits in this run; the review gate's input (R10). */
@@ -3535,7 +3775,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 * follow-up (per-task context, never a system prompt), is Storm's input rather than a verdict, and proves nothing:
 	 * only the reviewer's final yield entry for a receipt, re-checked against the cited bytes, settles that answer.
 	 */
-	takeAnswerReviewBatch(): string | undefined {
+	#takeAnswerReviewBatch(): string | undefined {
 		const own = this.#own;
 		if (own === undefined) return undefined;
 		const batch = answerBatches(this.#pendingAnswerPackets(own))[0];
@@ -3543,6 +3783,170 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const handed = (own.answerHandout ??= new Set<string>());
 		for (const packet of batch) handed.add(packet.receipt);
 		return [ANSWER_BATCH_HEAD, ...batch.map(packet => packet.packet)].join("\n\n");
+	}
+
+	/**
+	 * What an approved reviewer's `task` or follow-up carries: this review round's tree review task (once per round,
+	 * bound to `callId` so a failed call returns it) and then the next answer review batch not yet handed out. A round
+	 * that left no tree task hands only the batch. Nothing here is a verdict.
+	 */
+	takeReviewAttachment(callId: string): string | undefined {
+		const own = this.#own;
+		if (own === undefined) return undefined;
+		const task = own.reviewTask;
+		let brief: string | undefined;
+		if (task !== undefined && task.handed === undefined) {
+			task.handed = callId;
+			brief = task.text;
+		}
+		const batch = this.#takeAnswerReviewBatch();
+		if (brief === undefined) return batch;
+		return batch === undefined ? brief : `${brief}\n\n${batch}`;
+	}
+
+	/** A call that carried the review task never started: the same round's next reviewer call carries it again. */
+	reviewAttachmentFailed(callId: string): void {
+		const task = this.#own?.reviewTask;
+		if (task === undefined || task.handed !== callId) return;
+		delete task.handed;
+	}
+
+	/**
+	 * The turn's first ordinary prompt, while this session's run is open (4.11절 2번). A team the user approved again
+	 * applies to this open run first (4.9절); then a prompt that returns from a wait absorbs the wait's own late numbers
+	 * into the baseline, so only what this turn does counts as progress, and sets the open rows aside: the user asked
+	 * about something else, and Storm does not restart that work on its own.
+	 */
+	async onUserPrompt(ctx: ExtensionContext): Promise<void> {
+		const own = this.#own;
+		if (own === undefined || own.ending !== undefined) return;
+		await this.#rebindIfNeeded(own, ctx);
+		if (this.#own !== own || own.ending !== undefined) return;
+		const since = own.progress;
+		if (since === undefined || since.from !== "wait") return;
+		const agents = this.#reviewEvidence(own, this.deps.agents?.(own.record.runId, own.sessionDir) ?? []);
+		const counts = gateCounts(agents, own.config);
+		const next: TurnBaseline = {
+			...since,
+			changes: counts.changes,
+			reviews: counts.reviews,
+			requests: counts.requests,
+			edits: own.edits,
+			ledger: this.#ledgerMark(own, agents),
+		};
+		// The witness is the next decision's to name; keeping it would compare two different requirements' evidence.
+		delete next.result;
+		own.progress = next;
+		// A row the rebind just sent back to review is not work this user set aside: the next decision must ask for it.
+		const open = (own.record.results ?? [])
+			.filter(row => row.scope !== "excluded-by-user" && row.state !== "accepted" && !(own.rebindDemoted?.has(row.id) ?? false))
+			.map(row => row.id);
+		if (open.length > 0) own.setAside = new Set(open);
+		else delete own.setAside;
+		this.#scheduleFlush(own);
+		this.#liveStatus(own.ctx, this.active());
+	}
+
+	/**
+	 * Re-binds the run to the team config the user approved again, when 4.9절's five conditions hold. The caller's turn
+	 * continues under the new binding; nothing is sent from here.
+	 */
+	async #rebindIfNeeded(own: OwnRun, ctx: ExtensionContext): Promise<boolean> {
+		if (this.#own !== own || own.ending !== undefined) return false;
+		const state = await this.deps.loadState(ctx).catch(() => undefined);
+		if (state === undefined || this.#own !== own || own.ending !== undefined) return false;
+		// 1. The same session's target: another team's approval never authorizes this work tree.
+		if (state.sessionDir !== own.sessionDir || state.repo.repoId !== own.repoId || state.repo.root !== own.root) return false;
+		// 2. Valid and approved now. An unapproved edit is a spawn refusal, not a rebind.
+		const gate = teamGate(state);
+		if (!gate.ok || !isApproved(state)) return false;
+		// 3. Only a different approved config rebinds. The same hash again releases a marked plan failure.
+		if (gate.hash === own.record.configHash) {
+			if (own.rebindFailed !== undefined) {
+				delete own.rebindFailed;
+				this.#scheduleFlush(own);
+				this.#liveStatus(own.ctx, this.active());
+			}
+			return false;
+		}
+		// 4. Workers started under the old config finish first; their results stay pinned to that binding.
+		if (this.#hasLiveWork(own)) return false;
+		// 5. The plan still has to stand under the new config. A run without a plan has nothing to fit.
+		const plan = own.record.plan === undefined ? undefined : normalizeCheckpointPlan(gate.config, own.record.plan);
+		if (own.record.plan !== undefined && plan === undefined) {
+			own.rebindFailed = { hash: gate.hash, reason: REBIND_PLAN_FAILED };
+			this.#scheduleFlush(own);
+			this.#liveStatus(own.ctx, this.active());
+			return false;
+		}
+		delete own.rebindFailed;
+		await this.#rebind(own, gate.config, gate.hash, plan);
+		return true;
+	}
+
+	/**
+	 * Applies the newly approved config to this run (4.9절). Everything the config itself states changes in one
+	 * synchronous span, with the rebind epoch moving so a decision already reading the tree backs out after its await;
+	 * the plan and the rows are re-read after that, and a stop or another plan meanwhile ends the rebind.
+	 */
+	async #rebind(own: OwnRun, config: StormConfig, hash: string, plan: RunPlan | undefined): Promise<void> {
+		if (this.#own !== own || own.ending !== undefined) return;
+		this.#disarm(own);
+		own.rebindEpoch = (own.rebindEpoch ?? 0) + 1;
+		const now = this.deps.now();
+		(own.record.configHistory ??= []).push({ hash: own.record.configHash, until: iso(now) });
+		own.record.configHash = hash;
+		own.config = config;
+		// The old team's checks and passing verdicts prove nothing under the new one.
+		own.checks.clear();
+		delete own.checkEvidence;
+		own.reviewFloor = now;
+		own.reviewAsks = 0;
+		const demoted = new Set<string>();
+		for (const row of own.record.results ?? []) {
+			// The submission stays where it is; only its verdict is re-asked (4.9절).
+			if (row.state !== "accepted" || row.origin !== "review") continue;
+			row.state = "reviewable";
+			row.origin = row.observedAfter?.kind === "director-edit" || row.observedAfter?.kind === "round-check" ? "tree" : "attempt";
+			row.reason = compactResultReason("팀 설정이 바뀌어 리뷰를 다시 받아야 합니다.");
+			delete row.reviewTree;
+			delete row.remedy;
+			delete row.retryRoute;
+			delete row.unblock;
+			demoted.add(row.id);
+		}
+		own.rebindDemoted = demoted;
+		own.notices.push(
+			`[storm] 팀 설정이 다시 승인되어 이 실행이 새 설정(${shortHash(hash)})을 따릅니다. 이전 설정의 리뷰 통과와 검사 보고는 근거로 쓰지 않습니다. 현재 트리의 리뷰를 다시 받으세요.`,
+		);
+		delete own.rebindFailed;
+		this.#scheduleFlush(own);
+		this.#liveStatus(own.ctx, this.active());
+		// A plan the new config can run replaces the old one through the same path a submission takes.
+		const revision = own.planRevision;
+		if (plan !== undefined) {
+			const applied = await this.#adoptPlan(own, plan, own.record.plan, ledgerInputSatisfaction(own.record.results, () => false), own.ctx);
+			if (!applied || this.#own !== own || own.ending !== undefined || own.planRevision !== revision + 1) return;
+		}
+		// Every remaining accepted row is re-read against the current evidence; a job receipt under a changed
+		// definition reopens its row here (4.9절).
+		await this.#revokeUnlocatedAccepted(own);
+		if (this.#own !== own) return;
+		this.#scheduleFlush(own);
+		this.#liveStatus(own.ctx, this.active());
+	}
+
+	/**
+	 * The rows a user action touched now released the set-aside hold: one touched row means the user's message was
+	 * about the run's old work, so the ordinary rounds address every open row again (4.11절). An exclusion removes just
+	 * its own row instead.
+	 */
+	#releaseSetAside(own: OwnRun, ...ids: (string | undefined)[]): void {
+		const aside = own.setAside;
+		if (aside === undefined || aside.size === 0) return;
+		if (!ids.some(id => id !== undefined && aside.has(id))) return;
+		delete own.setAside;
+		this.#scheduleFlush(own);
 	}
 
 	/** Why an answer row's recorded anchor no longer holds now, or undefined when its cited bytes still match. */
@@ -4030,6 +4434,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			delete row.remedy;
 			delete row.retryRoute;
 			delete row.unblock;
+			this.#releaseSetAside(own, row.id);
 			changed = true;
 		}
 		if (changed) {
@@ -4195,10 +4600,10 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 */
 	async #refreshTreeResults(own: OwnRun, kind: TreeObservationKind): Promise<string[]> {
 		const snapshot = own.runBaseline;
-		if (snapshot === undefined || own.ending !== undefined || own.abort.signal.aborted || own.finalizing === true) return [];
+		if (snapshot === undefined || own.ending !== undefined || own.abort.signal.aborted) return [];
 		if (own.baselineCapture !== undefined) {
 			await own.baselineCapture;
-			if (this.#own !== own || own.ending !== undefined || own.abort.signal.aborted || own.finalizing === true) return [];
+			if (this.#own !== own || own.ending !== undefined || own.abort.signal.aborted) return [];
 		}
 		const plan = own.record.plan;
 		const rows = own.record.results;
@@ -4385,6 +4790,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			row.state = next.state;
 			row.origin = "tree";
 			row.attemptId = attemptId;
+			// The tree observation changed a row the user's message set aside: the hold is over (4.11절).
+			this.#releaseSetAside(own, row.id);
 			row.identity = item.identity;
 			row.observedAfter = { kind };
 			delete row.reviewTree;
@@ -4512,6 +4919,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				delete row.retryRoute;
 				delete row.unblock;
 				delete row.reviewTree;
+				this.#releaseSetAside(own, row.id);
 				changed = true;
 			}
 			if (treeNow === undefined) continue;
@@ -4529,6 +4937,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 					delete row.remedy;
 					delete row.retryRoute;
 					delete row.unblock;
+					this.#releaseSetAside(own, row.id);
 					changed = true;
 				}
 			} else if (proof.state === "incorrect" && proof.tree === treeNow && row.state === "reviewable") {
@@ -4537,8 +4946,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				row.reviewTree = treeNow;
 				row.reason = compactResultReason("독립 리뷰가 이 결과를 incorrect로 판정했습니다.");
 				delete row.remedy;
-			delete row.retryRoute;
+				delete row.retryRoute;
 				delete row.unblock;
+				this.#releaseSetAside(own, row.id);
 				changed = true;
 			}
 		}
@@ -4597,6 +5007,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				row.state = "unmet";
 				row.reason = compactResultReason(adopted === undefined ? "독립 리뷰가 이 답변을 incorrect로 판정했습니다." : "독립 리뷰가 이 보존 산출물을 incorrect로 판정했습니다.");
 			}
+			this.#releaseSetAside(own, row.id);
 			changed = true;
 		}
 		if (!changed) return false;
@@ -4912,6 +5323,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 						},
 					});
 					const { name, status, exitCode, startedAt, finishedAt, detail, fence, unrunCause } = receipt;
+					// The job the row waits for ran: the set-aside hold is over (4.11절).
+					this.#releaseSetAside(own, ...(lane.results ?? []).map(result => result.id));
 					const inconclusive = fence?.cause === "process-unproven";
 					const ambiguous = fence !== undefined || unrunCause === "owner-dead" || unrunCause === "owner-unknown" || unrunCause === "record-invalid";
 					if (inconclusive) {
@@ -4928,6 +5341,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 								delete own.jobUnproven;
 								own.lanes.releaseHolder("fence", holderKey);
 								this.#scheduleFlush(own);
+								// The fence no longer holds the run: a wait for it looks again.
+								this.#recheckWaiting(own, own.ctx);
 							});
 						}
 					}
@@ -4975,6 +5390,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			return { ok: true, text: lines.join("\n") || "정형 작업을 시작하기 전에 실행이 중단되었습니다." };
 		} finally {
 			delete own.jobBatch;
+			// The batch is no longer live work: a wait that was polling for it looks now.
+			this.#recheckWaiting(own, own.ctx);
 			// A fence stays for the run (the processes' end was not proven); otherwise the batch's end proved every group empty.
 			if (own.jobFence !== undefined) own.lanes.fenceHolder("job", holderKey);
 			else own.lanes.releaseHolder("job", holderKey);
@@ -5041,10 +5458,27 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			[...(readiness?.values() ?? [])].flatMap(lane => lane.results.filter(result => result.integrated).map(result => result.id)),
 		);
 		const satisfied = ledgerInputSatisfaction(own.record.results, id => integrated.has(id));
-		// A stopping run blocks new spawns; its plan is no longer authority for them.
-		if (!setLedgerPlan(own.record.runId, plan)) {
-			return { ok: false, reason: "실행이 끝나는 중이라 계획을 적용하지 않았습니다." };
-		}
+		const adopted = await this.#adoptPlan(own, plan, previousPlan, satisfied, ctx);
+		if (!adopted) return { ok: false, reason: "실행이 끝나는 중이라 계획을 적용하지 않았습니다." };
+		// A plan that now fits a newly approved config releases the `config` wait the old one held: every condition is
+		// read again right after a successful registration (4.9절).
+		if (this.#own === own && await this.#rebindIfNeeded(own, ctx) && own.waiting !== undefined) this.#recheckWaiting(own, ctx);
+		return { ok: true };
+	}
+
+	/**
+	 * Applies an already validated plan to the run: the spawn ledger sees it before anything else, rows follow it,
+	 * newly declared paths are fixed in the baseline, and a retry its route no longer matches is dropped. False when the
+	 * run is stopping and the plan is no longer authority (4.9절 reuses this path after a rebind).
+	 */
+	async #adoptPlan(
+		own: OwnRun,
+		plan: RunPlan,
+		previousPlan: RunPlan | undefined,
+		satisfied: InputSatisfaction,
+		ctx: ExtensionContext,
+	): Promise<boolean> {
+		if (!setLedgerPlan(own.record.runId, plan)) return false;
 		own.record.plan = plan;
 		own.planRevision += 1;
 		// Required results are obligations, not plan text: adding a lane seeds pending rows, and a removed lane keeps
@@ -5075,7 +5509,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// A pending retry is valid only against the contract, route and inputs it was granted for.
 		this.#revalidateRetry(own, ctx);
 		this.#scheduleFlush(own);
-		return { ok: true };
+		return true;
 	}
 
 	/**
@@ -5221,9 +5655,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		own.planRevision += 1;
 		row.scope = "excluded-by-user";
 		row.reason = EXCLUDED_RESULT_REASON;
-		// A user intervention is a new external fact for the round witness: clear only the progress baseline, never a
-		// round counter, role, budget or approval. It does not reset the run or authorize any new scope.
-		delete own.progress;
+		// An exclusion removes just this row's hold; the other set-aside rows stay until the user touches them.
+		if (own.setAside !== undefined) {
+			own.setAside.delete(row.id);
+			if (own.setAside.size === 0) delete own.setAside;
+		}
+		// A user intervention is a new external fact for the round witness: mark the adjustment for the next decision,
+		// never reset a round counter, role, budget or approval. It does not reset the run or authorize any new scope.
+		own.adjusted = true;
 		this.#syncResults(own, plan);
 		this.#recordAdjustment(own, "exclude", target);
 		this.#scheduleFlush(own);
@@ -5311,11 +5750,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			baseAttempt,
 			at: now,
 		};
-		const previousProgress = own.progress;
+		const adjustedBefore = own.adjusted;
 		own.retry = grant;
 		own.retryAcks.add(key);
 		own.lastRetry = { text: normalized, lane: lane.name, result: target.resultId, at: now };
-		delete own.progress;
+		own.adjusted = true;
+		// The user asked about this row again: a set-aside hold no longer applies (4.11절).
+		this.#releaseSetAside(own, target.resultId);
 		this.#recordAdjustment(own, "retry", target);
 		this.#scheduleFlush(own);
 		try {
@@ -5324,7 +5765,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			if (own.retry === grant) delete own.retry;
 			own.retryAcks.delete(key);
 			delete own.lastRetry;
-			if (previousProgress !== undefined) own.progress = previousProgress;
+			if (adjustedBefore === undefined) delete own.adjusted;
+			else own.adjusted = adjustedBefore;
 			this.#removeAdjustment(own, "retry", target);
 			return { ok: false, reason: "재시도 예약을 실행 기록에 저장하지 못해 적용하지 않았습니다." };
 		}
@@ -5442,52 +5884,55 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// A scheduled look, a turn, a running check or held async work already owns the next normal round. Deliver the
 		// hint with that round instead of injecting an extra user turn ahead of it.
 		const deferred =
-			own.inTurn || own.awaitingRound !== undefined || own.hold !== undefined || own.awaitingAsync ||
+			own.inTurn || own.awaitingRound !== undefined || own.delivery !== undefined || own.hold !== undefined || own.awaitingAsync ||
 			own.checking !== undefined || own.checksRunning === true || own.jobBatch === true || this.#held(ctx);
 		if (kind === "retry") {
 			const grant = own.retry;
-			if (grant === undefined || deferred) return;
+			if (grant === undefined) return;
+			if (deferred) {
+				// The grant itself rides the next round; a wait still looks again in case this adjustment is its progress.
+				this.#recheckWaiting(own, ctx);
+				return;
+			}
 			grant.nudged = true;
-			this.deps.pi.sendUserMessage(message).catch(() => {
+			// The adjustment names the rows the user's retry changed: the request it starts carries this digest (5.2절).
+			const briefedBefore = own.briefed;
+			own.briefed = this.#factsDigest(own);
+			const restore = (): void => {
 				if (this.#own !== own || own.retry !== grant) return;
+				if (briefedBefore === undefined) delete own.briefed;
+				else own.briefed = briefedBefore;
 				delete grant.nudged;
-			});
+			};
+			if (this.#deliver(own, ctx, "adjust", message)) {
+				this.#watchDelivery(own, ctx, "adjust", restore);
+				return;
+			}
+			this.deps.pi.sendUserMessage(message).catch(restore);
 			return;
 		}
 		if (deferred) {
-			(own.adjustNotes ??= []).push(message);
-			if (own.adjustNotes.length > 4) own.adjustNotes.shift();
+			// A wait has no round to carry the hint: the director's next request reads it, and the wait looks again.
+			own.notices.push(message);
+			this.#recheckWaiting(own, ctx);
 			return;
 		}
-		this.deps.pi.sendUserMessage(message).catch(() => {
+		const briefedBefore = own.briefed;
+		own.briefed = this.#factsDigest(own);
+		const restore = (): void => {
 			if (this.#own !== own) return;
+			if (briefedBefore === undefined) delete own.briefed;
+			else own.briefed = briefedBefore;
 			(own.adjustNotes ??= []).push(message);
 			if (own.adjustNotes.length > 4) own.adjustNotes.shift();
-		});
+		};
+		if (this.#deliver(own, ctx, "adjust", message)) {
+			this.#watchDelivery(own, ctx, "adjust", restore);
+			return;
+		}
+		this.deps.pi.sendUserMessage(message).catch(restore);
 	}
 
-
-	/**
-	 * Stages the director's closeout brief for this session's run. It is presentation data only: no status, review,
-	 * stop or start is touched and no transcript record is written here. A later valid submission replaces it; the
-	 * final record keeps exactly the last one.
-	 */
-	submitCloseout(ctx: ExtensionContext, draft: CloseoutDraft): { ok: true } | { ok: false; reason: string } {
-		const own = this.#own;
-		if (!own) return { ok: false, reason: "진행 중인 Storm 실행이 없어 결과 브리프를 저장하지 않았습니다." };
-		if (closeoutSessionId(ctx) !== own.sessionId) {
-			return { ok: false, reason: "다른 세션이 시작한 실행에는 결과 브리프를 저장할 수 없습니다." };
-		}
-		const parsed = parseCloseout(draft);
-		if (parsed === undefined) {
-			return {
-				ok: false,
-				reason: "결과 브리프가 올바르지 않습니다. 결과·검증은 비어 있지 않은 한 줄, next는 서로 다른 0~3개 방향(resume, run, user)이어야 합니다.",
-			};
-		}
-		own.closeout = parsed;
-		return { ok: true };
-	}
 
 	/**
 	 * The main session's agent loop ended. A `willContinue` end is no round: omp itself resumes the loop, and a paused
@@ -5517,6 +5962,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#clearUserWaits(own);
 		}
 		if (own?.turnStarted) await this.#turnSettled(own, ctx, stoppedWait || turnAborted(event.messages));
+		// The attachment is the turn's own: the next turn decides again, and a closing block it carried is spent.
+		if (own) delete own.attach;
+		if (this.#closingFacts?.attached === true) this.#closingFacts = undefined;
 		const pending = this.#pending;
 		if (!pending) return;
 		this.#pending = undefined;
@@ -5542,33 +5990,67 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				this.#scheduleFlush(own);
 			}
 		}
+		// A hidden message whose turn ran was delivered; the next turn never inherits its watch.
+		if (own.delivery !== undefined) this.#clearDelivery(own);
 		if (own.awaitingRound !== undefined) delete own.awaitingRound;
 		if (own.ending !== undefined) return this.#stop(own, own.ending, ctx);
-		await this.#decide(own, ctx, aborted);
+		if (aborted) {
+			// Esc interrupts the turn, not the run: the run waits for the user's next message, and nothing Storm opened
+			// (a round, a facts turn, a recheck) follows it (4.6절). Work this turn only placed is revoked with it.
+			const running = new Set(
+				(this.deps.agents?.(own.record.runId, own.sessionDir) ?? []).filter(agent => agent.state === "running").map(agent => agent.id),
+			);
+			const revoked = own.lanes.revokePending(running);
+			this.deps.onRevoked?.(own.record.runId, revoked);
+			return this.#enterWaiting(own, "interrupt");
+		}
+		await this.#decide(own, ctx);
 	}
 
 	/**
-	 * The decision after a settled round: the run ends here, or the next round waits out the delay. Inside this
-	 * handler omp is still closing the turn, so nothing is sent from it.
+	 * The decision after a settled round: the run ends here, waits for the user, or the next round waits out the delay.
+	 * Inside this handler omp is still closing the turn, so nothing is sent from it.
 	 */
-	async #decide(own: OwnRun, ctx: ExtensionContext, aborted: boolean): Promise<void> {
-		if (own.jobFence !== undefined) return this.#stop(own, aborted ? "interrupted" : "no-progress", ctx);
+	async #decide(own: OwnRun, ctx: ExtensionContext): Promise<void> {
+		// A job whose end is not proven keeps every writer out of its target; the fence releases it with a recheck (4.5절).
+		if (own.jobFence !== undefined) return this.#enterWaiting(own, "job-fence");
 		const turns = own.record.turns ?? 0;
+		const epoch = own.rebindEpoch ?? 0;
 		// The turn settled: the live line moves to the round decision before any tree read or check starts.
 		this.#emitPhase(own);
-		const { decision, tree } = await this.#roundDecision(own, aborted, false);
-		// The tree read may have outlasted the round: a new turn or an end decided meanwhile owns the run now.
-		if (!this.#live(own, turns)) return;
+		const { decision, tree, wait } = await this.#roundDecision(own, false);
+		// The tree read may have outlasted the round: a new turn, a rebind or an end decided meanwhile owns the run now.
+		if (!this.#live(own, turns, epoch)) return;
+		// The user turn that opened this automatic run is not the run's own round (4.4절): a plan-less opening that has
+		// placed no worker and has none alive has had no work of its own, so its quiet end is not the run's verdict yet
+		// (4.1절 4-11). A placed worker — a read-only one that already ended included — is what the turn did: its quiet
+		// end is the run's own quiet end, and a quiet automatic run leaves no line (6.1절, `quietAuto`).
+		const opening = own.openingTurn === true && own.record.plan === undefined && !this.#openingPlacedWork(own);
+		delete own.openingTurn;
+		// The required check could not take the write claim: the run waits for it instead of ending on this look.
+		if (wait !== undefined) return this.#enterWaiting(own, wait);
 		if (decision.action === "end") {
+			if (opening && decision.reason === "no-changes") return this.#enterWaiting(own, "stalled");
 			// A ready required check is verification, not another model round. Give it one timer look before a budget
 			// end, so a last-round review can still be proven or honestly fail.
-			if ((decision.reason === "round-limit" || decision.reason === "no-progress") && this.#hasPendingCheck(own, tree)) {
-				if (!this.#live(own, turns)) return;
-				own.checksOnlyEnd = decision.reason;
+			if (decision.reason === "round-limit" && this.#hasPendingCheck(own, tree)) {
+				if (!this.#live(own, turns, epoch)) return;
+				own.checksOnly = decision.reason;
 				this.#arm(own, ctx, this.#timings.roundDelayMs);
 				return;
 			}
-			return this.#stop(own, decision.reason, ctx);
+			return this.#confirmEnd(own, decision.reason, ctx);
+		}
+		if (decision.action === "wait") {
+			// A check may still turn this wait into a pass: look once before telling the user the run is stalled. A
+			// config wait has nothing to check: only a replan or a new config releases it (4.9절).
+			if (decision.cause !== "config" && this.#hasPendingCheck(own, tree)) {
+				if (!this.#live(own, turns, epoch)) return;
+				own.checksOnly = { wait: decision.cause };
+				this.#arm(own, ctx, this.#timings.roundDelayMs);
+				return;
+			}
+			return this.#enterWaiting(own, decision.cause);
 		}
 		this.#arm(own, ctx, this.#timings.roundDelayMs);
 	}
@@ -5582,7 +6064,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (own.ending !== undefined || own.abort.signal.aborted) return false;
 		// The decision's own reading: a second read in the same host handler could double a slow repository's wait.
 		if (now === undefined) return false;
-		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
+		const agents = this.#reviewEvidence(own, this.deps.agents?.(own.record.runId, own.sessionDir) ?? []);
 		const planLanes = this.#planLanes(own, agents);
 		if (planLanes?.some(lane => lane.state !== "done")) return false;
 		const fingerprint = treeFingerprint(now.state);
@@ -5600,19 +6082,79 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		return gate.state === "unverified" && gate.cause === "coverage";
 	}
 
-	/** Whether `own` is still what the decision was taken from: this session's run, the same round, and not already ending. */
-	#live(own: OwnRun, turns: number): boolean {
-		return this.#own === own && !own.inTurn && own.ending === undefined && (own.record.turns ?? 0) === turns;
+	/** Whether `own` is still what the decision was taken from: this session's run, the same round, no rebind since, and not already ending. */
+	#live(own: OwnRun, turns: number, epoch: number): boolean {
+		return this.#own === own && !own.inTurn && own.ending === undefined &&
+			(own.record.turns ?? 0) === turns && (own.rebindEpoch ?? 0) === epoch;
+	}
+
+	/**
+	 * The ledger evidence a gate may read. After a rebind, a passing verdict given before `reviewFloor` no longer proves
+	 * a review (`correct` only): an `incorrect` verdict and every P0 finding stay, so an open finding is never cleared
+	 * by a config change (4.9절).
+	 */
+	#reviewEvidence(own: OwnRun, agents: readonly AgentEntry[]): readonly AgentEntry[] {
+		const floor = own.reviewFloor;
+		if (floor === undefined) return agents;
+		return agents.map(agent => {
+			const ledger = reviewEvidenceOf(agent);
+			// An unreadable log proves nothing by itself; never make it look cleaner by dropping entries.
+			if (!ledger.complete) return agent;
+			const dropped = ledger.records.filter(record => record.correct === true && record.at < floor &&
+				!record.findings.some(finding => finding.priority === 0));
+			const verdict = agent.lastVerdict;
+			// An open P0 on that verdict is not filtered: a config change never clears a finding (4.9절).
+			const verdictRecord = verdict === undefined ? undefined :
+				ledger.records.findLast(record => record.at === verdict.at && record.correct !== undefined);
+			const verdictP0 = verdictRecord?.findings.some(finding => finding.priority === 0) ?? false;
+			const staleVerdict = verdict !== undefined && verdict.correct && verdict.at < floor && !verdictP0;
+			if (dropped.length === 0 && !staleVerdict) return agent;
+			const kept = ledger.records.filter(record => !dropped.includes(record));
+			const next: ReviewEvidenceEntry = { ...agent, reviewLog: kept };
+			let removed = dropped.length;
+			if (staleVerdict) {
+				delete next.lastVerdict;
+				if (verdict !== undefined && !dropped.some(record => record.at === verdict.at)) removed += 1;
+			}
+			if (agent.review !== undefined && removed > 0) {
+				next.review = {
+					...agent.review,
+					reviews: Math.max(0, agent.review.reviews - removed),
+					passed: Math.max(0, agent.review.passed - removed),
+				};
+			}
+			return next;
+		});
+	}
+
+	/**
+	 * The row-and-lane mark a baseline compares: every non-excluded row that left `pending`, and every finished lane,
+	 * in a fixed order. Adding a lane alone changes nothing (its new rows are `pending`); a submission or a lane
+	 * finishing does, even when the gate names only one row and its witness holds.
+	 */
+	#ledgerMark(own: OwnRun, agents: readonly AgentEntry[] = this.deps.agents?.(own.record.runId, own.sessionDir) ?? []): string {
+		const rows = (own.record.results ?? [])
+			.filter(row => row.scope !== "excluded-by-user" && row.state !== "pending")
+			.map(row => `${row.id}:${row.state}`)
+			.sort();
+		const lanes = (this.#planLanes(own, agents) ?? [])
+			.filter(lane => lane.state === "done")
+			.map(lane => `lane:${lane.name}`)
+			.sort();
+		return [...rows, ...lanes].join(",");
 	}
 
 	/** The round's decision from the tree now and the gate as the ledger has it after that. */
-	async #roundDecision(own: OwnRun, aborted: boolean, allowChecks: boolean): Promise<{ decision: RoundDecision; tree: TreeReading | undefined }> {
+	async #roundDecision(
+		own: OwnRun,
+		allowChecks: boolean,
+	): Promise<{ decision: RunDecision; tree: TreeReading | undefined; wait?: WaitCause }> {
 		await this.#revokeUnlocatedAccepted(own, true);
 		// A director edit's `turn_end` observation may still be reading: this one waits for it, then judges the same
 		// rows once more under the round's own label before the gate reads them.
 		const treeObserved = new Set<string>(await this.#serializedTreeRefresh(own, "round-check"));
 		let now = await this.#treeAt(own.root, own.base);
-		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
+		const agents = this.#reviewEvidence(own, this.deps.agents?.(own.record.runId, own.sessionDir) ?? []);
 		const planLanes = this.#planLanes(own, agents);
 		const tree = {
 			...(own.tree !== undefined ? { start: own.tree } : {}),
@@ -5630,11 +6172,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#hasDeferredCheck(own) && baseGate.state === "unverified" && baseGate.cause !== "lanes"
 				? ({ ...baseGate, cause: "coverage" } as Gate)
 				: baseGate;
-		if (allowChecks && !aborted) {
+		if (allowChecks) {
 			now = await this.#maybeRunChecks(own, checkable, now, planLanes);
 			// The check just ran: a tree-observed row that was waiting for its evidence is settled now, not next round.
 			for (const id of await this.#serializedTreeRefresh(own, "round-check")) treeObserved.add(id);
 		}
+		// A check the run could not start is a wait, not an end and not a tree it skipped: the caller enters it.
+		const checkWait = own.checkWait;
+		delete own.checkWait;
 		// The next round message names exactly what this decision's own round-check observations newly saw.
 		own.treeObserved = [...treeObserved];
 		// Bind any check evidence that arrived after settlement, then the reviewer's current-tree proof, before the gate
@@ -5648,23 +6193,87 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		};
 		const coverage = this.#coverage(own, now?.state, planLanes);
 		const gate = reviewGate(agents, own.config, currentTree, coverage, { directorEdit: own.directorEdit === true });
-		const decision = decideRound({
+		// The numbers the gate compares, from the same function it counts through: a results gate zeroes its own, so the
+		// progress question must not be asked of the gate's fields.
+		const counts = gateCounts(agents, own.config);
+		const ledger = this.#ledgerMark(own, agents);
+		const edits = own.edits;
+		const since = own.progress ?? { ...ZERO_BASELINE, ledger };
+		// This decision's review facts: whether only a review is left, and whether a verdict landed since the baseline.
+		const reviewerUsable = usableRole(own.config, "reviewer") !== undefined;
+		const reviewOwed = reviewDue(gate, since, reviewerUsable);
+		if (own.reviewAsks !== undefined && (counts.reviews > since.reviews || !reviewOwed)) delete own.reviewAsks;
+		// A round's tree review task belongs to that round: this decision is about the next one.
+		delete own.reviewTask;
+		// The witness carries across a decision that names none: only a genuinely changed one is progress.
+		const unverified = gate.state === "unverified" ? gate : undefined;
+		const witness = unverified?.resultProgress ?? own.lastSeen?.result ?? since.result;
+		own.lastGate = gate;
+		own.lastSeen = {
+			from: since.from,
+			changes: counts.changes,
+			reviews: counts.reviews,
+			requests: counts.requests,
+			edits,
+			ledger,
+			...(witness === undefined ? {} : { result: witness }),
+			...(unverified?.by === "tree" ? { tree: true as const } : {}),
+		};
+		const rows = own.record.results ?? [];
+		const decision = decideTurn({
 			gate,
 			turns: own.record.turns ?? 0,
 			...(own.maxRounds === undefined ? {} : { maxRounds: own.maxRounds }),
-			aborted,
 			overBudget: getLedgerRun(own.record.runId)?.exceeded ?? false,
-			elapsedMs: this.deps.now() - Date.parse(own.record.startedAt),
+			elapsedMs: activeMs(own.record, this.deps.now()),
 			...(own.minutes !== undefined ? { minutes: own.minutes } : {}),
-			...(own.progress ? { progressSince: own.progress } : {}),
-			...(own.stalled === undefined ? {} : { stalled: own.stalled }),
+			since,
+			now: { edits, ledger, counts },
+			allExcluded: rows.length > 0 && rows.every(row => row.scope === "excluded-by-user"),
+			// A rebind is a new external fact like the user's own adjustment: the rows it demoted must reach review.
+			adjusted: own.adjusted === true || (own.rebindDemoted?.size ?? 0) > 0,
+			reviewerUsable,
+			reviewAsks: own.reviewAsks ?? 0,
 			// Only R9's plan-less door takes the zero-row end: a manual or planned run may still verify through its
 			// required checks, so its gate keeps its existing meaning there (the coordinator's regression).
 			noDeclaredResults: own.planless === true && (own.record.results?.length ?? 0) === 0,
 			parentChanged: treeMoved(currentTree, coverage),
 			directorEdit: own.directorEdit === true,
 		});
-		return { decision, tree: now };
+		// A plan that no longer fits the approved config takes no round: the wait names it and a replan or a new config
+		// releases it (4.1절 5번, 4.9절). An end is unchanged: a passed or exhausted run still ends.
+		const decided: RunDecision =
+			own.rebindFailed !== undefined && decision.action !== "end"
+				? { action: "wait", cause: "config", gate: decision.gate }
+				: decision;
+		if (process.env.STORM_DEBUG_DECISION === "1") {
+			const detail = decided.action === "continue" ? `review=${decided.review === true}` : decided.action === "wait" ? `cause=${decided.cause}` : `reason=${decided.reason}`;
+			const gateDetail = gate.state === "unverified" ? `${gate.cause} by ${gate.by ?? ""}` : gate.state;
+			console.error("DECISION", decided.action, detail, "gate", gateDetail, "asks", own.reviewAsks, "turns", own.record.turns, "roundInFlight", own.roundInFlight, "waiting", own.waiting?.cause);
+		}
+		// The review-ask cap put the run in this wait: the facts digest names it once (4.3절 (다)).
+		if (decided.action === "wait" && decided.cause !== "config" && reviewOwed && (own.reviewAsks ?? 0) >= REVIEW_ASK_MAX) own.reviewCapped = true;
+		else delete own.reviewCapped;
+		// A stalled wait that still owes a review says how many rows wait on it, accepted ones included (6.1절).
+		own.reviewNeed = decided.action === "wait" && decided.cause === "stalled" && reviewOwed ? this.#reviewWaitCount(own) : undefined;
+		return { decision: decided, tree: now, ...(checkWait === undefined ? {} : { wait: checkWait }) };
+	}
+
+	/** Whether the opening turn placed a worker (an unblocked spawn) or left one alive: either is work it did. */
+	#openingPlacedWork(own: OwnRun): boolean {
+		if (this.#hasLiveWork(own)) return true;
+		return (spawnsByRun.get(own.record.runId) ?? []).some(spawn => spawn.outcome !== "blocked");
+	}
+
+	/**
+	 * The rows a stalled wait still needs the run's review for: every submitted row, accepted or not, and the run
+	 * itself when it declares none (4.3절 (다): "행이 없는 실행은 1").
+	 */
+	#reviewWaitCount(own: OwnRun): number {
+		const rows = (own.record.results ?? []).filter(
+			row => row.scope !== "excluded-by-user" && (row.state === "accepted" || row.state === "reviewable"),
+		);
+		return Math.max(1, rows.length);
 	}
 
 	/** A producer need not run again when every result is already held by a validated checkpoint or registration. */
@@ -5692,11 +6301,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// A resultless review lane may be satisfied by the run's own review, not only by a settlement under the lane's
 		// name: the approved reviewer that wrote nothing and delivered a verdict is the review such a lane declares.
 		const reviewer = usableRole(own.config, "reviewer")?.agent;
-		const reviewed = reviewer !== undefined && agents.some(agent =>
+		const reviewed = reviewer !== undefined && this.#reviewEvidence(own, agents).some(agent =>
 			agent.role === "reviewer" && agent.name === reviewer && (agent.changes ?? 0) === 0 && (agent.review?.reviews ?? 0) > 0);
 		for (const lane of plan.lanes) {
-			if (lane.job !== undefined && own.record.jobs?.some(job => job.name === lane.job && job.lane === lane.name && job.status === "passed" &&
-				(own.restoredLanes.has(lane.name) || job.attemptId?.startsWith(`job:${own.record.runId}:`)))) remaining.delete(lane.name);
+			// A job receipt proves this lane only under the same approved definition: a rebind to a changed job reopens it.
+			const job = lane.job === undefined ? undefined : own.config.jobs?.find(candidate => candidate.name === lane.job);
+			if (lane.job !== undefined && job !== undefined && own.record.jobs?.some(receipt => receipt.name === lane.job && receipt.lane === lane.name &&
+				receipt.status === "passed" && receipt.jobSha256 === jobDigest(job) &&
+				(own.restoredLanes.has(lane.name) || receipt.attemptId?.startsWith(`job:${own.record.runId}:`)))) remaining.delete(lane.name);
 			if (this.#hasKeptLaneResults(own, lane)) remaining.delete(lane.name);
 			const declared = (lane.results ?? []).filter(result => !excludedIds.has(result.id));
 			if (declared.length > 0 && lane.job === undefined) {
@@ -5902,6 +6514,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 					? { judgeable: false }
 					: {}),
 				...(answerReview === undefined ? {} : { review: { receipt: answerReview.receipt, citation: answerReviewAnchor(answerReview.citation) } }),
+				...(own.setAside?.has(row.id) === true ? { setAside: true as const } : {}),
 				...(evidence === undefined || evidence === "" ? {} : { evidence }),
 			});
 		}
@@ -5991,11 +6604,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				own.checks.set(fingerprint, "skipped");
 				return now;
 			}
-			// Checks run commands in the target: the write claim must already be held before the first one starts.
+			// Checks run commands in the target: the write claim must already be held before the first one starts. A
+			// claim another run holds is no end of this run and no skipped tree: the run waits and asks again later.
 			const upgraded = await this.#upgradeLease(own);
 			if (!upgraded.ok) {
-				own.checks.set(fingerprint, "skipped");
-				this.#stopSoon(own, "interrupted", own.ctx);
+				own.checkWait = own.jobFence !== undefined ? "job-fence" : "lease";
 				return now;
 			}
 			if (this.#own !== own) return now;
@@ -6072,21 +6685,207 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 * round. The only place a round message is sent from.
 	 */
 	async #look(own: OwnRun, ctx: ExtensionContext): Promise<void> {
-		// A held session is no round, and a tree read is two git processes: wait out the hold before deciding.
-		if (this.#held(ctx)) return this.#arm(own, ctx, this.#timings.holdMs);
-		const turns = own.record.turns ?? 0;
-		const checkOnly = own.checksOnlyEnd;
-		const { decision } = await this.#roundDecision(own, false, true);
-		if (!this.#live(own, turns)) return;
-		if (checkOnly !== undefined) {
-			delete own.checksOnlyEnd;
-			// Verification-only: the check outcome may end verified, or the original budget end stands. Never send a
-			// model round from here, and never schedule a second look for the same tree.
-			if (decision.action === "end") return this.#stop(own, decision.reason, ctx);
-			return this.#stop(own, checkOnly, ctx);
+		// A settlement wait looks at owned work first, before a hold: the gate's end is judged again once nothing is
+		// left, and a held session must not keep a settled run from ending (3.4절 2번).
+		const settling = own.settleEnd === true;
+		if (settling) {
+			if (this.#hasLiveWork(own)) return this.#arm(own, ctx, this.#timings.drainPollMs);
+			delete own.settleEnd;
+			delete own.settleSince;
 		}
-		if (decision.action === "end") return this.#stop(own, decision.reason, ctx);
+		// A held session is no round, and a tree read is two git processes: wait out the hold before deciding.
+		if (!settling && this.#held(ctx)) return this.#arm(own, ctx, this.#timings.holdMs);
+		const turns = own.record.turns ?? 0;
+		const epoch = own.rebindEpoch ?? 0;
+		if (own.waiting !== undefined) {
+			// The recheck of a wait: live work is not a decision yet, and looking again costs only the work check.
+			if (this.#hasLiveWork(own)) return this.#arm(own, ctx, this.#timings.drainPollMs);
+			const { decision, wait } = await this.#roundDecision(own, true);
+			if (!this.#live(own, turns, epoch)) return;
+			if (wait !== undefined) {
+				// The check still cannot take the write claim: the wait keeps the cause, and no new wait restarts it.
+				const waiting = own.waiting;
+				if (waiting !== undefined && waiting.cause !== wait) this.#retargetWait(own, waiting, wait);
+				// The facts turn is decided only once the recheck has ended in a wait: a round must not race it (5.3절).
+				this.#factsAfterWait(own, ctx, wait);
+				this.#syncPause(own);
+				return;
+			}
+			if (decision.action === "end") return this.#confirmEnd(own, decision.reason, ctx);
+			if (decision.action === "wait") {
+				const waiting = own.waiting;
+				if (waiting !== undefined && waiting.cause !== decision.cause) this.#retargetWait(own, waiting, decision.cause);
+				// The recheck's own wait decides whether this wait now owes a facts turn (5.3절 (1), 5.4절).
+				this.#factsAfterWait(own, ctx, decision.cause);
+				// The work that kept the wait from pausing is gone: count this time as waiting, not as work.
+				this.#syncPause(own);
+				return;
+			}
+			// A turn opens this round, and the wait ends with it. A settled end re-judged here still honors a held turn.
+			if (settling && this.#held(ctx)) return this.#arm(own, ctx, this.#timings.holdMs);
+			this.#exitWaiting(own);
+			this.#sendRound(own, ctx, decision);
+			return;
+		}
+		const checkOnly = own.checksOnly;
+		const { decision, wait } = await this.#roundDecision(own, true);
+		if (!this.#live(own, turns, epoch)) return;
+		if (wait !== undefined) {
+			delete own.checksOnly;
+			return this.#enterWaiting(own, wait);
+		}
+		if (checkOnly !== undefined) {
+			delete own.checksOnly;
+			// Verification-only: the check outcome may verify, end on the limit, or leave the run waiting. Never send a
+			// model round from here, and never schedule a second look for the same tree.
+			if (decision.action === "end") return this.#confirmEnd(own, decision.reason, ctx);
+			const wait = typeof checkOnly === "object" ? checkOnly.wait : undefined;
+			return wait === undefined ? this.#confirmEnd(own, checkOnly as RunEndReason, ctx) : this.#enterWaiting(own, wait);
+		}
+		if (decision.action === "end") return this.#confirmEnd(own, decision.reason, ctx);
+		if (decision.action === "wait") return this.#enterWaiting(own, decision.cause);
+		if (settling && this.#held(ctx)) return this.#arm(own, ctx, this.#timings.holdMs);
 		this.#sendRound(own, ctx, decision);
+	}
+
+	/**
+	 * Whether this session's run waits for the user, and why. Views and flows read it; absent while the run is active.
+	 */
+	waiting(): RunWaitingState | undefined {
+		return this.#own?.waiting;
+	}
+
+	/** Whether this session's run is draining: the end is decided and owned work still has to settle. Tools read it. */
+	ending(): boolean {
+		return this.#own?.ending !== undefined;
+	}
+
+	/**
+	 * `/storm stop` and the hub's stop row: the one way the user ends a run (Esc only interrupts its turn). A turn in
+	 * progress ends when its aborted turn settles; otherwise the run ends now, draining owned work if there is any.
+	 * A queued or starting run is cancelled before it opens a record. (4.6절, 9.1절)
+	 */
+	async stopByUser(ctx: ExtensionContext): Promise<StopOutcome> {
+		const own = this.#own;
+		if (own !== undefined) {
+			const runId = own.record.runId;
+			if (own.inTurn) {
+				own.ending ??= "interrupted";
+				ctx.abort();
+				return { kind: "stopped", runId };
+			}
+			await this.#stop(own, "interrupted", ctx);
+			if (this.#own !== own) return { kind: "stopped", runId };
+			const workers = (this.deps.agents?.(runId, own.sessionDir) ?? []).filter(agent => agent.state === "running").length;
+			return { kind: "draining", runId, workers: Math.max(1, workers) };
+		}
+		if (this.#pending !== undefined) {
+			const { runId } = this.#pending;
+			this.#pending = undefined;
+			return { kind: "cancelled-pending", runId };
+		}
+		if (this.#starting) {
+			this.#generation += 1;
+			return { kind: "cancelled-start" };
+		}
+		return { kind: "none" };
+	}
+
+	/**
+	 * Enters the wait for `cause`: fixes the baseline from the last decision, clears an adjustment, persists the wait
+	 * and starts the pause while no owned work runs. A wait is quiet: nothing is announced and nothing is sent.
+	 */
+	#enterWaiting(own: OwnRun, cause: WaitCause): void {
+		if (this.#own !== own || own.ending !== undefined) return;
+		const seen = own.lastSeen ?? own.progress;
+		if (seen !== undefined) own.progress = { ...seen, from: "wait" };
+		own.adjusted = false;
+		// The rebind's demotion has reached a decision; the next wait is a fresh baseline.
+		delete own.rebindDemoted;
+		this.#setWait(own, cause);
+		this.#syncPause(own);
+		this.#scheduleFlush(own);
+		this.#liveStatus(own.ctx, this.active());
+		this.#emitPhase(own);
+		// A child on another thread and a bound host job produce none of the five events: look again while one runs.
+		if (cause !== "interrupt" && this.#hasLiveWork(own)) {
+			delete own.factsDue;
+			this.#arm(own, own.ctx, this.#timings.drainPollMs);
+			return;
+		}
+		this.#scheduleFacts(own, cause);
+	}
+
+	/** Writes the wait's persisted state; a `config` wait names why the plan no longer fits (4.9절, 6.2절). */
+	#setWait(own: OwnRun, cause: WaitCause): void {
+		const waiting: RunWaitingState = {
+			since: iso(this.deps.now()),
+			cause,
+			round: own.record.turns ?? 0,
+			...(cause === "config" && own.rebindFailed !== undefined ? { reason: own.rebindFailed.reason } : {}),
+		};
+		own.waiting = waiting;
+		own.record.waiting = waiting;
+	}
+
+	/** Points an open wait at the cause a recheck decided, refreshing what releases it (a config wait names its plan). */
+	#retargetWait(own: OwnRun, waiting: RunWaitingState, cause: WaitCause): void {
+		waiting.cause = cause;
+		if (cause === "config" && own.rebindFailed !== undefined) waiting.reason = own.rebindFailed.reason;
+		else delete waiting.reason;
+		own.record.waiting = waiting;
+		this.#scheduleFlush(own);
+		this.#liveStatus(own.ctx, this.active());
+	}
+
+	/** Leaves the wait at any turn start; the open pause closes with it. */
+	#exitWaiting(own: OwnRun): void {
+		const waiting = own.waiting;
+		if (waiting === undefined) return;
+		delete own.waiting;
+		delete own.record.waiting;
+		this.#closePause(own, waiting);
+		this.#scheduleFlush(own);
+		// This turn's request may carry a block the wait never sent, or one that went stale while it waited (5.3절 (2)).
+		own.attachCheck = true;
+	}
+
+	/** Closes the open pause `waiting` carries into `pausedMs`, if one is open. */
+	#closePause(own: OwnRun, waiting: RunWaitingState): void {
+		const since = waiting.idleSince;
+		if (since === undefined) return;
+		delete waiting.idleSince;
+		const from = Date.parse(since);
+		if (Number.isFinite(from)) own.record.pausedMs = Math.max(0, (own.record.pausedMs ?? 0) + Math.max(0, this.deps.now() - from));
+		this.#scheduleFlush(own);
+	}
+
+	/**
+	 * Matches the open pause to the wait: time runs only while the run waits with no owned work, so waiting is not
+	 * time worked. A worker still running under the wait is work.
+	 */
+	#syncPause(own: OwnRun): void {
+		const waiting = own.waiting;
+		if (waiting === undefined) return;
+		if (!this.#hasLiveWork(own)) {
+			if (waiting.idleSince === undefined) {
+				waiting.idleSince = iso(this.deps.now());
+				own.record.waiting = waiting;
+				this.#scheduleFlush(own);
+			}
+			return;
+		}
+		this.#closePause(own, waiting);
+	}
+
+	/**
+	 * Looks again after an event outside a turn (a settlement, a worker's end, a job's end, a released fence, a
+	 * deferred adjustment). Never from `touchRun`, an interrupt wait or inside a turn; nothing happens without a wait.
+	 */
+	#recheckWaiting(own: OwnRun, ctx: ExtensionContext): void {
+		if (this.#own !== own || own.waiting === undefined || own.waiting.cause === "interrupt") return;
+		if (own.inTurn || own.ending !== undefined || own.abort.signal.aborted) return;
+		this.#arm(own, ctx, this.#timings.roundDelayMs);
 	}
 
 	/**
@@ -6120,6 +6919,252 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		delete own.hold;
 	}
 
+	/**
+	 * Whether this message may take the hidden channel (6.5절): only in a TUI, only with `sendMessage`, only before
+	 * the run fell back to visible rounds, and only while the active tool list still matches the last prepared turn's.
+	 */
+	#canHide(own: OwnRun, ctx: ExtensionContext): boolean {
+		if (!(this.deps.hiddenRounds ?? HIDDEN_ROUNDS)) return false;
+		if (ctx.mode !== "tui") return false;
+		if (this.deps.pi.sendMessage === undefined) return false;
+		if (own.visibleRounds === true) return false;
+		const tools = this.deps.pi.getActiveTools?.();
+		if (tools === undefined || own.preparedTools === undefined) return true;
+		return tools.length === own.preparedTools.length && tools.every((tool, at) => tool === own.preparedTools?.[at]);
+	}
+
+	/**
+	 * Sends one Storm message to the director: hidden as a custom message the TUI does not draw when the channel
+	 * allows, otherwise the user-authored message of today. Returns whether it went hidden. The caller arms the
+	 * watch timer and supplies the rollback for a send that opens no turn.
+	 */
+	#deliver(own: OwnRun, ctx: ExtensionContext, kind: HiddenDelivery["kind"], hiddenText: string): boolean {
+		if (!this.#canHide(own, ctx)) return false;
+		try {
+			this.deps.pi.sendMessage!(
+				{
+					customType: kind === "adjust" ? "storm-adjust" : "storm-run",
+					content: hiddenText,
+					display: false,
+					excludeFromContext: false,
+					attribution: "agent",
+				},
+				{ deliverAs: "nextTurn", triggerTurn: true },
+			);
+			return true;
+		} catch {
+			// The host refused the hidden send outright: this run's later messages stay visible.
+			own.visibleRounds = true;
+			return false;
+		}
+	}
+
+	/**
+	 * Watches a hidden send for a turn: `sendMessage` reports no rejection, so an idle session that never emits
+	 * `agent_start` within `roundStartMs` is a lost message. A session still compacting or preparing is looked at again.
+	 */
+	#watchDelivery(own: OwnRun, ctx: ExtensionContext, kind: HiddenDelivery["kind"], rollback: () => void, baseline?: TurnBaseline): void {
+		const timers = this.deps.timers ?? REAL_TIMERS;
+		const delivery: HiddenDelivery = { kind, rollback, ...(baseline === undefined ? {} : { baseline }) };
+		own.delivery = delivery;
+		const arm = (): void => {
+			let handle: unknown;
+			handle = timers.set(() => {
+				if (own.delivery !== delivery || delivery.watch !== handle) return;
+				delete delivery.watch;
+				if (this.#own !== own || own.ending !== undefined || own.abort.signal.aborted) return this.#clearDelivery(own);
+				if (!ctx.isIdle()) return arm();
+				this.#deliveryFailed(own, ctx);
+			}, this.#timings.roundStartMs);
+			delivery.watch = handle;
+		};
+		arm();
+	}
+
+	/** A hidden send never opened a turn: this run's later messages go visibly and what it consumed goes back (6.5절). */
+	#deliveryFailed(own: OwnRun, ctx: ExtensionContext): void {
+		const delivery = own.delivery;
+		if (delivery === undefined) return;
+		this.#clearDelivery(own);
+		own.visibleRounds = true;
+		delete own.awaitingRound;
+		delivery.rollback?.();
+		if (delivery.kind === "handoff") {
+			this.deps.ui(ctx).notify("실행 계약을 보내지 못했습니다: 보낸 메시지가 턴을 열지 않았습니다.", "error");
+			this.#stopSoon(own, "start-failed", ctx);
+			return;
+		}
+		this.#enterWaiting(own, "send-failed");
+		// The round did not go: the wait's own look sends the same round again instead of judging it against numbers
+		// no message moved (4.5절). An adjustment nudge has no round baseline to put back.
+		if (delivery.kind === "round") {
+			const baseline = delivery.baseline ?? own.lastSeen;
+			if (baseline !== undefined) own.progress = { ...baseline, from: "wait" };
+		}
+	}
+
+	/** Disarms the watch of the pending delivery, keeping it until the turn's first request confirms the text (6.5절). */
+	#disarmDelivery(own: OwnRun): void {
+		const delivery = own.delivery;
+		if (delivery?.watch === undefined) return;
+		(this.deps.timers ?? REAL_TIMERS).clear(delivery.watch);
+		delete delivery.watch;
+	}
+
+	#clearDelivery(own: OwnRun): void {
+		this.#disarmDelivery(own);
+		delete own.delivery;
+	}
+
+	/** The digest of the official facts as this run stands now; only a wait cause Storm owns enters it (5.2절). */
+	#factsDigest(own: OwnRun, cause?: WaitCause): string {
+		return factsDigest(own.record, {
+			...(own.lastGate === undefined ? {} : { gate: own.lastGate }),
+			...(cause === undefined ? {} : { cause }),
+			...(own.reviewCapped === true ? { reviewCapped: true } : {}),
+		});
+	}
+
+	/** Whether a wait owes a turn-opening facts block; never after an interrupt or a failed send (5.3절 (1)). */
+	#factsOpening(own: OwnRun, cause: WaitCause): boolean {
+		if (this.deps.pi.sendMessage === undefined) return false;
+		return openingBriefing(cause, this.#factsDigest(own, cause), own.briefed, own.factsOut);
+	}
+
+	/** Enters a wait: a due facts turn is armed, never sent from inside an `agent_end` handler (5.4절). */
+	#scheduleFacts(own: OwnRun, cause: WaitCause): void {
+		if (!this.#factsOpening(own, cause)) {
+			delete own.factsDue;
+			return;
+		}
+		own.factsDue = true;
+		this.#arm(own, own.ctx, this.#timings.roundDelayMs);
+	}
+
+	/** After a recheck ended in a wait: send its facts turn through the hold gate, or arm another look (5.3절 (1)). */
+	#factsAfterWait(own: OwnRun, ctx: ExtensionContext, cause: WaitCause): void {
+		if (!this.#factsOpening(own, cause)) {
+			delete own.factsDue;
+			return;
+		}
+		own.factsDue = true;
+		if (this.#held(ctx)) return this.#arm(own, ctx, this.#timings.holdMs);
+		this.#sendFactsTurn(own, cause);
+	}
+
+	/** Sends the wait's `<storm-facts>` as a hidden turn, remembering the block until a request carries it (5.4절). */
+	#sendFactsTurn(own: OwnRun, cause: WaitCause): void {
+		const send = this.deps.pi.sendMessage;
+		delete own.factsDue;
+		if (send === undefined || this.#own !== own || own.ending !== undefined) return;
+		const digest = this.#factsDigest(own, cause);
+		const seq = (own.factsSeq ?? 0) + 1;
+		const content = buildStormFacts({
+			run: own.record,
+			mode: "wait",
+			seq,
+			digest,
+			cause,
+			...(cause === "config" && own.waiting?.reason !== undefined ? { reason: own.waiting.reason } : {}),
+		});
+		own.factsSeq = seq;
+		own.factsOut = { seq, digest };
+		try {
+			send(
+				{ customType: FACTS_TYPE, content, display: false, excludeFromContext: false, attribution: "agent" },
+				{ deliverAs: "nextTurn", triggerTurn: true },
+			);
+		} catch (error) {
+			delete own.factsOut;
+			throw error;
+		}
+	}
+
+	/**
+	 * The attachment a request should carry, decided when the request is read: the turn's one attachment once chosen,
+	 * a fresh `attach` block when the facts the director has are stale, and the closed run's block while it is pending.
+	 */
+	factsForDirector(seen?: SeenFacts): string | undefined {
+		const own = this.#own;
+		if (own === undefined) return this.#closingFacts?.content;
+		// A new run started after the old one closed: its facts never reach the new director.
+		if (this.#closingFacts !== undefined) {
+			this.#disarmClosing();
+			this.#closingFacts = undefined;
+		}
+		if (own.attach !== undefined) return own.attach;
+		if (own.attachCheck !== true && seen === undefined) return undefined;
+		const digest = this.#factsDigest(own, own.waiting?.cause);
+		let text: string | undefined;
+		// A block the request carries is current when its digest is: it is the latch, even if the last round's digest was
+		// older. A request without one compares with what the director was last told. Stale either way: attach a fresh block.
+		const stale = seen === undefined ? digest !== own.briefed : seen.digest !== digest;
+		if (stale) {
+			const seq = (own.factsSeq ?? 0) + 1;
+			own.factsSeq = seq;
+			text = buildStormFacts({
+				run: own.record,
+				mode: "attach",
+				seq,
+				digest,
+				...(seen === undefined ? {} : { supersedes: seen.seq }),
+				...(own.waiting === undefined ? {} : { cause: own.waiting.cause }),
+			});
+			own.attach = text;
+		}
+		own.briefed = digest;
+		delete own.attachCheck;
+		delete own.factsOut;
+		return text;
+	}
+
+	/** The past-tense brief of the last run this session finished; views read it between runs (WP12 draws it). */
+	settledBrief(sessionId: string): CloseoutBrief | undefined {
+		return this.#settled?.sessionId === sessionId ? this.#settled.brief : undefined;
+	}
+
+	/** The next user prompt, a start or a session change drops the past-tense line. */
+	clearSettled(sessionId: string): void {
+		if (this.#settled?.sessionId === sessionId) this.#settled = undefined;
+	}
+
+	/** Arms the closing facts timer; it belongs to the controller, not to the run that ended (5.4절). */
+	#scheduleClosingFacts(sessionId: string, ctx: ExtensionContext, content: string): void {
+		this.#disarmClosing();
+		this.#closingFacts = { sessionId, ctx, content };
+		if (this.deps.pi.sendMessage === undefined) return;
+		this.#armClosing(this.#timings.roundDelayMs);
+	}
+
+	#armClosing(ms: number): void {
+		this.#disarmClosing();
+		const closing = this.#closingFacts;
+		if (closing === undefined) return;
+		this.#closingTimer = (this.deps.timers ?? REAL_TIMERS).set(() => {
+			this.#closingTimer = undefined;
+			if (this.#closingFacts !== closing) return;
+			if (this.#held(closing.ctx)) return this.#armClosing(this.#timings.holdMs);
+			this.#sendClosingFacts();
+		}, ms);
+	}
+
+	#disarmClosing(): void {
+		if (this.#closingTimer === undefined) return;
+		(this.deps.timers ?? REAL_TIMERS).clear(this.#closingTimer);
+		this.#closingTimer = undefined;
+	}
+
+	/** Sends the closed run's block once; sending it spends the block, so a later turn never repeats it. */
+	#sendClosingFacts(): void {
+		const closing = this.#closingFacts;
+		if (closing === undefined) return;
+		this.#closingFacts = undefined;
+		this.deps.pi.sendMessage?.(
+			{ customType: FACTS_TYPE, content: closing.content, display: false, excludeFromContext: false, attribution: "agent" },
+			{ deliverAs: "nextTurn", triggerTurn: true },
+		);
+	}
+
 	/** Ends the run from a timer or a rejected send: a failure to record it is reported, not left unhandled. */
 	#stopSoon(own: OwnRun, reason: RunEndReason, ctx: ExtensionContext): void {
 		void this.#stop(own, reason, ctx).catch((error: unknown) =>
@@ -6128,7 +7173,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/**
-	 * Starts round `round`: remembers what the gate saw, says so, and hands the main session the round's message.
+	 * Starts round `round`: fixes the baseline, and hands the main session the round's message.
 	 * omp resolves `sendUserMessage` only when the turn it starts is over, so nothing here waits on it.
 	 */
 	#sendRound(own: OwnRun, ctx: ExtensionContext, decision: RoundContinue): void {
@@ -6136,26 +7181,33 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// Exact native receipts settled since the last event decide whether this round may still be sent.
 		this.#ingestPaid(own);
 		if (own.ending !== undefined || this.#own !== own) return;
-		const ui = this.deps.ui(ctx);
-		const { gate, round, stalled } = decision;
-		// A plain/review round may intervene between two result gates. Keep the last witness so the next result gate does
-		// not look like a brand-new obligation forever; a genuinely changed witness still counts once.
-		const witness = gate.resultProgress ?? own.progress?.result;
-		own.progress = {
-			changes: gate.changes,
-			reviews: gate.reviews,
-			requests: gate.requests,
-			...(witness === undefined ? {} : { result: witness }),
-			...(gate.by === "tree" ? { tree: true as const } : {}),
-		};
-		own.stalled = stalled;
+		const { gate, round } = decision;
+		// A send that starts no turn is no round: the baseline and the adjustment this message would consume go back to
+		// what they were, so the next decision still sends this round (4.5절).
+		const progressBefore = own.progress;
+		const adjustedBefore = own.adjusted;
+		// The round message names the official counts (and the rows the user set aside): the request that carries it is
+		// briefed with this digest. A send that starts no turn restores both (5.2절).
+		const briefedBefore = own.briefed;
+		own.briefed = this.#factsDigest(own);
+		// The decision's own numbers become the baseline this round is judged from; the witness carries across a round
+		// that named none, so a later result gate counts only a genuinely changed one.
+		const seen = own.lastSeen ?? own.progress;
+		if (seen !== undefined) own.progress = { ...seen, from: "round" };
+		own.adjusted = false;
+		// The rebind's demotion reaches the round it was kept for; this round's verdicts are under the new config.
+		delete own.rebindDemoted;
 		// Only a review repair needs a reviewer name; a lane or check repair round has no review to request.
 		const reviewer = usableRole(own.config, "reviewer")?.agent;
-		ui.notify(
-			own.maxRounds === undefined
-				? `검증되지 않은 변경이 있어 ${round}라운드를 시작합니다.`
-				: `검증되지 않은 변경이 있어 ${round}라운드를 시작합니다(최대 ${own.maxRounds}라운드).`,
-		);
+		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
+		// A review round carries Storm's own tree review task; every other round has none (4.3절 (나)).
+		const reviewBrief = decision.review === true && reviewer !== undefined ? this.#reviewBrief(own, gate, agents) : undefined;
+		const reviewAsksBefore = own.reviewAsks;
+		if (decision.review === true && reviewer !== undefined) {
+			if (reviewBrief === undefined) delete own.reviewTask;
+			else own.reviewTask = { text: reviewBrief };
+			own.reviewAsks = (own.reviewAsks ?? 0) + 1;
+		} else delete own.reviewTask;
 		this.#liveStatus(ctx, this.active());
 		own.awaitingRound = round;
 		this.#emitPhase(own);
@@ -6177,34 +7229,115 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// A round re-offers every answer still waiting for a verdict. While an approved reviewer still runs or holds a
 		// slot, its batch stays its own, so no answer goes to two reviewers; the next round re-offers it otherwise.
 		const reviewing =
-			(this.deps.agents?.(own.record.runId, own.sessionDir) ?? []).some(agent => agent.role === "reviewer" && agent.state === "running") ||
+			agents.some(agent => agent.role === "reviewer" && agent.state === "running") ||
 			reservedWorkers(own.record.runId).some(slot => slot.role === "reviewer");
 		if (!reviewing) delete own.answerHandout;
 		const load = this.#answerReviewLoad(own);
 		const treeObserved = own.treeObserved;
 		delete own.treeObserved;
+		// A review round drives one reviewer task and carries the brief Storm attaches to it; scoped answer batches
+		// ride along on the same reviewer turns.
+		const review =
+			decision.review === true && reviewer !== undefined
+				? {
+						reviewer,
+						...(reviewBrief === undefined ? {} : { brief: reviewBrief }),
+						...(load.answers > 0 ? { batches: { ...load, slots: this.#reviewerSlots(own) } } : {}),
+					}
+				: undefined;
 		const base = buildRoundMessage({
 			runId: own.record.runId,
 			round,
 			...(own.maxRounds === undefined ? {} : { maxRounds: own.maxRounds }),
 			gate,
+			official: officialLine(own.record),
+			...(own.setAside === undefined || own.setAside.size === 0 ? {} : { setAside: [...own.setAside] }),
 			...(reviewer !== undefined ? { reviewer } : {}),
-			stalled,
+			...(review !== undefined ? { review } : {}),
 			...(reviewer !== undefined && load.answers > 0 ? { answerReviews: { ...load, slots: this.#reviewerSlots(own) } } : {}),
 			...(treeObserved === undefined || treeObserved.length === 0 ? {} : { treeObserved }),
 			...(this.#directorReviewReady(own) ? { directorReview: true as const } : {}),
 		});
 		const extra = [...notes, ...(retryNote === undefined ? [] : [retryNote])].join("\n\n");
-		this.deps.pi.sendUserMessage(extra === "" ? base : `${base}\n\n${extra}`).catch((error: unknown) => {
+		const text = extra === "" ? base : `${base}\n\n${extra}`;
+		// A send that starts no turn is no round: whatever this message consumed goes back to what it was (4.5절).
+		const restore = (): void => {
 			// No turn started from this message: a later user turn must not be mistaken for the scheduled round.
 			if (own.awaitingRound === round) delete own.awaitingRound;
-			// The user interrupted the prompt's setup: no round started, so nothing about it is unverified progress.
+			// Nothing was sent, so the call that changes the tree never happened: judge the same round next time.
+			if (progressBefore === undefined) delete own.progress;
+			else own.progress = progressBefore;
+			if (briefedBefore === undefined) delete own.briefed;
+			else own.briefed = briefedBefore;
+			if (adjustedBefore === true) own.adjusted = true;
+			else delete own.adjusted;
+			// The review round did not go: its task was never attached and its ask is not counted.
+			delete own.reviewTask;
+			if (reviewAsksBefore === undefined) delete own.reviewAsks;
+			else own.reviewAsks = reviewAsksBefore;
+		};
+		if (this.#deliver(own, ctx, "round", text)) {
+			this.#watchDelivery(own, ctx, "round", restore, progressBefore);
+			return;
+		}
+		this.deps.pi.sendUserMessage(text).catch((error: unknown) => {
+			restore();
+			// The user interrupted the prompt's setup: no round started, so nothing about it is unverified progress, and
+			// Storm opens no turn of its own after it (4.6절).
 			if (promptDropped(error)) {
-				this.#stopSoon(own, "interrupted", ctx);
+				this.#enterWaiting(own, "interrupt");
 				return;
 			}
-			ui.notify(`라운드 메시지를 보내지 못했습니다: ${errorText(error)}`, "warning");
-			this.#stopSoon(own, "no-progress", ctx);
+			this.#enterWaiting(own, "send-failed");
+			// The round did not go: the baseline this message would have fixed does not stand, so the wait's own look
+			// sends the same round again instead of judging it against numbers no message moved (4.5절).
+			const baseline = progressBefore ?? own.lastSeen;
+			if (baseline !== undefined) own.progress = { ...baseline, from: "wait" };
+		});
+	}
+
+	/**
+	 * The tree review task a review round attaches to the approved reviewer's first call (4.3절 (나)): its open change
+	 * rows, the paths this run recorded, the changes no path covers, and the checks Storm runs itself. Absent when a tree
+	 * verdict has nothing to settle, as when only scoped answer submissions wait.
+	 */
+	#reviewBrief(own: OwnRun, gate: Extract<Gate, { state: "unverified" }>, agents: readonly AgentEntry[]): string | undefined {
+		const rows: ReviewBriefRow[] = [];
+		for (const row of own.record.results ?? []) {
+			if (row.scope === "excluded-by-user" || row.state === "accepted") continue;
+			const planned = this.#plannedResult(own, row.id);
+			if ((planned ?? row.contract)?.kind !== "change") continue;
+			rows.push({
+				id: row.id,
+				...(row.lane === undefined ? {} : { lane: row.lane }),
+				...(planned === undefined ? {} : { criterion: planned.criterion }),
+				...(planned?.path === undefined ? {} : { path: planned.path }),
+			});
+		}
+		const planLanes = new Map((own.record.plan?.lanes ?? []).map(lane => [lane.name, lane]));
+		const lanes: ReviewBriefLane[] = [];
+		const placed = new Set<string>();
+		// A worker the plan does not place, or whose lane recorded no file, leaves a change with no path Storm knows.
+		let unknownChanges = own.directorEdit === true ? 1 : 0;
+		for (const agent of agents) {
+			if ((agent.changes ?? 0) === 0) continue;
+			const lane = agent.lane === undefined || agent.lane === null ? undefined : planLanes.get(agent.lane);
+			if (lane === undefined || lane.files === undefined || lane.files.length === 0) {
+				unknownChanges += 1;
+				continue;
+			}
+			if (placed.has(lane.name)) continue;
+			placed.add(lane.name);
+			lanes.push({ name: lane.name, files: lane.files });
+		}
+		const required = own.config.requiredChecks?.map(check => check.name) ?? [];
+		return buildReviewBrief({
+			runId: own.record.runId,
+			gate,
+			rows,
+			...(lanes.length === 0 ? {} : { lanes }),
+			...(unknownChanges === 0 ? {} : { unknownChanges }),
+			...(required.length === 0 ? {} : { requiredChecks: required }),
 		});
 	}
 
@@ -6239,11 +7372,49 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		return Math.max(1, planned > 0 ? planned : workerRange("reviewer", own.config.roles.reviewer).max);
 	}
 
+	/**
+	 * Confirms the end a gate decided before anything irreversible happens (3.4절). Owned work still running keeps the
+	 * run open in a settlement wait and the end is judged again when nothing is left; a `verified` end re-reads its
+	 * proof once while the run can still be re-judged. A forced or limit end keeps the draining path.
+	 */
+	async #confirmEnd(own: OwnRun, reason: RunEndReason, ctx: ExtensionContext): Promise<void> {
+		if (this.#own !== own) return;
+		if (GATE_END_REASONS[reason] !== true) return this.#stop(own, reason, ctx);
+		if (this.#hasLiveWork(own)) return this.#waitSettlement(own, ctx);
+		// A rebind during the proof read below judges the rows again; this end is then no longer the decision's.
+		const epoch = own.rebindEpoch ?? 0;
+		if (reason === "verified") {
+			// The evidence read once more while the stop is still reversible: a row whose source vanished reopens here.
+			await this.#revokeUnlocatedAccepted(own);
+			if (this.#own !== own || own.ending !== undefined || own.inTurn) return;
+			if (this.#hasLiveWork(own)) return this.#waitSettlement(own, ctx);
+		}
+		const turns = own.record.turns ?? 0;
+		// One synchronous span after the last read: this run, nothing owned left, and the rows a `verified` end needs.
+		if (!this.#live(own, turns, epoch)) return;
+		if (this.#hasLiveWork(own)) return this.#waitSettlement(own, ctx);
+		const rows = own.record.results ?? [];
+		if (reason === "verified" && rows.some(row => row.scope !== "excluded-by-user" && row.state !== "accepted")) {
+			// The proof no longer covers the rows: never a verified label. The next look judges them as they are now.
+			this.#arm(own, ctx, this.#timings.roundDelayMs);
+			return;
+		}
+		await this.#stop(own, reason, ctx, true);
+	}
+
+	/** Keeps the gate's end open until owned work settles: scope, lease and ledger stay as they are (3.4절 1번). */
+	#waitSettlement(own: OwnRun, ctx: ExtensionContext): void {
+		own.settleEnd = true;
+		own.settleSince ??= this.deps.now();
+		this.#liveStatus(own.ctx, this.active());
+		this.#arm(own, ctx, this.#timings.drainPollMs);
+	}
+
 	/** Ends `own` for `reason` unless an earlier reason stands; a run that is no longer this session's is left alone. */
-	async #stop(own: OwnRun, reason: RunEndReason, ctx: ExtensionContext): Promise<void> {
+	async #stop(own: OwnRun, reason: RunEndReason, ctx: ExtensionContext, confirmed = false): Promise<void> {
 		if (this.#own !== own) return;
 		own.ending ??= reason;
-		await this.finish(own.ending, ctx);
+		await this.finish(own.ending, ctx, confirmed);
 	}
 
 	/** An automatic start becomes ordinary work only at its own tool's accepted reply. */
@@ -6260,9 +7431,15 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/** Ends this session's run (if any), writes its record and reports the summary. */
-	async finish(reason: RunEndReason, ctx?: ExtensionContext): Promise<RunRecord | undefined> {
+	async finish(reason: RunEndReason, ctx?: ExtensionContext, confirmed = false): Promise<RunRecord | undefined> {
 		// A queued run belongs to the session that shut down or switched; the next one starts clean.
-		if (reason === "shutdown") this.#pending = undefined;
+		if (reason === "shutdown") {
+			this.#pending = undefined;
+			// The session that owned the past-tense line and any unsent closing block is going away (5.4절).
+			this.#settled = undefined;
+			this.#disarmClosing();
+			this.#closingFacts = undefined;
+		}
 		const running = this.#finishing;
 		if (running !== undefined) return running;
 		// A start still awaiting must not continue in the session this run belonged to.
@@ -6281,6 +7458,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// A stopping run is no longer waiting on a dialog: the host either answered it or dropped it.
 		this.#clearUserWaits(own);
 		this.#emitPhase(own);
+		// A closing run is no longer waiting for the user: the open pause goes into `pausedMs` and the record keeps none.
+		this.#syncPause(own);
+		this.#exitWaiting(own);
 		const ledger = getLedgerRun(own.record.runId);
 		if (ledger) ledger.closing = true;
 		// Never throw away scope, lease or accounting while owned work is alive. The stopped run keeps them and a
@@ -6289,14 +7469,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#deferFinalize(own);
 			return undefined;
 		}
-		const task = (async () => {
-			let finalReason = own.ending ?? reason;
-			// What each row held before the drain recheck re-reads anything: a result that recheck reopens (an edited
-			// answer source, a reverted change) is still marked revoked in the final record.
-			const held = this.#heldStates(own);
-			if (finalReason === "verified" && own.drained === true) finalReason = await this.#recheckVerified(own);
-			return this.#finalize(own, finalReason, own.finishCtx, held);
-		})();
+		const task = this.#finalize(own, own.ending ?? reason, own.finishCtx, confirmed);
 		this.#finishing = task;
 		try {
 			return await task;
@@ -6308,7 +7481,6 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	/** Schedules the next look at this stopping run's owned work; the timer never holds the caller. */
 	#deferFinalize(own: OwnRun): void {
 		if (own.drainTimer !== undefined) return;
-		own.drained = true;
 		const polls = (own.drainPolls ?? 0) + 1;
 		own.drainPolls = polls;
 		if (!own.drainWarned && polls * this.#timings.drainPollMs > DRAIN_MAX_MS) {
@@ -6344,50 +7516,15 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const running = this.#finishing;
 		if (running !== undefined) return running;
 		if (this.#own !== own) return undefined;
-		const task = (async () => {
-			let finalReason = own.ending ?? "no-progress";
-			const held = this.#heldStates(own);
-			if (finalReason === "verified" && own.drained === true) finalReason = await this.#recheckVerified(own);
-			return this.#finalize(own, finalReason, own.finishCtx, held);
-		})();
+		const reason = own.ending;
+		if (reason === undefined) return undefined;
+		const task = this.#finalize(own, reason, own.finishCtx);
 		this.#finishing = task;
 		try {
 			return await task;
 		} finally {
 			if (this.#finishing === task) this.#finishing = undefined;
 		}
-	}
-
-	/**
-	 * A would-be verified run that drained rechecks the current tree and proof before keeping that label. A verdict or
-	 * check bound to the pre-drain tree is not replayed as authority for the tree that remains.
-	 */
-	async #recheckVerified(own: OwnRun): Promise<RunEndReason> {
-		await this.#revokeUnlocatedAccepted(own, true);
-		const now = await this.#treeAt(own.root, own.base);
-		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
-		const planLanes = this.#planLanes(own, agents);
-		await this.#refreshCheckedResults(own);
-		this.#refreshResultReviews(own, agents, now?.state);
-		await this.#refreshAnswerReviews(own, agents);
-		const coverage = this.#coverage(own, now?.state, planLanes);
-		const gate = reviewGate(
-			agents,
-			own.config,
-			{
-				...(own.tree !== undefined ? { start: own.tree } : {}),
-				...(now !== undefined ? { now: now.state } : {}),
-			},
-			coverage,
-			{ directorEdit: own.directorEdit === true },
-		);
-		if (gate.state === "passed") return own.planless === true && (own.record.results?.length ?? 0) === 0 ? NO_DECLARED_END_REASON : "verified";
-		if (gate.state === "none") {
-			if (gate.why === "no-changes") return "no-changes";
-			if (gate.why === "quick-only") return "unreviewed";
-			return "no-reviewer";
-		}
-		return "no-progress";
 	}
 
 	/** Forgets every dialog key of `own`: a settled, aborted, switched or finished run must not keep claiming a wait. */
@@ -6435,6 +7572,15 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (own.shownPhase === phase) return;
 		own.shownPhase = phase;
 		this.#liveStatus(own.ctx, this.active());
+	}
+
+	/** How many workers a settlement wait still waits on, for the status view; a wait on owned work counts at least one. */
+	#settlingWorkers(own: OwnRun): number {
+		const agents = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
+		const running = agents.filter(agent => agent.state === "running").length;
+		// A settlement, a check or a job batch is work a worker started even when no agent entry still says running.
+		const extra = own.settling.size + (own.checking !== undefined || own.jobBatch === true ? 1 : 0);
+		return Math.max(1, running + extra);
 	}
 
 	/** Whether this run still owns live work: a running agent, a running check, a settlement being evaluated, or a bound job. */
@@ -6839,14 +7985,14 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	}
 
 	/**
-	 * Writes the final record and releases the lease; only runs after owned work has settled. `heldBefore` is the row
-	 * baseline taken before a drain recheck, so a result that recheck already reopened is still marked revoked.
+	 * Writes the final record and releases the lease; only runs after owned work has settled. A `confirmed` end already
+	 * read its rows at the gate: only the full evidence re-read is skipped, never a close step.
 	 */
 	async #finalize(
 		own: OwnRun,
 		reason: RunEndReason,
 		ctx: ExtensionContext | undefined,
-		heldBefore?: ReadonlyMap<RunResult, RunResult["state"]>,
+		confirmed = false,
 	): Promise<RunRecord | undefined> {
 		if (this.#own !== own) return undefined;
 		// A settlement that entered `settleAttempt` after the caller's live-work check is still current evidence. Keep the
@@ -6855,20 +8001,19 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			this.#deferFinalize(own);
 			return undefined;
 		}
-		let integrationProjection: CandidateProjection | undefined;
-		if (own.integration !== undefined && this.deps.integration?.(own.sessionDir) !== undefined) {
-			own.finalizing = true;
-			integrationProjection = await this.project({ kind: "overview" }, this.#readWindow(), own.sessionDir).catch(() => undefined);
-		}
+		// The closing block is the last place the director notices can be read: the record and its stores go next (5.5절).
+		const notices = this.takeNotices();
 		const integrationState = own.integration;
 		this.#own = undefined;
 		clearWorkerSlots(own.record.runId);
 		// A late child event or dialog answer now finds no watcher for this run, so it cannot mark the next one.
 		phaseWatchers.delete(own.record.runId);
+		workerEndWatchers.delete(own.record.runId);
 		this.#clearUserWaits(own);
+		this.#clearDelivery(own);
 		delete own.awaitingRound;
 		delete own.roundInFlight;
-		delete own.checksOnlyEnd;
+		delete own.checksOnly;
 		this.#disarm(own);
 		if (own.drainTimer !== undefined) {
 			(this.deps.timers ?? REAL_TIMERS).clear(own.drainTimer);
@@ -6902,10 +8047,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		// What each row held before finalization touched it: a held result this step reopens is marked revoked. The
 		// marker classifies the closeout only; it is never evidence and is never carried into a continuation.
 		const held = new Map(this.#heldStates(own));
-		// A row the drain recheck already reopened keeps the state it held before that recheck.
-		for (const [row, state] of heldBefore ?? []) if (held.has(row)) held.set(row, state);
-		// No verified close can race an attempt whose terminal metadata never arrived: the row is unmet, and the run
-		// records the honest no-progress end instead of a stale verification label.
+		// No close may leave an attempt's terminal metadata unread: the row is unmet, and the record carries that state
+		// instead of the row's last accepted one.
 		await this.#dropUnchangedEndedTurns(own);
 		this.#closePendingAttempts(own);
 		this.#closeUnintegrated(own);
@@ -6913,9 +8056,9 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		this.#syncResults(own);
 		// Every final record carries current evidence, not the row's last accepted state: a later write may have
 		// reverted a shared change or removed the retained patch, even when the producing lane is no longer planned.
-		// Vanished evidence reopens the row and what consumed its version; a verified label additionally requires every
-		// row to still be accepted after that re-read.
-		await this.#revokeUnlocatedAccepted(own);
+		// Only a verified end confirmed at the gate read this already while the stop was still reversible; any other
+		// end re-reads here and marks the rows it reopens, its reason unchanged (3.4절 5번).
+		if (!(confirmed && reason === "verified")) await this.#revokeUnlocatedAccepted(own);
 		for (const row of own.record.results ?? []) {
 			const before = held.get(row);
 			if (row.finalized !== undefined || row.scope === "excluded-by-user" || before === undefined) continue;
@@ -6925,13 +8068,6 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				row.finalized = "revoked";
 			}
 		}
-		const finalRows = own.record.results ?? [];
-		const inScopeRows = finalRows.filter(row => row.scope !== "excluded-by-user");
-		// Excluded rows are not proof obligations, but they are never proof either: when every declared result was
-		// excluded, a gate with no in-scope result evidence must not turn into `verified`.
-		const onlyExcluded = finalRows.length > 0 && inScopeRows.length === 0;
-		let finalReason: RunEndReason =
-			reason === "verified" && (onlyExcluded || inScopeRows.some(row => row.state !== "accepted")) ? "no-progress" : reason;
 		const spawns = spawnsByRun.get(own.record.runId) ?? [];
 		forgetTrialSpawns(own.sessionDir, spawns.flatMap(spawn => (spawn.spawnKey === undefined ? [] : [spawn.spawnKey])));
 		const seen = this.deps.agents?.(own.record.runId, own.sessionDir) ?? [];
@@ -6956,13 +8092,12 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const record: RunRecord = {
 			...own.record,
 			endedAt: iso(this.deps.now()),
-			status: ledger?.exceeded ? "budget-exceeded" : END_STATUS[finalReason],
-			endReason: finalReason,
+			status: ledger?.exceeded ? "budget-exceeded" : END_STATUS[reason],
+			endReason: reason,
 			costUsd: ledger?.costUsd ?? own.record.costUsd,
 			costByModel: { ...(ledger?.costByModel ?? own.record.costByModel) },
 			spawns,
 			...(agents.length ? { agents } : {}),
-			...(own.closeout !== undefined ? { closeout: own.closeout } : {}),
 			// The run's own target and team snapshot: a later status or closeout must not read today's settings.
 			closeoutFacts: {
 				target: closeoutTargetName(own.root),
@@ -6980,7 +8115,6 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			own.auto === true &&
 			(record.endReason === "no-changes" || record.endReason === "verified") &&
 			!record.spawns.some(spawn => spawn.outcome === "blocked");
-		let resumable = false;
 		try {
 			await this.#liveWrite;
 			// Only runs this session recorded are ever cleaned later: its own store is not another session's.
@@ -7002,41 +8136,32 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			const protect = await protectedResumeRunIds(own.sessionDir).catch(() => []);
 			await pruneRuns(own.sessionDir, RUN_KEEP, protect);
 			if (cleaned.length) markAgentsCleaned(cleaned, this.deps.now(), own.sessionDir);
-			// A resume is offered only for the exact run the session's own trusted candidate search returns now, with
-			// the same ordering the resume path validates against. Read while the record and pointers are settled.
-			if (ctx !== undefined && !quietAuto && finalReason !== "shutdown" && resumableRun(record)) {
-				const candidate = await findResumeCandidate(own.sessionDir, { repoId: own.repoId, root: own.root }).catch(() => undefined);
-				resumable = candidate?.runId === record.runId;
-			}
 		} finally {
 			if (own.lease !== undefined) await this.#releaseLease(own.lease, ctx);
 		}
-		// The transcript record is the last word of a settled run: the record is on disk and no lease is held. A shutdown
-		// (or a switch, which ends as one) opens no new UI: the transcript it belonged to is already gone. A stable
-		// identity that differs from the one that directed the run is the same case even when the reason was not shutdown.
+		// The transcript record is the last word of a settled run: the record is on disk and no lease is held. The
+		// status line keeps the projection; a run that did not end cleanly owes one final facts turn (5.3절 (3), 5.4절).
+		const brief = closeoutBrief(record);
 		const showingSession = ctx === undefined ? undefined : closeoutSessionId(ctx);
 		const sameSession = own.sessionId === showingSession;
-		if (ctx !== undefined && finalReason !== "shutdown" && sameSession && !quietAuto) {
-			const brief = closeoutBrief(record, {
-				resumable,
-				...(integrationProjection === undefined || integrationProjection.kind === "not-recorded"
-					? {}
-					: { integration: integrationProjection }),
-			} as unknown as Parameters<typeof closeoutBrief>[1]);
-			if (brief.tier !== "none") {
-				// Numbers are offered only where this host can actually take a typed pick from this session's owner.
-				const interactive = ctx.mode === "tui" && ctx.hasUI;
-				const registered = interactive && brief.actions.length > 0 && rememberCloseoutReport(ctx, record.runId, brief.actions);
-				// A newer record without numbers must not leave an older card's numbers answerable.
-				if (!registered) resetCloseoutChoices(ctx);
-				try {
-					const view = renderCloseout(brief, registered);
-					this.deps.ui(ctx).record(CLOSEOUT_TITLE, view.markdown, { kind: "closeout", runId: record.runId, info: view.info });
-				} catch (error) {
-					if (registered) resetCloseoutChoices(ctx);
-					throw error;
-				}
-			}
+		// The past-tense line is what this session reads between runs; a quiet automatic probe leaves no line, and a
+		// shutdown or switch ends the session whose line it would be.
+		if (!quietAuto && reason !== "shutdown") this.#settled = { sessionId: own.sessionId, brief };
+		if (
+			ctx !== undefined &&
+			reason !== "shutdown" &&
+			sameSession &&
+			closeoutBriefing(record, brief, { deliverable: true, quiet: quietAuto }) === 1
+		) {
+			const seq = (own.factsSeq ?? 0) + 1;
+			const content = buildStormFacts({
+				run: record,
+				mode: "closeout",
+				seq,
+				digest: factsDigest(record, { ...(own.lastGate === undefined ? {} : { gate: own.lastGate }) }),
+				...(notices === undefined ? {} : { notices: notices.split("\n") }),
+			});
+			this.#scheduleClosingFacts(own.sessionId, ctx, content);
 		}
 		// What the run's shared entries described has ended with its record: they must not outlive it in a long-lived host.
 		// Agent rows are process state a later run may still write to, so only the session shutdown removes them.
@@ -7155,7 +8280,15 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	#writeLiveSnapshot(own: OwnRun): Promise<void> {
 		const write = this.#liveWrite.catch(() => undefined).then(async () => {
 			const live = this.active();
-			if (live !== undefined && this.#own === own) await writeRun(own.sessionDir, { ...live, updatedAt: iso(this.deps.now()) });
+			if (live === undefined || this.#own !== own) return;
+			// The record on disk holds no view-only fact: the round, the set-aside rows, the settlement wait and the
+			// review the wait owes are for the status line and `/storm status` only (6.1절, 6.2절).
+			const persisted: LiveRunRecord = { ...live };
+			delete persisted.runRound;
+			delete persisted.setAside;
+			delete persisted.settling;
+			delete persisted.reviewNeeded;
+			await writeRun(own.sessionDir, { ...persisted, updatedAt: iso(this.deps.now()) });
 		});
 		this.#liveWrite = write.catch(() => undefined);
 		return write;
@@ -7479,7 +8612,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (!sameKey(admission.slot.key, key) || admission.slot.ownerToken === "" || admission.slot.slotPath === "") {
 			return integrationUnknown("slot-invalid", "통합 수락의 네이티브 슬롯 소유가 이 키와 다릅니다.");
 		}
-		if (own.ending !== undefined || own.abort.signal.aborted || own.finalizing === true) {
+		if (own.ending !== undefined || own.abort.signal.aborted) {
 			return integrationUnknown("run-stopping", "실행이 끝나는 중이라 통합 수락을 준비하지 않았습니다.");
 		}
 
@@ -7565,7 +8698,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		}
 		if (state.status === "discarded") return integrationFail("admission-discarded", "폐기된 통합 수락은 게시할 수 없습니다.");
 		if (state.status === "committed") return integrationOk();
-		if (own.ending !== undefined || own.abort.signal.aborted || own.finalizing === true) {
+		if (own.ending !== undefined || own.abort.signal.aborted) {
 			return integrationFail("run-stopping", "실행이 끝나는 중이라 통합 수락을 게시하지 않았습니다.");
 		}
 		if (!this.#admissionCurrent(own, state)) return integrationFail("admission-superseded", "이 시도가 더 이상 현재 시도가 아니어서 통합 수락을 게시하지 않았습니다.");
@@ -8667,7 +9800,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		const refused = (problem: IntegrationProblem): IntegrationSelectionReply => ({ kind: "refused", problem });
 		if (ports === undefined) return refused(integrationProblem("integration-disabled", "이 호스트에서는 격리 통합을 선택하지 않습니다."));
 		if (own === undefined) return refused(integrationProblem("run-not-active", "진행 중인 실행이 없어 통합을 선택하지 않았습니다."));
-		if (own.ending !== undefined || own.abort.signal.aborted || own.finalizing === true) {
+		if (own.ending !== undefined || own.abort.signal.aborted) {
 			return refused(integrationProblem("run-stopping", "실행이 끝나는 중이라 통합을 선택하지 않았습니다."));
 		}
 		const ids = input.candidateIds;

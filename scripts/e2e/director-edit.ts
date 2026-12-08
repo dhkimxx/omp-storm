@@ -34,8 +34,8 @@ import { APPROVE } from "../../src/proposals/present.ts";
 import { DIRECTOR_EDIT_CAUSES, DIRECTOR_EDIT_LEAD } from "../../src/policy/director.ts";
 import { DIRECTOR_DRAIN_WARNING, DIRECTOR_EDITING, DIRECTOR_WRITE_LEAD } from "../../src/runtime/arbiter.ts";
 import { contractPlan, requiredResult } from "./contract-fixture.ts";
-import type { StormConfig } from "../../src/types.ts";
-import { cancelAll, choose, LlmCursor, type LlmEntry, prepare, type Rpc, startFakeLlm, type Step, type StormFiles, Suite, TRACKED_FILE, until } from "./harness.ts";
+import type { RunRecord, StormConfig } from "../../src/types.ts";
+import { cancelAll, choose, endedRun, LlmCursor, type LlmEntry, prepare, type Rpc, startFakeLlm, type Step, type StormFiles, Suite, TRACKED_FILE, until, waitingRun } from "./harness.ts";
 import { installProfile, runRequest, Sessions, setOmpSettings } from "./phase1-kit.ts";
 import { FACT_CLAIM, FACT_FILE, FACT_LINE, seedFact } from "./typed-fixture.ts";
 
@@ -85,7 +85,7 @@ async function noWriter(): Promise<void> {
 			const llm = new LlmCursor(env);
 			const before = files.runIds();
 			await rpc.prompt(runRequest(steps), 120_000);
-			const run = await files.finishedRun(before, 90_000);
+			const run = await closedRun(rpc, files, before, 90_000);
 			const main = llm.of("main");
 			const edit = answerOf(main, TRACKED_FILE);
 			const made = answerOf(main, "free-b.txt");
@@ -116,7 +116,7 @@ async function outsideTheTree(): Promise<void> {
 			const llm = new LlmCursor(env);
 			const before = files.runIds();
 			await rpc.prompt(runRequest(steps), 120_000);
-			const run = await files.finishedRun(before, 90_000);
+			const run = await closedRun(rpc, files, before, 90_000);
 			const main = llm.of("main");
 			const out = answerOf(main, outsideFile);
 			check("a write outside the work tree is refused as director-edit with the cause, and no file exists", refused(out, "director-edit") && out.includes(DIRECTOR_EDIT_LEAD) && out.includes(DIRECTOR_EDIT_CAUSES.outside("").slice(0, 8)) && !existsSync(outsideFile), out.slice(0, 400));
@@ -164,7 +164,7 @@ async function placedAndRunning(): Promise<void> {
 			const llm = new LlmCursor(env);
 			const before = files.runIds();
 			await rpc.prompt(runRequest(steps, 2), 150_000);
-			const run = await files.finishedRun(before, 150_000);
+			const run = await closedRun(rpc, files, before, 150_000);
 			const main = llm.of("main");
 			const placed = answerOf(main, "shell-d1.txt");
 			check("an edit beside the placed shell worker is refused as director-write and names the lane's placement", refused(placed, "director-write") && placed.includes(DIRECTOR_WRITE_LEAD) && placed.includes("'A' 레인 배치(시작 전)"), placed.slice(0, 400));
@@ -195,7 +195,7 @@ async function bothOrders(): Promise<void> {
 			const llm = new LlmCursor(env);
 			const before = files.runIds();
 			await rpc.prompt(runRequest(steps, 2), 150_000);
-			const run = await files.finishedRun(before, 150_000);
+			const run = await closedRun(rpc, files, before, 150_000);
 			const main = llm.of("main");
 			const first = answersTo(main, "order-o1.txt");
 			check("[edit, task]: the edit passes and writes its file", first !== undefined && first.calls.join() === "write,task" && !first.answers[0]?.includes("[storm:") && exists("order-o1.txt"), JSON.stringify(first)?.slice(0, 500));
@@ -223,7 +223,7 @@ async function pathOnlyWorker(): Promise<void> {
 			const llm = new LlmCursor(env);
 			const before = files.runIds();
 			await rpc.prompt(runRequest(steps, 2), 150_000);
-			const run = await files.finishedRun(before, 150_000);
+			const run = await closedRun(rpc, files, before, 150_000);
 			const main = llm.of("main");
 			const other = answerOf(main, "path-other.txt");
 			check("an edit of a file the worker does not hold passes beside the running path-only worker", !other.includes("[storm:") && read("path-other.txt") === "other file\n", other.slice(0, 400));
@@ -265,7 +265,7 @@ async function jobAndEdit(): Promise<void> {
 				const llm = new LlmCursor(env);
 				const before = files.runIds();
 				await rpc.prompt(runRequest(steps), 120_000);
-				const run = await files.finishedRun(before, 90_000);
+				const run = await closedRun(rpc, files, before, 90_000);
 				const first = answersTo(llm.of("main"), "job-edit-1.txt");
 				check("[edit, execute]: the edit passes", !first?.answers[0]?.includes("[storm:") && exists("job-edit-1.txt"), JSON.stringify(first)?.slice(0, 400));
 				// The host's order is: both hooks, then the message's own message_end, then the calls run. A hold that the message's own
@@ -307,7 +307,7 @@ async function checkAndEdit(): Promise<void> {
 				await until(() => (existsSync(marker) ? true : undefined), 90_000, "the required check's process to start");
 				const during = `E2E-STEPS ${JSON.stringify([write("chk-during.txt")])}`;
 				await rpc.turn(during, 60_000);
-				const run = await files.finishedRun(before, 120_000);
+				const run = await closedRun(rpc, files, before, 120_000);
 				const answer = answerOf(llm.of("main"), "chk-during.txt");
 				check("the edit made while the check's process ran is refused as director-write naming the required check, and wrote nothing", refused(answer, "director-write") && answer.includes("필수 검사") && !exists("chk-during.txt"), answer.slice(0, 500));
 				// The user's extra prompt is a second director turn inside the run; the run's own end then cancels what is still running.
@@ -323,6 +323,28 @@ async function checkAndEdit(): Promise<void> {
 /** The director's request for a step has reached the provider (the fake logs it before it answers, and a held step answers late). */
 const requested = (llm: LlmCursor, needle: string): boolean => llm.of("main").some(entry => JSON.stringify(entry.decision.all ?? [entry.decision]).includes(needle));
 
+/**
+ * The final record of the run this prompt opened: a run that ends on its own gives its end; one the lifecycle now
+ * leaves waiting for the user is closed with `/storm stop`, the only way a scenario ends it. A wait that would have
+ * continued is past a round delay first, so the stop never cuts a run short that was about to go on.
+ */
+async function closedRun(rpc: Rpc, files: StormFiles, before: ReadonlySet<string>, timeoutMs = 120_000): Promise<RunRecord> {
+	const opened = await until(() => files.runs().find(candidate => !before.has(candidate.runId)), 60_000, "the run to open");
+	await until(
+		() => {
+			const run = files.run(opened.runId);
+			return run !== undefined && (run.endedAt !== undefined || run.waiting !== undefined) ? run : undefined;
+		},
+		timeoutMs,
+		`run ${opened.runId} to wait or end`,
+	);
+	if (files.run(opened.runId)?.endedAt === undefined) {
+		await Bun.sleep(2_000);
+		if (files.run(opened.runId)?.endedAt === undefined) await rpc.prompt("/storm stop", 60_000);
+	}
+	return endedRun(files, opened.runId, 90_000);
+}
+
 async function holdsToTheNextCompletedAnswer(): Promise<void> {
 	await suite.step("hold: a clean turn is released at its own end; an unclean one (a refused or aborted edit in it) is kept until the director's next COMPLETED answer", async () => {
 		setOmpSettings(env, EDIT_MODE);
@@ -335,27 +357,44 @@ async function holdsToTheNextCompletedAnswer(): Promise<void> {
 			await sessions.open(cancelAll, async (rpc, files) => {
 				const llm = new LlmCursor(env);
 				const before = files.runIds();
-				rpc.send({ type: "prompt", message: runRequest(one.steps) });
+				rpc.send({ type: "prompt", message: runRequest(one.steps, 6) });
 				// The step after the edit is held by the fake provider for 8 s (or, for the aborted case, the probe holds the second
 				// call's hook for 8 s): the user's abort lands while it is.
 				await until(() => (requested(llm, one.name === "clean" ? FACT_FILE : one.name === "refused" ? FACT_FILE : "hook-delay-a2") ? true : undefined), 60_000, `the request after the ${one.name} edit`);
 				await Bun.sleep(one.name === "aborted" ? 2_000 : 500);
 				const abortedAt = Date.now();
 				rpc.send({ type: "abort" });
+				const opened = await until(() => files.runs().find(candidate => !before.has(candidate.runId)), 30_000, "the run to open");
+				// An aborted turn no longer ends the run: it waits for the user, and only `/storm stop` closes it.
+				const waiting = await waitingRun(files, opened.runId, "interrupt", 60_000);
+				check(`${one.name}: the aborted turn leaves the run open, waiting for the user`, waiting.status === "running" && waiting.endedAt === undefined && waiting.waiting?.cause === "interrupt", `${waiting.status}/${waiting.waiting?.cause ?? "?"} after ${Date.now() - abortedAt} ms`);
 				if (one.clean) {
-					const run = await files.finishedRun(before, 30_000);
-					check(`${one.name}: the turn's own end released the edit, so the run ended soon after the user's abort`, run.endedAt !== undefined && exists("hold-c1.txt"), `${run.status}/${run.endReason} after ${Date.now() - abortedAt} ms`);
-					return;
+					check(`${one.name}: the turn's own end released the edit, so its file is committed`, exists("hold-c1.txt"), `file=${exists("hold-c1.txt")}`);
+				} else {
+					// Not clean: the hold waits for a completed answer, and an aborted request is not one. A task asked for in the
+					// next turn is refused for write order, naming the director's own edit still standing.
+					const refusedTurn = `E2E-STEPS ${JSON.stringify([{ tasks: [{ name: "H", agent: "storm-quick", task: "Write", say: "E2E-CHILD-WRITE hold-refused.txt" }] }])}`;
+					await rpc.turn(refusedTurn, 90_000);
+					const refusedAnswer = answerOf(llm.of("main"), "hold-refused.txt");
+					check(`${one.name}: the kept hold still refuses the next task beside the director's own edit`, refused(refusedAnswer, "lane-write") && refusedAnswer.includes(DIRECTOR_EDITING), refusedAnswer.slice(0, 500));
+					check(`${one.name}: nothing was committed by a refused or never-run call`, !exists("hold-outside.txt") && !exists("hook-delay-a2.txt") && !exists("hold-refused.txt"), "");
 				}
-				// Not clean: the hold waits for a completed answer, and an aborted request is not one.
-				await Bun.sleep(10_000);
-				const live = files.runs().find(candidate => !before.has(candidate.runId));
-				check(`${one.name}: ten seconds after the abort the run has not ended: the hold is kept (no completed answer came)`, live !== undefined && live.endedAt === undefined, JSON.stringify({ status: live?.status, endReason: live?.endReason }));
-				check(`${one.name}: nothing was committed by a refused or never-run call`, !exists("hold-outside.txt") && !exists("hook-delay-a2.txt"), "");
-				// The director's next completed answer: the user's next message gets a normal reply, and that releases the hold.
-				await rpc.turn("hello", 90_000);
-				const run = await files.finishedRun(before, 60_000);
-				check(`${one.name}: the next completed answer ended the wait: the run ended`, run.endedAt !== undefined, `${run.status}/${run.endReason}`);
+				// The upload: a completed answer releases a kept hold, and a clean turn's end already has. Either way a task
+				// asked for now is placed, which is the reservation the hold would have refused.
+				const placedTurn = `E2E-STEPS ${JSON.stringify([{ tasks: [{ name: "H", agent: "storm-quick", task: "Write", say: "E2E-CHILD-WRITE hold-placed.txt" }] }])}`;
+				await rpc.turn(placedTurn, 120_000);
+				const placed = answerOf(llm.of("main"), "hold-placed.txt");
+				const live = files.run(opened.runId);
+				check(
+					`${one.name}: a task asked for after the hold is placed, not refused`,
+					!refused(placed, "lane-write") && placed.includes("Spawned agent") && live?.spawns.every(entry => entry.outcome !== "blocked") !== false,
+					`${placed.slice(0, 400)} spawns=${JSON.stringify(live?.spawns.map(entry => [entry.lane, entry.outcome]))}`,
+				);
+				// Only `/storm stop` closes a run the lifecycle leaves waiting.
+				await Bun.sleep(1_000);
+				await rpc.prompt("/storm stop", 60_000);
+				const run = await endedRun(files, opened.runId, 60_000);
+				check(`${one.name}: /storm stop closes it as the user's own stop`, run.status === "stopped" && run.endReason === "interrupted", `${run.status}/${run.endReason ?? "?"}`);
 			}, one.flags ?? []);
 		}
 	}, 420_000);

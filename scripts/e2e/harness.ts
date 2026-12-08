@@ -16,9 +16,9 @@ import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { APPROVE } from "../../src/proposals/present.ts";
 import { CLOSEOUT_TITLE } from "../../src/runtime/closeout.ts";
 import { sessionStoreDir } from "../../src/session-scope.ts";
-import type { Effort, RunSummary, RunRecord, StormConfig } from "../../src/types.ts";
+import type { Effort, RunSummary, RunRecord, StormConfig, WaitCause } from "../../src/types.ts";
 import { STORM_MARK } from "../../src/view/appearance.ts";
-import { CLOSEOUT_CHOICE_HINT, CLOSEOUT_STATUS_COMMAND } from "../../src/view/closeout.ts";
+import { CLOSEOUT_STATUS_COMMAND } from "../../src/view/closeout.ts";
 import type { LlmEntry, ScriptedTask, Step } from "./fake-llm.ts";
 import { Screen } from "./screen.ts";
 
@@ -31,8 +31,11 @@ export interface Frame {
 	title?: string;
 	options?: string[];
 	/** A session message on message frames, the text on a notice. */
-	message?: { customType?: string; content?: unknown; details?: unknown } | string;
+	message?: { customType?: string; content?: unknown; details?: unknown; display?: boolean } | string;
 	notifyType?: string;
+	/** A `setStatus` frame's line: the key and text the host drew (Storm uses `storm`). */
+	statusKey?: string;
+	statusText?: string;
 	sessionSettled?: boolean;
 	toolName?: string;
 	toolCallId?: string;
@@ -51,18 +54,17 @@ export function customMessage(frame: Frame): string | undefined {
 	return frame.type === "message_end" && typeof frame.message === "object" ? frame.message.customType : undefined;
 }
 
+/** The text a host last set for `key` through `setStatus`; Storm's own line is keyed `storm`. */
+export function statusText(frames: readonly Frame[], key = "storm"): string | undefined {
+	return frames.filter(frame => frame.type === "extension_ui_request" && frame.method === "setStatus" && frame.statusKey === key).at(-1)?.statusText;
+}
+
 // ── settled-run records (the closeout) ─────────────────────────────────────────────────────
 
 /** The title every settled-run record keeps, on the rich card and on its plain fallback alike. */
 export const CLOSEOUT_HEADING = CLOSEOUT_TITLE;
 /** The one pointer a closeout card leaves to the detail it no longer carries. */
 export const CLOSEOUT_DETAIL = CLOSEOUT_STATUS_COMMAND;
-
-/** A typed next action as the director submits it in `storm brief`; only `run` and `resume` ever receive a number. */
-export type BriefNext = { kind: "run"; task: string; why?: string } | { kind: "resume" } | { kind: "user"; text: string };
-export const runNext = (task: string, why?: string): BriefNext => (why === undefined ? { kind: "run", task } : { kind: "run", task, why });
-export const RESUME_NEXT: BriefNext = { kind: "resume" };
-export const userNext = (text: string): BriefNext => ({ kind: "user", text });
 
 /** The text of a session message: a plain string, or the joined text parts. */
 export function messageText(content: unknown): string {
@@ -106,26 +108,30 @@ export function closeoutBody(text: string): string[] {
 	return body.split("\n").map(line => line.trim()).filter(line => line !== "" && !/^#+$/.test(line));
 }
 
-/** Numbered offers (`1. …`, `- 2. …`) in a record body; the user-owned line is never numbered. */
-export function numberedOffers(lines: readonly string[]): string[] {
-	return lines.filter(line => /^(?:[-*]\s+)?[1-9][.)]\s/.test(line));
+/**
+ * Every closeout record after frame `from`, oldest first. A run's end is no longer drawn in the conversation, but a
+ * host may still record one; a scenario asserting "no closeout was posted" counts these, not every `storm-report`
+ * (notices share that custom type).
+ */
+export function closeoutRecords(frames: readonly Frame[], from = 0): StormRecord[] {
+	return stormRecords(frames, from).filter(record => record.details?.kind === "closeout");
 }
 
 /**
- * The directions a card offers, numbered or not: a host that registered no choice lists them as unnumbered direction
- * lines instead of numbers, so a test asserts the order and kind of what is offered, not one surface's numbering.
+ * The directions a card offers: a card lists them unnumbered, so a test asserts the order and kind of what is offered,
+ * not one surface's numbering.
  */
 export function offeredDirections(lines: readonly string[]): string[] {
-	return lines.filter(line => numberedOffers([line]).length === 1 || /^(?:[-*]\s+)?[^\s:]+ 방향:\s/.test(line));
+	return lines.filter(line => /^(?:[-*]\s+)?[^\s:]+ 방향:\s/.test(line));
 }
 
 /**
- * Whether a settled-run record is the compact one-line tier: one factual body line, no numbered offer, no choice
- * hint, no status pointer. A short clean run gets exactly this, and a card never does.
+ * Whether a settled-run record is the compact one-line tier: one factual body line, no offered direction, no status
+ * pointer. A short clean run gets exactly this, and a card never does.
  */
 export function isOneLineCloseout(record: StormRecord): boolean {
 	const body = closeoutBody(record.text);
-	return body.length === 1 && offeredDirections(body).length === 0 && !record.text.includes(CLOSEOUT_CHOICE_HINT) && !record.text.includes(CLOSEOUT_DETAIL);
+	return body.length === 1 && offeredDirections(body).length === 0 && !record.text.includes(CLOSEOUT_DETAIL);
 }
 
 /** Every object in a parsed JSON value, depth first; a session file's entry shape is the host's, not Storm's. */
@@ -455,7 +461,9 @@ export class Suite {
 	finish(): number {
 		const failed = this.#failed.length;
 		const seconds = ((Date.now() - this.#started) / 1000).toFixed(1);
+		const runs = recordSuiteRuns(this.env);
 		console.log(`\n${this.name}: ${this.#steps.length} scenarios, ${this.#checks} checks, ${this.#checks - failed} passed, ${failed} failed, ${seconds} s`);
+		console.log(`runs: ${runs.length} finished run(s) in ${join(this.env.work, "runs.jsonl")}`);
 		for (const name of this.#failed) console.log(`  FAILED ${name}`);
 		if (failed > 0 || process.env.E2E_KEEP) console.log(`work dir kept: ${this.env.work} (omp stderr and frames in logs/, model requests in llm.jsonl)`);
 		else rmSync(this.env.work, { recursive: true, force: true });
@@ -485,6 +493,39 @@ export class LlmCursor {
 	of(who: LlmEntry["who"]): LlmEntry[] {
 		return this.all().filter(entry => entry.who === who);
 	}
+}
+
+/** One `<storm-facts>` block a scripted model received, as its header says. */
+export interface FactsBlock {
+	run: string;
+	seq: number;
+	mode: string;
+	cause?: string;
+}
+
+/**
+ * The official-facts blocks the scripted model's requests carried, one per (run, seq), in the order first seen. A sent
+ * block stays in the conversation, so every later request of the run carries it too; the mode and cause are the
+ * block's own, which is what a scenario counts.
+ */
+export function factsOf(entries: readonly LlmEntry[]): FactsBlock[] {
+	const seen = new Map<string, FactsBlock>();
+	for (const entry of entries) {
+		for (const user of entry.users) {
+			for (const found of user.matchAll(/<storm-facts\b([^>]*)>/gu)) {
+				const attrs = new Map([...(found[1] ?? "").matchAll(/([\w-]+)="([^"]*)"/gu)].map(match => [match[1]!, match[2]!]));
+				const run = attrs.get("run");
+				if (run === undefined) continue;
+				const seq = Number(attrs.get("seq") ?? 0);
+				const key = `${run}:${seq}`;
+				if (seen.has(key)) continue;
+				const mode = attrs.get("mode") ?? "";
+				const cause = attrs.get("cause");
+				seen.set(key, { run, seq, mode, ...(cause === undefined ? {} : { cause }) });
+			}
+		}
+	}
+	return [...seen.values()];
 }
 
 // ── RPC driver ──────────────────────────────────────────────────────────────────────────
@@ -1057,6 +1098,57 @@ export class Tui {
 
 // ── what Storm writes ───────────────────────────────────────────────────────────────────
 
+/** One line of a suite's `<work>/runs.jsonl`: what one run of one of its sessions ended as. */
+export interface FinishedRunLine {
+	runId: string;
+	status: RunRecord["status"];
+	endReason: RunRecord["endReason"] | null;
+	turns: number;
+}
+
+/** The run ids already written per index file, so a waited run and the suite-end sweep never write it twice. */
+const recordedRuns = new Map<string, Set<string>>();
+
+/** Appends one finished run to `file` unless it is already there; returns whether it wrote the line. */
+export function recordFinishedRun(file: string, run: RunRecord): boolean {
+	const seen = recordedRuns.get(file) ?? new Set<string>();
+	recordedRuns.set(file, seen);
+	if (seen.has(run.runId)) return false;
+	seen.add(run.runId);
+	const line: FinishedRunLine = { runId: run.runId, status: run.status, endReason: run.endReason ?? null, turns: run.turns ?? 0 };
+	appendFileSync(file, `${JSON.stringify(line)}\n`);
+	return true;
+}
+
+/**
+ * Every run every session of this suite's isolated profile finished, one line each in `<work>/runs.jsonl`. The end
+ * sweep catches runs no scenario waited on; the write happens before a green `finish` removes the work dir.
+ */
+export function recordSuiteRuns(env: E2eEnv): FinishedRunLine[] {
+	const root = join(env.agentDir, "storm", "sessions");
+	const file = join(env.work, "runs.jsonl");
+	if (!existsSync(root)) return [];
+	const lines = new Map<string, FinishedRunLine>();
+	for (const session of readdirSync(root, { withFileTypes: true })) {
+		if (!session.isDirectory()) continue;
+		const dir = join(root, session.name, "state", "runs");
+		if (!existsSync(dir)) continue;
+		for (const name of readdirSync(dir)
+			.filter(name => name.startsWith("run-") && name.endsWith(".json"))
+			.sort()) {
+			try {
+				const run = JSON.parse(readFileSync(join(dir, name), "utf8")) as RunRecord;
+				if (run.endedAt === undefined) continue;
+				recordFinishedRun(file, run);
+				lines.set(run.runId, { runId: run.runId, status: run.status, endReason: run.endReason ?? null, turns: run.turns ?? 0 });
+			} catch {
+				// A record rewritten while the sweep reads it is picked up by the run's own wait or the next suite.
+			}
+		}
+	}
+	return [...lines.values()];
+}
+
 /**
  * Readers of what one native session owns. Everything Storm persists lives under
  * `<agentDir>/storm/sessions/<sha256(sessionId)>`: config at the top, run state under `state/`, automatic delegation
@@ -1073,10 +1165,13 @@ export class StormFiles {
 	readonly stateDir: string;
 	readonly indexFile: string;
 	readonly approvalsRoot: string;
+	/** `<work>/runs.jsonl`: the suite's one-line record of every finished run, written as runs are seen. */
+	readonly runsFile: string;
 
 	constructor(env: E2eEnv, sessionId: string) {
 		this.sessionId = sessionId;
 		this.sessionDir = sessionStoreDir(env.agentDir, sessionId);
+		this.runsFile = join(env.work, "runs.jsonl");
 		this.configFile = join(this.sessionDir, "config.json");
 		this.autoFile = join(this.sessionDir, "auto-delegation.json");
 		this.stateDir = join(this.sessionDir, "state");
@@ -1145,7 +1240,9 @@ export class StormFiles {
 		return until(
 			() => {
 				const run = this.runs().find(candidate => !before.has(candidate.runId) && candidate.status !== "running" && candidate.endedAt !== undefined);
-				return run && this.index().some(line => line.runId === run.runId) ? run : undefined;
+				if (!run || !this.index().some(line => line.runId === run.runId)) return undefined;
+				recordFinishedRun(this.runsFile, run);
+				return run;
 			},
 			timeoutMs,
 			"a new run to end",
@@ -1155,6 +1252,38 @@ export class StormFiles {
 	runIds(): Set<string> {
 		return new Set(this.runs().map(run => run.runId));
 	}
+}
+
+/**
+ * Waits for `runId` to end and returns its final record from disk. The index line is written last, so when it is there
+ * everything a run's end writes is on disk; the suite's one-line record is written as well.
+ */
+export function endedRun(files: StormFiles, runId: string, timeoutMs = 120_000): Promise<RunRecord> {
+	return until(
+		() => {
+			const run = files.run(runId);
+			if (run === undefined || run.status === "running" || run.endedAt === undefined) return undefined;
+			if (!files.index().some(line => line.runId === runId)) return undefined;
+			recordFinishedRun(files.runsFile, run);
+			return run;
+		},
+		timeoutMs,
+		`run ${runId} to end`,
+	);
+}
+
+/** Waits until `runId` is a running record in a wait (of `cause` when given), and returns it. */
+export function waitingRun(files: StormFiles, runId: string, cause?: WaitCause, timeoutMs = 60_000): Promise<RunRecord> {
+	return until(
+		() => {
+			const run = files.run(runId);
+			if (run?.status !== "running" || run.endedAt !== undefined || run.waiting === undefined) return undefined;
+			if (cause !== undefined && run.waiting.cause !== cause) return undefined;
+			return run;
+		},
+		timeoutMs,
+		`run ${runId} to wait${cause === undefined ? "" : ` (${cause})`}`,
+	);
 }
 
 /** `provider/id[:effort]` → the id the provider is asked for. */

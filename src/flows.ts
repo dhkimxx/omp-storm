@@ -51,7 +51,7 @@ import { applySlotPick, entryForPick, modelSlotRows, slotCurrent } from "./setup
 import { type ModelEntry, parseModelEntry } from "./selector.ts";
 import { isApproved, loadProjectState, type ProjectEnv, type ProjectState } from "./state.ts";
 import type { RunRequestResult } from "./tool/host.ts";
-import type { AgentEntry, AnalysisContext, ApprovalScope, ConfigLoad, ExplicitSettings, FormData, InfoLine, ModelInfo, Proposal, ProposalKind, RoleId, RollbackOption, RunRecord, RunSpec, StatusView, StormConfig, TrialView, UiChoiceRow, UiContext, UiPort } from "./types.ts";
+import type { AgentEntry, AnalysisContext, ApprovalScope, ConfigLoad, ExplicitSettings, FormData, InfoLine, LiveRunRecord, ModelInfo, Proposal, ProposalKind, RoleId, RollbackOption, RunRecord, RunSpec, StatusView, StormConfig, TrialView, UiChoiceRow, UiContext, UiPort } from "./types.ts";
 
 export interface FlowEnv extends ProjectEnv {
 	ompBin: string;
@@ -60,8 +60,8 @@ export interface FlowEnv extends ProjectEnv {
 	registry: { getAll(kind?: string): unknown[]; getAvailable(kind?: string): unknown[] };
 	activeTools: string[];
 	now: () => number;
-	/** The Storm run active in this session, for status. */
-	activeRun?: () => RunRecord | undefined;
+	/** The Storm run active in this session, for status, with the controller's view-only fields attached. */
+	activeRun?: () => LiveRunRecord | undefined;
 	/** The live phase of that run, for views; undefined when the controller cannot say. Never persisted. */
 	activePhase?: () => RunPhase | undefined;
 	/** The current graph's aliases, from that run's live timeline. */
@@ -86,6 +86,11 @@ export interface FlowEnv extends ProjectEnv {
 	stillOwner: () => boolean;
 	/** Starts a run in this session; absent where the caller cannot start one. */
 	startRun?: (spec: RunSpec) => Promise<RunRequestResult>;
+	/**
+	 * Ends the run this session has open, revoking its unstarted work first, and reports the outcome in the user's
+	 * surface. Only the user's own live terminal hands it over; absent where no run can be ended.
+	 */
+	stopRun?: () => Promise<void>;
 	/** The user's opt-in to automatic delegation for this session: the director may then continue an interrupted run. */
 	autoEnabled?: () => boolean;
 	/** What the host can tell for the preflight report (modes, isolation, credentials); absent where it cannot say. */
@@ -743,6 +748,9 @@ async function statusView(env: FlowEnv, state: ProjectState, opts: { quota: bool
 	]);
 	const usage = readUsage({ dbPath: env.statsDb ?? statsDbPath(), windowDays: 1, now });
 	const run = env.activeRun?.();
+	// The live run's view-only facts (round in flight, set-aside rows, settlement wait, owed review) are the status
+	// view's own fields; the renderer reads them there, not off the record.
+	const { runRound, setAside, settling, reviewNeeded } = run ?? {};
 	/** Only an active run has a phase; an absent callback or undefined means no phase is claimed. */
 	const runPhase = run ? env.activePhase?.() : undefined;
 	const agents = env.agents?.() ?? [];
@@ -764,6 +772,10 @@ async function statusView(env: FlowEnv, state: ProjectState, opts: { quota: bool
 		...(quota ? { quota } : {}),
 		...(run ? { run } : {}),
 		...(runPhase ? { runPhase } : {}),
+		...(runRound !== undefined ? { runRound } : {}),
+		...(setAside !== undefined ? { setAside } : {}),
+		...(settling !== undefined ? { settling } : {}),
+		...(reviewNeeded !== undefined ? { reviewNeeded } : {}),
 		...(last ? { lastRun: last } : {}),
 		...(trials.length ? { trials } : {}),
 		...(quotaMarks.length ? { quotaMarks } : {}),
@@ -1069,6 +1081,7 @@ async function rollbackFlow(env: FlowEnv, ui: UiPort, state: ProjectState, optio
 }
 
 const MENU = {
+	stop: "지금 실행 끝내기",
 	resume: "끝나지 않은 실행 이어 가기",
 	status: "전체 현황",
 	agents: "워커 찾기",
@@ -1087,6 +1100,7 @@ const MENU = {
  * here; its label and description only say what the row does and show the state it acts on.
  */
 const HUB = {
+	stop: "stop",
 	resume: "resume",
 	status: "status",
 	agents: "agents",
@@ -1309,10 +1323,19 @@ export async function hubFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 	]);
 	if (stopIfStale(env, ui)) return false;
 	// Read again after the awaits: a run that started meanwhile makes the menu a busy one and its resume candidate stale.
-	const busy = env.activeRun?.() !== undefined;
+	const open = env.activeRun?.();
+	const busy = open !== undefined;
 	const resume = busy ? undefined : candidate;
 	const adjustable = ui.reportAction !== undefined && env.resultAdjustment !== undefined && offeredAdjustments(env.resultAdjustment) !== undefined;
 	const rows: UiChoiceRow[] = [];
+	// An open run is ended here before anything else, and the row says whether it is waiting for the user (9.1절).
+	if (open !== undefined && env.stopRun) {
+		rows.push({
+			value: HUB.stop,
+			label: MENU.stop,
+			description: `실행(${visible(open.runId)}) · ${open.waiting === undefined ? "진행 중" : "지시 대기"}`,
+		});
+	}
 	// The trusted candidate from the same read as the panel decides whether a resume row exists at all.
 	if (resume) rows.push({ value: HUB.resume, label: MENU.resume, description: resumeRunLine(resume).replace(/^- /, "") });
 	rows.push({ value: HUB.status, label: MENU.status, description: "/storm status" });
@@ -1338,7 +1361,8 @@ export async function hubFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 		...(info.length ? { info } : {}),
 	});
 	if (stopIfStale(env, ui)) return false;
-	if (choice === HUB.resume && resume) {
+	if (choice === HUB.stop && env.stopRun) await env.stopRun();
+	else if (choice === HUB.resume && resume) {
 		if (env.activeRun?.() !== undefined) ui.notify(RESUME_BUSY, "warning");
 		else await startResume(env, ui, resume);
 	} else if (choice === HUB.status) await statusFlow(env, ui);
@@ -1409,6 +1433,13 @@ async function startResume(env: FlowEnv, ui: UiPort, run: RunRecord & { request:
  * same start the menu's first option makes. `said` is what the user typed, kept as a note beside the old request.
  */
 export async function resumeFlow(env: FlowEnv, ui: UiPort, said?: string): Promise<void> {
+	// A run this session has open continues from the user's next message in the conversation; resuming another one
+	// here would be a second run, so this is not an error (4.11절 7번, 9.1절).
+	const open = env.activeRun?.();
+	if (open !== undefined) {
+		ui.notify(`열려 있는 실행(${visible(open.runId)})이 지시를 기다립니다. 대화창에 말하면 이어집니다.`);
+		return;
+	}
 	const state = await loadProjectState(env);
 	const resume = await findResumeCandidate(state.sessionDir, { repoId: state.repo.repoId, root: state.repo.root });
 	if (!resume) {

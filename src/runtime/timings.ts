@@ -22,6 +22,11 @@ export interface StormTimings {
 	/** How long after a round ends Storm looks whether to send the next. */
 	roundDelayMs: number;
 	/**
+	 * How long a hidden round, handoff or adjustment may sit without opening a turn before its send is a failure
+	 * (6.5절). `sendMessage` reports no rejection, so only the absence of `agent_start` tells.
+	 */
+	roundStartMs: number;
+	/**
 	 * How long a consumer's admission may wait for an already-started settlement of its prerequisite. A native delivery
 	 * often lands just before the next tool call: without this barrier the consumer would read the previous pending row
 	 * and be refused for a result that is being written in the same tick.
@@ -57,6 +62,7 @@ export const DEFAULT_TIMINGS: StormTimings = Object.freeze({
 	drainPollMs: 1_000,
 	holdMs: 5_000,
 	roundDelayMs: 800,
+	roundStartMs: 10_000,
 	settleWaitMs: 1_000,
 	writeWaitMs: 1_500,
 	writeWaitStepMs: 50,

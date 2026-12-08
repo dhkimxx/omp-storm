@@ -1394,6 +1394,10 @@ export function spawnKeyMismatchReason(spawnKey: string): string {
 	return `스폰 키(${spawnKey})가 이 실행의 대기 중인 배치와 정확히 같지 않아 자식 스폰을 허용하지 않았습니다. 같은 task 호출을 다시 보내 새 배치를 만드세요.`;
 }
 
+/** Said when a late spawn hook names a placement the user's Esc revoked: the item must not start after the interrupt (4.6절, G4). */
+export const CALL_INTERRUPTED =
+	"The user interrupted this turn before the item started. Do not resend it unless the user asks again.";
+
 /** Said when the hook's policy is wider than what the placement reserved (R3). */
 export const PLACEMENT_CHANGED_REASON =
 	"설정이 배치 뒤에 바뀌었습니다. 이 자식의 승인된 권한이 배치 때 예약한 쓰기 범위보다 넓어 스폰을 허용하지 않았습니다. 같은 task 호출을 다시 보내 새 배치를 만드세요.";
@@ -1631,13 +1635,26 @@ export class RunLanes {
 	/** Follow-up admission tokens; only a failed preflight releases the write/capacity reservations it created. */
 	readonly #followTokens = new Map<
 		string,
-		{ key?: string; created: boolean; capacityKey?: string; lane?: string; reservation?: WriteReservation; holdLane?: string; holdId?: number; noted?: true }
+		{
+			key?: string;
+			created: boolean;
+			/** The director call that delivered this wake, so an interrupt can name it to the extension. */
+			callId?: string;
+			capacityKey?: string;
+			lane?: string;
+			reservation?: WriteReservation;
+			holdLane?: string;
+			holdId?: number;
+			noted?: true;
+		}
 	>();
 	/**
 	 * The director's tool calls whose placement made a reservation and whose end Storm has not seen. A worker of such a call
 	 * that settles is not free yet: the host is still cancelling and reaping what the worker left, inside that call.
 	 */
 	readonly #openCalls = new Set<string>();
+	/** Spawn handles an interrupted turn released: a late hook for one must not start. Kept for the run's life. */
+	readonly #revokedKeys = new Set<string>();
 	/**
 	 * The target this run's shared writers use and the synchronous state of its unresolved integration fence. Absent
 	 * for phase-3 callers and tests: those keep the old table semantics. When present, every shared writer and the
@@ -2240,19 +2257,57 @@ export class RunLanes {
 	 * Returns the spawn handles it released, so the caller can free any slot those handles took.
 	 */
 	releaseCall(callId: string, running?: ReadonlySet<string>): string[] {
-		const names: string[] = [];
+		return this.#releaseUnstarted(callId, running).handles;
+	}
+
+	/**
+	 * The user's Esc revoked everything this turn only placed: every batch item and follow-up admission no worker has
+	 * started, whatever call made it. Started workers keep their place, and so do the director's own command holds.
+	 * Returns the call ids and spawn handles it released; the handles are remembered so a late hook for one answers
+	 * `CALL_INTERRUPTED` instead of an internal correlation refusal (4.6절, G4).
+	 */
+	revokePending(running?: ReadonlySet<string>): { callIds: string[]; handles: string[] } {
+		return this.#releaseUnstarted(undefined, running);
+	}
+
+	/** This spawn key was released by an interrupted turn: its late spawn hook must not start it. */
+	wasRevoked(spawnKey: string): boolean {
+		return this.#revokedKeys.has(spawnKey);
+	}
+
+	/**
+	 * Releases every placement and unstarted follow-up admission of one call (`callId`) or of the whole run (absent).
+	 * One call's failure and the user's interrupt do the same work; only the match differs.
+	 */
+	#releaseUnstarted(
+		callId: string | undefined,
+		running: ReadonlySet<string> | undefined,
+	): { callIds: string[]; handles: string[] } {
+		const matches = (id: string | undefined): boolean => (callId === undefined ? true : id === callId);
+		const handles: string[] = [];
+		const calls = new Set<string>();
+		const released = (name: string | undefined, call: string | undefined): void => {
+			if (name !== undefined) {
+				handles.push(name);
+				// Only the interrupt remembers the key: a failed call still answers with its correlation reason.
+				if (callId === undefined) this.#revokedKeys.add(name);
+			}
+			if (call !== undefined) calls.add(call);
+		};
 		for (const [lane, hold] of this.#held) {
-			if (hold.callId !== callId || hold.started === true) continue;
+			if (hold.started === true || !matches(hold.callId)) continue;
 			this.#held.delete(lane);
-			if (hold.name !== undefined) names.push(hold.name);
+			released(hold.name, hold.callId);
 		}
 		// The call failed or was cancelled: its failure is no receipt for a worker that settled inside it, and a command of the
 		// director keeps its hold (a timeout or an abort is a teardown asked for, not an empty tree); `callEnded` decides those.
 		// A note that failed was not delivered: the worker's reservation is what it was before.
-		for (const reservation of this.#writes.values()) if (reservation.note?.callId === callId) this.#takeBackNote(reservation);
+		for (const reservation of this.#writes.values()) {
+			if (reservation.note?.callId !== undefined && matches(reservation.note.callId)) this.#takeBackNote(reservation);
+		}
 		for (const [key, reservation] of this.#writes) {
 			if (reservation.kind !== undefined) continue;
-			if (reservation.callId !== callId || (reservation.agentId !== undefined && reservation.awaiting !== true)) continue;
+			if (!matches(reservation.callId) || (reservation.agentId !== undefined && reservation.awaiting !== true)) continue;
 			// A follow-up whose call ended in an error after omp had delivered it: if the woken turn is already running (the
 			// agent list says so before this table heard of its start) it is a live writer and keeps its place (R-G1 question 5).
 			if (reservation.agentId !== undefined && running?.has(reservation.agentId) === true) {
@@ -2261,22 +2316,33 @@ export class RunLanes {
 				continue;
 			}
 			this.#writes.delete(key);
-			if (reservation.name !== undefined) names.push(reservation.name);
+			released(reservation.name, reservation.callId);
 			// An awaiting follow-up reopened the worker's authority; its call failed, so that authority ends with it.
 			this.#ended(reservation.agentId, reservation.lane, "call-failed");
 		}
 		// A placement of this call that had lapsed must not come back when its worker starts late: the call failed.
 		for (const [key, reservation] of this.#lapsed) {
-			if (reservation.callId !== callId) continue;
+			if (!matches(reservation.callId)) continue;
 			this.#lapsed.delete(key);
-			if (reservation.name !== undefined) names.push(reservation.name);
+			released(reservation.name, reservation.callId);
 		}
-		for (const [name, assignment] of this.#assigned) {
-			if (assignment.callId !== callId) continue;
-			this.#assigned.delete(name);
-			names.push(name);
+		for (const [handle, assignment] of this.#assigned) {
+			if (!matches(assignment.callId)) continue;
+			this.#assigned.delete(handle);
+			released(handle, assignment.callId);
 		}
-		return [...new Set(names)];
+		// A follow-up admission that woke no turn is revoked too, including one that reserved no write (a read-only
+		// wake still took a native place the extension must free): its own token is the only record of the call.
+		if (callId === undefined) {
+			for (const [token, entry] of this.#followTokens) {
+				if (entry.capacityKey !== undefined && running?.has(entry.capacityKey) === true) continue;
+				if (entry.reservation !== undefined && entry.reservation.awaiting !== true) continue;
+				if (entry.holdLane !== undefined && this.#held.get(entry.holdLane)?.started === true) continue;
+				this.#followTokens.delete(token);
+				released(undefined, entry.callId);
+			}
+		}
+		return { callIds: [...calls], handles: [...new Set(handles)] };
 	}
 
 	/**
@@ -2948,7 +3014,13 @@ export class RunLanes {
 			: undefined;
 		if (scope.kind === "read" || scope.kind === "private") {
 			if (slot !== undefined) reserveWorkerSlot(slot);
-			this.#followTokens.set(token, { created: false, ...holdFollow(), ...(capacityKey === undefined ? {} : { capacityKey }), ...(lane === undefined ? {} : { lane: lane.name }) });
+			this.#followTokens.set(token, {
+				created: false,
+				...(input.callId === undefined ? {} : { callId: input.callId }),
+				...holdFollow(),
+				...(capacityKey === undefined ? {} : { capacityKey }),
+				...(lane === undefined ? {} : { lane: lane.name }),
+			});
 			// An unplanned private worker holds no shared reservation; the `private:` mark lets its new turn write
 			// inside its checkout, as the fresh spawn's does (D10/R7).
 			const hold = scope.kind === "private" && lane === undefined ? `private:${input.agentId}` : undefined;
@@ -2973,7 +3045,15 @@ export class RunLanes {
 		};
 		this.#writes.set(key, reservation);
 		if (slot !== undefined) reserveWorkerSlot(slot);
-		this.#followTokens.set(token, { key, reservation, created: existing === undefined, ...holdFollow(), ...(capacityKey === undefined ? {} : { capacityKey }), ...(lane === undefined ? {} : { lane: lane.name }) });
+		this.#followTokens.set(token, {
+			key,
+			reservation,
+			created: existing === undefined,
+			...(input.callId === undefined ? {} : { callId: input.callId }),
+			...holdFollow(),
+			...(capacityKey === undefined ? {} : { capacityKey }),
+			...(lane === undefined ? {} : { lane: lane.name }),
+		});
 		return { ok: true, token, hold: key, ...(capacityKey === undefined ? {} : { reserved: true }), ...(notes.length === 0 ? {} : { notes }) };
 	}
 

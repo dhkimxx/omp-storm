@@ -879,7 +879,7 @@ describe("closeout records", () => {
 		userActions: [],
 		actions: [{ kind: "resume", label: "이어 가기" }],
 	} as const;
-	const { markdown, info } = renderCloseout(BRIEF, true);
+	const { markdown, info } = renderCloseout(BRIEF);
 	const style = { kind: "closeout", runId: "run-7", info } as const;
 
 	for (const mode of ["tui", "rpc"] as const) {
@@ -1160,4 +1160,29 @@ describe("accepting on a small terminal", () => {
 		await resetFlow(env, reset.ui);
 		expect(reset.dialogs[0]?.context.consent).toEqual(expect.arrayContaining(reset.dialogs[0]!.options.slice(0, -1)));
 	});
+});
+
+test("a settlement wait past its patience names the workers still holding the end", () => {
+	const live = new LiveStatus({ now: () => Date.now(), laneView: () => false });
+	let mounted: TuiView | undefined;
+	const liveCtx = {
+		mode: "tui",
+		hasUI: true,
+		agent: { kind: "main", id: "main", name: "main" },
+		ui: {
+			setStatus() {},
+			setWidget(_key: string, content: ExtensionUiFactory | undefined) {
+				mounted?.dispose();
+				mounted = content === undefined ? undefined : mountWidget(content, { columns: 100, rows: 40 });
+			},
+		},
+	} as unknown as ExtensionContext;
+	const record = { ...runRecord({ runId: "run-settling", status: "running" }), settling: { workers: 3, since: "2026-11-20T09:00:00.000Z" } };
+	try {
+		live.show(liveCtx, record, "workers");
+		expect(mounted?.text()).toContain("마무리 대기 · 워커 3");
+	} finally {
+		live.clear();
+		mounted?.dispose();
+	}
 });

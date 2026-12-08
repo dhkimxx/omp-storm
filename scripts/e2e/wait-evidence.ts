@@ -42,7 +42,6 @@ import {
 	TEAM_PROVIDERS,
 	TRACKED_FILE,
 	TRACKED_TEXT,
-	until,
 } from "./harness.ts";
 import { FACT_CLAIM, FACT_FILE, FACT_LINE, FACT_TEXT, seedFact } from "./typed-fixture.ts";
 
@@ -97,13 +96,8 @@ const trackedAnswer = (id: string) =>
 async function runOf(rpc: Rpc, files: StormFiles, message: string): Promise<RunRecord> {
 	const before = files.runIds();
 	await rpc.prompt(message);
-	const run = await files.finishedRun(before);
-	const reported = (): true | undefined => {
-		const lastTurn = rpc.frames.findLastIndex(frame => frame.type === "agent_end");
-		return rpc.frames.slice(lastTurn + 1).some(frame => customMessage(frame) === "storm-report") ? true : undefined;
-	};
-	await until(reported, 60_000, `the report of ${run.runId}`);
-	return run;
+	// A run's end is written to disk and its index line last; the conversation gets no closeout record to wait for.
+	return files.finishedRun(before, 180_000);
 }
 
 /** Tool results of native `wait` calls, in order; only a `details.op:"wait"` frame is read. */

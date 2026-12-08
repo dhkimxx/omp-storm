@@ -36,12 +36,18 @@ function carried(run: RunRecord): GoalCarry | undefined {
 	return { firstRunId, runs: count(value.runs), usd: amount(value.usd), ms: amount(value.ms), turns: count(value.turns) };
 }
 
-/** How long a run was active: up to its end, or for a run whose process died, up to its last live write. */
-export function activeMs(run: RunRecord): number {
+/**
+ * How long a run was active (ms): wall time to its end, or to `now` when given, or to its last live write, less every
+ * pause spent waiting for the user. A waiting record subtracts the pause still open. Never negative.
+ */
+export function activeMs(run: RunRecord, now?: number): number {
 	const start = time(run.startedAt);
 	if (start === undefined) return 0;
-	const end = time(run.endedAt) ?? time(run.updatedAt) ?? start;
-	return amount(end - start);
+	const end = time(run.endedAt) ?? (now !== undefined ? now : time(run.updatedAt)) ?? start;
+	const paused = amount(run.pausedMs);
+	const idle = run.status === "running" ? time(run.waiting?.idleSince) : undefined;
+	const open = idle === undefined ? 0 : Math.max(0, end - idle);
+	return amount(end - start - paused - open);
 }
 
 /** What a resume of `parent` carries: the parent's own carry plus the parent's own use. */
@@ -63,8 +69,7 @@ export function carryGoal(parent: RunRecord): GoalCarry {
 export function goalTotals(run: RunRecord, now: number): GoalTotals | undefined {
 	const carry = carried(run);
 	if (carry === undefined) return undefined;
-	const start = time(run.startedAt);
-	const own = run.status === "running" ? (start === undefined ? 0 : amount(now - start)) : activeMs(run);
+	const own = run.status === "running" ? activeMs(run, now) : activeMs(run);
 	return {
 		runs: count(carry.runs + 1),
 		usd: amount(carry.usd + amount(run.costUsd)),

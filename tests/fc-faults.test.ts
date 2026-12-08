@@ -16,7 +16,7 @@ import { noteRunSpawn, noteRunStopped, type PlanlessStart } from "../src/runtime
 import { LANE_ADDRESS_HINT, PLAN_LANE_NAMES_SHOWN, PLAN_WORKER_COUNT_NOTE } from "../src/runtime/contract-text.ts";
 import { recordCost } from "../src/runtime/ledger.ts";
 import { resultFacts } from "../src/runtime/result-facts.ts";
-import { decideRound, END_LABEL, END_STATUS, NO_DECLARED_END_LABEL, NO_DECLARED_END_REASON, NO_PROGRESS_ROUNDS } from "../src/runtime/rounds.ts";
+import { END_LABEL, END_STATUS, NO_DECLARED_END_LABEL, NO_DECLARED_END_REASON } from "../src/runtime/rounds.ts";
 import { readRun } from "../src/runtime/run.ts";
 import { UNPLANNED_MAX, outOfPlanLine, unplannedLine, unplannedSplit } from "../src/runtime/unplanned.ts";
 import { renderPlanView } from "../src/tool/plan-view.ts";
@@ -59,19 +59,8 @@ describe("fault 3: a plan-less run whose workers finished is not a stall", () =>
 		await h.controller.finish("shutdown");
 	});
 
-	test("a passed gate never verifies a run that declared no result row", () => {
-		const decision = decideRound({
-			gate: { state: "passed" },
-			turns: 1,
-			aborted: false,
-			overBudget: false,
-			elapsedMs: 0,
-			noDeclaredResults: true,
-		});
-		expect(decision).toEqual({ action: "end", reason: NO_DECLARED_END_REASON });
-	});
 
-	test("a plan-less run whose parent tree moved keeps its review rounds and ends as unreviewed, not no-progress", async () => {
+	test("a plan-less run whose parent tree moved keeps its review rounds and waits, not no-progress", async () => {
 		root = mkdtempSync(path.join(tmpdir(), "fc-stall-tree-"));
 		const agents = [agentEntry({ id: "W1", role: "implementer", state: "idle", changes: 1, lastChangeAt: 1, requests: 2 })];
 		let tree = treeOf("d0", "f0");
@@ -82,38 +71,20 @@ describe("fault 3: a plan-less run whose workers finished is not a stall", () =>
 		await h.turn();
 		h.timers.fire();
 		await until(() => h.sent.length === 1);
+		// The next turn moves nothing the team owns: Storm asks for the owed review once more.
 		await h.turn();
 		h.timers.fire();
 		await until(() => h.sent.length === 2);
+		expect(h.sent[1]).toContain("[storm:review]");
+		// The second review round moves nothing either: the run waits instead of ending as a stall.
 		await h.turn();
-		const final = await readRun(h.sessionDir, opened.runId);
-		expect(final?.endReason).toBe("unreviewed");
-		expect(final?.status).toBe(END_STATUS.unreviewed);
-		expect(final?.turns).toBe(1 + NO_PROGRESS_ROUNDS);
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		const live = h.controller.active();
+		expect(live).toMatchObject({ status: "running", waiting: { cause: "stalled" } });
+		expect(live?.endReason).toBeUndefined();
 		await h.controller.finish("shutdown");
 	});
 
-	test("a run that really does not move still ends no-progress", () => {
-		const gate = {
-			state: "unverified" as const,
-			cause: "coverage" as const,
-			evidence: "missing" as const,
-			changes: 0,
-			reviews: 0,
-			requests: 0,
-		};
-		const decision = decideRound({
-			gate,
-			turns: 3,
-			aborted: false,
-			overBudget: false,
-			elapsedMs: 0,
-			noDeclaredResults: true,
-			progressSince: { changes: 0, reviews: 0, requests: 0 },
-			stalled: NO_PROGRESS_ROUNDS - 1,
-		});
-		expect(decision).toEqual({ action: "end", reason: "no-progress" });
-	});
 });
 
 describe("fault 2: a Storm stop is named where the director reads results", () => {
@@ -159,7 +130,7 @@ describe("fault 2: a Storm stop is named where the director reads results", () =
 		const brief = closeoutBrief(run);
 		expect(brief.tier).toBe("card");
 		expect(brief.stormStops?.count).toBe(8);
-		const card = renderCloseout(brief, false).markdown;
+		const card = renderCloseout(brief).markdown;
 		expect(card).toContain(STORM_STOP_LABEL);
 		expect(card).toContain(workerStopNotice("W0", "pooled-thread"));
 		// The card is one line per cause plus the fixed card lines, never one line per stopped worker.

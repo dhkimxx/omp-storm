@@ -172,4 +172,65 @@ describe("the fact about continuing an interrupted run", () => {
 		await plant(interrupted({ status: "done", endReason: "verified", runId: "run-20261126-060000-aaaa" }));
 		expect(await statusText({ ...env, startRun }, { quota: false })).not.toContain("이어 가기");
 	});
+
+	test("the user's status names the review an accepted row still waits on", async () => {
+		const run = runRecord({
+			runId: "run-20261126-091000-revw",
+			status: "running",
+			startedAt: "2026-11-26T08:40:00.000Z",
+			costUsd: 0.42,
+			turns: 1,
+			waiting: { since: "2026-11-26T08:50:00.000Z", cause: "stalled", round: 1 },
+			results: [{ id: "rev", lane: "L", state: "accepted" }],
+		});
+		const live = { ...run, reviewNeeded: 1 };
+		const text = await statusText({ ...env, activeRun: () => live, activePhase: () => "between-rounds" as const }, { quota: true });
+		expect(text.split("\n")[0]).toContain("지시 대기 · 리뷰 필요 1");
+		expect(text).toContain("- 리뷰 필요 1 · 감독에게 리뷰를 시키면 이어집니다");
+	});
+
+	test("the user's status carries the live run's round, set-aside rows and settlement wait", async () => {
+		const run = runRecord({
+			runId: "run-20261126-091000-live",
+			status: "running",
+			startedAt: "2026-11-26T08:40:00.000Z",
+			costUsd: 0.42,
+			turns: 1,
+			maxRounds: 4,
+		});
+		const working = { ...run, runRound: 2 };
+		const roundText = await statusText({ ...env, activeRun: () => working, activePhase: () => "working" as const }, { quota: true });
+		expect(roundText).toContain("라운드 2/4");
+
+		const waiting = {
+			...run,
+			waiting: { since: "2026-11-26T08:50:00.000Z", cause: "stalled" as const, round: 1 },
+			setAside: 2,
+		};
+		const waitText = await statusText({ ...env, activeRun: () => waiting, activePhase: () => "between-rounds" as const }, { quota: true });
+		expect(waitText).toContain("- 미뤄 둔 결과 2건 · 다시 시키면 이어집니다");
+
+		const settling = { ...run, settling: { workers: 1, since: "2026-11-26T08:58:00.000Z" } };
+		const settleText = await statusText({ ...env, activeRun: () => settling, activePhase: () => "between-rounds" as const }, { quota: true });
+		expect(settleText).toContain("- 종료 판정 뒤 워커 1개를 기다리는 중 · 끝내려면 /storm stop");
+	});
+
+	test("the user's status names a waiting run: why it waits, what releases it and /storm stop", async () => {
+		const run = runRecord({
+			runId: "run-20261126-091000-wait",
+			status: "running",
+			startedAt: "2026-11-26T08:40:00.000Z",
+			costUsd: 0.42,
+			turns: 1,
+			waiting: { since: "2026-11-26T08:50:00.000Z", cause: "stalled", round: 1 },
+			results: [{ id: "rev", lane: "L", state: "reviewable" }],
+		});
+		const text = await statusText({ ...env, activeRun: () => run, activePhase: () => "between-rounds" as const }, { quota: true });
+		expect(text.split("\n")[0]).toContain("지시 대기 · 리뷰 필요 1");
+		expect(text).toContain("- run-20261126-091000-wait · 지시 대기 · 지출 $0.4200");
+		expect(text).toContain("- 대기 원인: 진전 없음");
+		expect(text).toContain("- 리뷰 필요 1 · 감독에게 리뷰를 시키면 이어집니다");
+		expect(text).toContain("- 풀리는 조건: 대화창에 말하면 이어집니다");
+		expect(text).toContain("- 끝내려면: /storm stop (대화창에 말하면 이 실행에서 이어집니다)");
+	});
 });

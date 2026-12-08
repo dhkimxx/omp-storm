@@ -2197,3 +2197,63 @@ describe("0.33.0: the hub by present state, and the status's result adjustment",
 		expect(hub.rows[0]?.some(row => `${row.label} ${row.description ?? ""}`.includes("reconcile"))).toBe(false);
 	});
 });
+
+describe("the hub and resume with an open run", () => {
+	/** A run this session directs now; `waiting` says it waits for the user's next message. */
+	const openRun = (waiting: boolean): RunRecord =>
+		runRecord({
+			runId: "run-20261120-000000-open",
+			startedAt: "2026-11-20T00:00:00.000Z",
+			status: "running",
+			request: "scan the repo",
+			...(waiting ? { waiting: { since: "2026-11-20T00:01:00.000Z", cause: "stalled" as const, round: 1 } } : {}),
+		});
+	const STOP_ROW = "지금 실행 끝내기";
+
+	test("an open run puts 지금 실행 끝내기 first and ends it through the host", async () => {
+		await approve(TEAM);
+		await settleAuto(false);
+		const run = openRun(true);
+		let stops = 0;
+		const f = rowsUi([FIRST]);
+		await hubFlow({ ...env, activeRun: () => run, stopRun: async () => { stops++; } }, f.ui);
+		expect(f.selects[0]?.options[0]).toBe(STOP_ROW);
+		const row = f.rows[0]?.find(candidate => candidate.label === STOP_ROW);
+		expect(row?.value).toBe("stop");
+		expect(row?.description).toContain(`실행(${run.runId})`);
+		expect(row?.description).toContain("지시 대기");
+		// No resume row while the run is open: the stop row replaces it at the top.
+		expect(f.selects[0]?.options).not.toContain(RESUME_ROW);
+		expect(stops).toBe(1);
+		expect(f.notices).toEqual([]);
+	});
+
+	test("a running row says 진행 중, and a host without the stop action offers no row", async () => {
+		await approve(TEAM);
+		await settleAuto(false);
+		const run = openRun(false);
+		const f = rowsUi([LAST]);
+		await hubFlow({ ...env, activeRun: () => run, stopRun: async () => undefined }, f.ui);
+		const row = f.rows[0]?.find(candidate => candidate.label === STOP_ROW);
+		expect(row?.description).toContain(`실행(${run.runId}) · 진행 중`);
+		// The same open run on a host that cannot end it: no dead row is offered.
+		const g = rowsUi([LAST]);
+		await hubFlow({ ...env, activeRun: () => run }, g.ui);
+		expect(g.selects[0]?.options).not.toContain(STOP_ROW);
+	});
+
+	test("resumeFlow answers an open run in plain words and starts nothing", async () => {
+		await approve(TEAM);
+		await settleAuto(false);
+		const run = openRun(true);
+		const started: RunSpec[] = [];
+		const f = scriptedUi();
+		await resumeFlow(
+			{ ...env, activeRun: () => run, startRun: async spec => { started.push(spec); return { ok: true, runId: "run-new" }; } },
+			f.ui,
+		);
+		expect(started).toEqual([]);
+		expect(f.notices.at(-1)?.level).toBe("info");
+		expect(f.notices.at(-1)?.text).toBe(`열려 있는 실행(${run.runId})이 지시를 기다립니다. 대화창에 말하면 이어집니다.`);
+	});
+});

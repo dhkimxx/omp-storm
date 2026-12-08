@@ -21,6 +21,7 @@ describe("the entry the host loads", () => {
 			pi: { getAgentDir: () => "/tmp/storm-entry-test-agent" },
 			zod,
 			on: () => undefined,
+			sendMessage: () => undefined,
 			registerTool: () => undefined,
 			registerMessageRenderer: () => undefined,
 			registerCommand: (name: string) => void commands.push(name),

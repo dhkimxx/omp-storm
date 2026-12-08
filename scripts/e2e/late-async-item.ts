@@ -1,16 +1,18 @@
 #!/usr/bin/env bun
 /**
- * A late async item of an earlier ask, real host: `task.maxConcurrency: 1`; run A places a reader (held at the provider)
- * and a writer behind it; the user stops the turn, so run A ends; a new user turn opens run B; only then does the
- * reader finish and the queued writer reach its spawn hook. R4 refuses it (its key is no pending placement of run B),
- * and run B's table holds nothing for it.
+ * A late async item of an earlier ask, real host: `task.maxConcurrency: 1`; a run places a reader (held at the provider)
+ * and a writer behind it; the user stops the turn with the host's abort, so the run waits in `interrupt`; the user's
+ * next message runs in that same run; only then does the reader finish and the queued writer reach its spawn hook. The
+ * interrupted turn revoked the item, so its late hook is refused with `CALL_INTERRUPTED` and the writer never runs;
+ * the run keeps nothing for it.
  *
  * Usage:
  *   E2E_PORT=18908 E2E_WORK=/tmp/storm-e2e-late-async-item ./node_modules/.bin/bun scripts/e2e/late-async-item.ts
  */
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { LlmCursor, prepare, PROFILE_CONFIG, startFakeLlm, Suite, type Step, until } from "./harness.ts";
+import { CALL_INTERRUPTED } from "../../src/runtime/lanes.ts";
+import { endedRun, LlmCursor, prepare, PROFILE_CONFIG, startFakeLlm, Suite, type Step, until, waitingRun } from "./harness.ts";
 import { installProfile, Sessions } from "./phase1-kit.ts";
 import { FACT_FILE, seedFact } from "./typed-fixture.ts";
 
@@ -36,11 +38,11 @@ async function main(): Promise<void> {
 		check("the recommended team is approved with automatic delegation on", teams === 1, `approvals=${teams}`);
 	}, 120_000, { always: true });
 
-	await suite.step("an item placed under run A reaches its hook under run B and is refused", async () => {
+	await suite.step("an item placed before the interrupt is revoked and cannot start in the continuing run", async () => {
 		const llm = new LlmCursor(env);
 		await sessions.open(() => undefined, async (rpc, files) => {
-			const beforeA = files.runIds();
-			const stepsA: Step[] = [
+			const before = files.runIds();
+			const steps: Step[] = [
 				{
 					tasks: [
 						{ agent: "storm-explorer", task: "Hold the permit", say: `E2E-CHILD-DELAY 20000 E2E-CHILD-READ ${FACT_FILE} E2E-CHILD-CLAIM permit-reader` },
@@ -48,43 +50,45 @@ async function main(): Promise<void> {
 					],
 				},
 			];
-			await rpc.prompt(`E2E-STEPS ${JSON.stringify(stepsA)}`, 120_000);
-			const a = await until(() => files.runs().find(run => !beforeA.has(run.runId) && run.status === "running"), 20_000, "run A to open");
+			await rpc.prompt(`E2E-STEPS ${JSON.stringify(steps)}`, 120_000);
+			const opened = await until(() => files.runs().find(run => !before.has(run.runId) && run.status === "running"), 20_000, "the run to open");
 			const placement = rpc.frames.filter(frame => frame.type === "tool_execution_end" && frame.toolName === "task").map(textOfFrame).join("\n");
-			check("run A's call placed the reader and the writer behind it", placement.includes("storm-explorer") && placement.includes("storm-implementer"), placement.slice(0, 300));
+			check("the call placed the reader and the writer behind it", placement.includes("storm-explorer") && placement.includes("storm-implementer"), placement.slice(0, 300));
+			// The user stops the turn: the run stays open, waiting for the user's instruction.
 			rpc.send({ type: "abort" });
-			const endedA = await files.finishedRun(beforeA, 30_000);
-			check("run A is stopped before its queued writer reaches the hook", endedA.runId === a.runId && endedA.status === "stopped", `${endedA.status}/${endedA.endReason ?? "?"}`);
+			const waited = await waitingRun(files, opened.runId, "interrupt", 30_000);
+			check("the interrupted run stays open in an interrupt wait", waited.status === "running" && waited.waiting?.cause === "interrupt" && waited.plan === undefined, `${waited.status}/${waited.waiting?.cause ?? "?"}`);
 
-			// A new user turn opens run B while the earlier ask's queued item is still waiting for the permit.
-			const beforeB = files.runIds();
-			const stepsB: Step[] = [
-				{ tasks: [{ agent: "storm-explorer", task: "Hold run B open", say: `E2E-CHILD-DELAY 25000 E2E-CHILD-READ ${FACT_FILE} E2E-CHILD-CLAIM b-holder` }] },
-				{ wait: true },
-			];
-			await rpc.prompt(`E2E-STEPS ${JSON.stringify(stepsB)}`, 120_000);
-			const b = await until(() => files.runs().find(run => !beforeB.has(run.runId) && run.status === "running"), 20_000, "run B to open");
-			const endedB = await files.finishedRun(beforeB, 180_000);
-			const spawns = endedB.spawns ?? [];
+			// The user's next message continues the same run while the earlier ask's queued item is still waiting.
+			const beforeTurn = files.runIds();
+			await rpc.turn(`E2E-STEPS ${JSON.stringify([{ read: FACT_FILE, pauseMs: 25_000 }])}`, 120_000);
+			check("the user's next message ran in the same run, not a new one", files.runIds().size === beforeTurn.size && files.run(opened.runId) !== undefined, `runs=${files.runIds().size}/${beforeTurn.size}`);
+			await Bun.sleep(2_000);
+			const current = files.run(opened.runId) ?? opened;
+			const spawns = current.spawns ?? [];
 			const blocked = spawns.filter(spawn => spawn.outcome === "blocked");
 			const lateWriter = blocked.find(spawn => spawn.agent === "storm-implementer");
-			// On 19.2.1 the queued item's hook either reaches the new run and is refused there (internal: its key is no
-			// placement of this run) or never reaches one; either way it is never admitted. Seen on this host: the hook
-			// did not arrive after the old run ended, so only the invariant is asserted for the refusal itself.
+			// The interrupted turn revoked its unstarted placement. A hook that still arrives must be refused for the
+			// interrupt itself, never as an unaccounted item, and must never reach the provider.
 			check(
-				"the earlier ask's queued item was never routed into run B",
+				"the earlier ask's queued writer was never routed into the continuing run",
 				!spawns.some(spawn => spawn.outcome !== "blocked" && spawn.agent === "storm-implementer"),
 				JSON.stringify(spawns.map(spawn => [spawn.spawnKey, spawn.agent, spawn.outcome, spawn.code])),
 			);
 			check(
-				"where run B saw the late item, the refusal is an internal correlation failure, never a guess",
-				lateWriter === undefined || lateWriter.code === "internal",
-				JSON.stringify(spawns.map(spawn => [spawn.agent, spawn.outcome, spawn.code])),
+				"where the continuing run saw the late item, the refusal names the interrupted turn",
+				lateWriter === undefined || (lateWriter.code === "internal" && lateWriter.reason?.includes(CALL_INTERRUPTED) === true),
+				JSON.stringify(blocked.map(spawn => [spawn.agent, spawn.code, spawn.reason])),
 			);
 			check("the late writer never ran and wrote nothing", !existsSync(join(env.project, LATE_FILE)) && !llm.of("child").some(entry => entry.lastUser.includes(`E2E-CHILD-WRITE ${LATE_FILE}`)), `file=${existsSync(join(env.project, LATE_FILE))}`);
-			check("run B's own worker ran", (endedB.agents ?? []).some(agent => (agent.requests ?? 0) > 0), JSON.stringify(endedB.agents?.map(agent => [agent.id, agent.requests])));
-			check("run B holds nothing for the late item: no plan, no result row, no routed writer", endedB.plan === undefined && (endedB.results ?? []).length === 0, JSON.stringify({ plan: endedB.plan ?? null, results: endedB.results ?? null }));
-			console.log(`late async: A=${endedA.runId} ${endedA.status}/${endedA.endReason ?? "?"} · B=${b.runId} blocked=${JSON.stringify(blocked.map(spawn => [spawn.spawnKey, spawn.agent, spawn.code]))}`);
+			check("the run's own reader ran", (current.agents ?? []).some(agent => (agent.requests ?? 0) > 0), JSON.stringify(current.agents?.map(agent => [agent.id, agent.requests])));
+			check("the run holds nothing for the late item: no plan, no result row for it", current.plan === undefined && (current.results ?? []).length === 0, JSON.stringify({ plan: current.plan ?? null, results: current.results ?? null }));
+			if (current.status === "running") {
+				await rpc.prompt("/storm stop");
+				const ended = await endedRun(files, opened.runId, 30_000);
+				check("the run the user left ends interrupted on /storm stop", ended.status === "stopped" && ended.endReason === "interrupted", `${ended.status}/${ended.endReason ?? "?"}`);
+			}
+			console.log(`late async: ${opened.runId} ${current.status}/${current.endReason ?? "?"} blocked=${JSON.stringify(blocked.map(spawn => [spawn.spawnKey, spawn.agent, spawn.code, spawn.reason]))}`);
 		});
 	}, 300_000);
 

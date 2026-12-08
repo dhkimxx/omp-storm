@@ -17,8 +17,6 @@ import { RETAINED_ACCEPTED, RETAINED_LABEL } from "./results.ts";
 export const CLOSEOUT_DETAILS_VERSION = 1;
 /** Where details live. Kept in this module so the writer and the renderer agree on one command. */
 export const CLOSEOUT_STATUS_COMMAND = "/storm status";
-/** Displayed only on a card whose actions were registered, and honest when the card is replayed later. */
-export const CLOSEOUT_CHOICE_HINT = "이 카드 직후에만 번호로 선택 · 고르지 않으면 시작하지 않습니다";
 /** The label of a whole goal's totals, shared by the card and the status view so both name it alike. */
 export const GOAL_LABEL = "목표 누적";
 
@@ -85,11 +83,12 @@ function spanText(ms: number): string {
 }
 
 /** `42분`, `1시간 5분`, `1분 미만`; undefined when either end is missing or unreadable. */
-export function closeoutDuration(startedAt: string, endedAt: string | undefined): string | undefined {
+export function closeoutDuration(startedAt: string, endedAt: string | undefined, pausedMs = 0): string | undefined {
 	if (endedAt === undefined) return undefined;
 	const ms = Date.parse(endedAt) - Date.parse(startedAt);
 	if (!Number.isFinite(ms) || ms < 0) return undefined;
-	return spanText(ms);
+	const paused = Number.isFinite(pausedMs) && pausedMs > 0 ? pausedMs : 0;
+	return spanText(Math.max(0, ms - paused));
 }
 
 /**
@@ -121,6 +120,48 @@ function officialCounts(brief: CloseoutBrief & { readonly retained?: RetainedFac
 	}
 	if (official.excluded > 0) parts.push(`사용자 제외 ${official.excluded}`);
 	return parts;
+}
+
+/** A pass verdict reads after the counts; every other reason reads before them. */
+const PASS_VERDICTS: Readonly<Partial<Record<string, true>>> = { "리뷰 통과": true, "필수 결과 이행": true };
+/** Ends the user set a limit for: the status line marks them, a deliberate stop it does not. */
+const LIMIT_VERDICTS: Readonly<Partial<Record<string, true>>> = { "라운드 한도": true, "시간 한도": true, "예산 한도": true };
+/** A label piece the status line carries elsewhere: the round count and the cost. */
+const ROUND_PIECE = /^\d+(?:\/\d+)?라운드$/;
+const COST_PIECE = /^비용 (\$[^/\s]+)/;
+
+/**
+ * The one line the status bar shows after a run settles: the official judgment in the same materials as the one-row
+ * transcript record, with `직전 실행` speaking for the past. Open rows or a residual put `/storm status` at the end; a
+ * residual alone is marked `주의`. The caller clears it on the next user prompt, the next start or a session change.
+ */
+export function settledStatusText(brief: CloseoutBrief): { text: string; tone: InfoTone } {
+	const official = brief.official;
+	const tone: InfoTone = TONES.has(official.tone) ? official.tone : "muted";
+	const pieces = (clean(official.label, OFFICIAL_LABEL_MAX) || "상태 미상").split(" · ");
+	const status = pieces.shift() ?? "";
+	let spend: string | undefined;
+	const rest: string[] = [];
+	for (const piece of pieces) {
+		if (ROUND_PIECE.test(piece)) continue;
+		const cost = COST_PIECE.exec(piece);
+		if (cost !== null) {
+			spend ??= cost[1]!;
+			continue;
+		}
+		// A budget end names itself twice (`예산 초과 · 실행 예산 초과`); the status already carries it.
+		if (piece === status || (status === "예산 초과" && piece === "실행 예산 초과")) continue;
+		rest.push(piece);
+	}
+	const results = official.hasResults && official.inScope > 0 ? `결과 ${official.accepted}/${official.inScope}` : undefined;
+	const reasons = rest.filter(piece => PASS_VERDICTS[piece] !== true);
+	const verdicts = rest.filter(piece => PASS_VERDICTS[piece] === true);
+	const open = Object.values(official.open).reduce((sum, count) => sum + (Number.isInteger(count) && count > 0 ? count : 0), 0);
+	const limit = status === "예산 초과" || reasons.some(piece => LIMIT_VERDICTS[piece] === true);
+	const mark = tone === "success" ? "✓ " : limit ? "⚠ " : "";
+	const parts = [status, ...reasons, ...(results === undefined ? [] : [results]), ...verdicts, ...(spend === undefined ? [] : [spend])];
+	const pointer = open > 0 ? ` · ${CLOSEOUT_STATUS_COMMAND}` : brief.residual.length > 0 ? ` · 주의 · ${CLOSEOUT_STATUS_COMMAND}` : "";
+	return { text: `직전 실행 ${mark}${parts.join(" · ")}${pointer}`, tone };
 }
 
 class Builder {
@@ -167,9 +208,8 @@ function officialLine(brief: CloseoutBrief, duration: string | undefined, out: B
 }
 
 /**
- * The plain text and its styling for one settled run. Neither contains the record's title. `showChoices` is true only
- * when numbered actions were actually registered for this session; otherwise actions are listed unnumbered and no
- * input instruction appears. A `line` (or `none`) brief is one factual line.
+ * The plain text and its styling for one settled run. Neither contains the record's title. Actions are listed as
+ * unnumbered directions: no card is answerable by a number. A `line` (or `none`) brief is one factual line.
  */
 export function renderCloseout(
 	brief: CloseoutBrief & {
@@ -178,10 +218,14 @@ export function renderCloseout(
 		readonly stormStops?: StormStopFacts;
 		readonly integration?: IntegrationFacts;
 	},
-	showChoices: boolean,
 ): { markdown: string; info: InfoLine[] } {
 	const out = new Builder();
-	const duration = closeoutDuration(brief.startedAt, brief.endedAt);
+	// The brief's active time is the wall span less every pause; a brief built without it falls back to the span.
+	const active = brief.activeMs;
+	const duration =
+		active !== undefined && Number.isFinite(active)
+			? spanText(Math.max(0, active))
+			: closeoutDuration(brief.startedAt, brief.endedAt);
 	if (brief.tier !== "card") {
 		officialLine(brief, duration, out);
 		return out.result();
@@ -284,18 +328,9 @@ export function renderCloseout(
 		.filter(label => label !== "");
 	if (actions.length > 0) {
 		out.blank();
-		if (showChoices) {
-			actions.forEach((label, i) => {
-				const number = { text: `${i + 1}. `, tone: "accent" as const };
-				out.raw(i === 0 ? [number, { text: "추천", tone: "accent" }, { text: ` — ${label}` }] : [number, { text: label }]);
-			});
-			out.item([{ text: CLOSEOUT_CHOICE_HINT, tone: "muted" }]);
-		} else {
-			// Nothing to pick here: the directions stay readable, with no number or input instruction to act on.
-			actions.forEach((label, i) =>
-				out.item(i === 0 ? [{ text: "추천 방향: ", tone: "accent" }, { text: label }] : [{ text: "다른 방향: ", tone: "muted" }, { text: label }]),
-			);
-		}
+		actions.forEach((label, i) =>
+			out.item(i === 0 ? [{ text: "추천 방향: ", tone: "accent" }, { text: label }] : [{ text: "다른 방향: ", tone: "muted" }, { text: label }]),
+		);
 	}
 
 	out.item([{ text: `상세: ${CLOSEOUT_STATUS_COMMAND}`, tone: "muted" }]);

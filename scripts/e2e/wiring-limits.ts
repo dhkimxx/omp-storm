@@ -14,7 +14,8 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CANCEL_IDENTITY_UNKNOWN, EMPTY_UNKNOWN_REASON, ISOLATED_BRANCH_UNREAD } from "../../src/runtime/controller.ts";
-import { closeoutOf, LlmCursor, prepare, startFakeLlm, Suite, type Step, until } from "./harness.ts";
+import type { RunRecord, RunResult } from "../../src/types.ts";
+import { endedRun, LlmCursor, prepare, type Rpc, startFakeLlm, type StormFiles, stormRecords, Suite, type Step, until, waitingRun } from "./harness.ts";
 import { installProfile, Sessions, setOmpSettings } from "./phase1-kit.ts";
 
 const env = prepare("storm-e2e-wiring-limits", 18910);
@@ -31,6 +32,39 @@ const lanePlan = (lane: string) => ({
 	},
 });
 
+/** The run this prompt opened, once its record is on disk; a run that now waits stays open here. */
+const openedRun = (files: StormFiles, before: ReadonlySet<string>, timeoutMs = 120_000): Promise<RunRecord> =>
+	until(() => files.runs().find(candidate => !before.has(candidate.runId)), timeoutMs, "the run to open");
+
+/**
+ * `/storm stop`: the one way a scenario closes a run the lifecycle now leaves waiting, and the record it leaves. A
+ * wait's own facts turn is short, so a moment passes first and the command is not read as a steer inside it.
+ */
+async function stopRun(rpc: Rpc, files: StormFiles, runId: string): Promise<RunRecord> {
+	await Bun.sleep(1_000);
+	await rpc.prompt("/storm stop", 60_000);
+	return endedRun(files, runId, 60_000);
+}
+
+/** Row-reason fallbacks that are not a verdict about the attempt: an unmet placeholder, or a row a stop closed unjudged. */
+const NOT_A_VERDICT = ["요구 결과가 충족되지 않았습니다.", "결과가 확정되기 전에 실행이 종료되었습니다"];
+
+/**
+ * Waits for a declared row's own verdict. A stop while the attempt's report is still out would close the attempt unjudged
+ * ("확정되기 전에 실행이 종료되었습니다"), which says nothing about the capture.
+ */
+const judgedRow = (files: StormFiles, runId: string, id: string, timeoutMs = 45_000): Promise<RunResult> =>
+	until(
+		() => {
+			const row = files.run(runId)?.results?.find(entry => entry.id === id);
+			const reason = row?.reason ?? "";
+			return row !== undefined && row.finalized === undefined && reason !== "" && !NOT_A_VERDICT.some(fallback => reason.includes(fallback)) ? row : undefined;
+		},
+		timeoutMs,
+		`the row ${id} to carry its verdict`,
+	);
+
+
 async function main(): Promise<void> {
 	installProfile(env);
 	await suite.step("approved isolated team, automatic delegation on", async () => {
@@ -42,15 +76,21 @@ async function main(): Promise<void> {
 		setOmpSettings(env, "task:\n  isolation:\n    enabled: true\n    apply: false\n    merge: branch\n  maxConcurrency: 4\n");
 		await sessions.open(() => undefined, async (rpc, files) => {
 			const before = files.runIds();
-			const from = rpc.frames.length;
 			const lane = "br";
 			const steps: Step[] = [lanePlan(lane), { tasks: [{ name: lane, agent: "storm-implementer", task: "Write on a branch", say: `E2E-CHILD-WRITE ${lane}.txt E2E-CHILD-CLAIM branch-done` }] }, { wait: true }];
 			await rpc.turn(`E2E-STEPS ${JSON.stringify(steps)}`, 240_000);
-			const run = await files.finishedRun(before, 240_000);
-			const spawn = run.spawns.find(entry => entry.lane === lane && entry.outcome !== "blocked");
-			const row = (run.results ?? []).find(entry => entry.id === "br-artifact");
+			const opened = await openedRun(files, before);
+			const waiting = await waitingRun(files, opened.runId, undefined, 240_000);
 			const branches = Bun.spawnSync(["git", "-C", env.project, "branch", "--list", "omp/task/*"]).stdout.toString();
 			check("the host captured a branch and kept the file out of the parent", branches.includes("omp/task/") && !existsSync(join(env.project, `${lane}.txt`)), `branches=${branches.trim()} parent=${existsSync(join(env.project, `${lane}.txt`))}`);
+			// An unreadable branch keeps its row open, so the run cannot verify: it stays open waiting for the user.
+			check("the unread branch result leaves the run open in a wait", waiting.status === "running" && waiting.endedAt === undefined, `${waiting.status}/${waiting.waiting?.cause ?? "?"}`);
+			// The row's own verdict lands before the user ends the run; a stop first would close the attempt unjudged.
+			await judgedRow(files, waiting.runId, "br-artifact").catch(() => undefined);
+			// The user ends it: the record and `/storm status` still tell the row's cause and the empty acceptance.
+			const run = await stopRun(rpc, files, waiting.runId);
+			const row = (run.results ?? []).find(entry => entry.id === "br-artifact");
+			const spawn = run.spawns.find(entry => entry.lane === lane && entry.outcome !== "blocked");
 			// Seen on 19.2.1: a branch capture leaves no patch for the collector, so the row finalizes unsettled (the
 			// version cannot read the branch) rather than carrying W2's branch sentence. Either way it is never accepted
 			// and never claims a tree change; the branch itself is named by the host.
@@ -59,9 +99,11 @@ async function main(): Promise<void> {
 				row?.state === "unmet" && ((row.reason ?? "").includes(ISOLATED_BRANCH_UNREAD) || row.finalized === "unsettled") && spawn !== undefined,
 				JSON.stringify({ row: row ?? null, spawn: spawn?.spawnKey ?? null }),
 			);
-			// The finished ledger is persisted before the host delivers the corresponding message frame.
-			const closeout = await until(() => closeoutOf(rpc.frames, run.runId, from), 10_000, "the isolated branch closeout");
-			check("the coalesced closeout does not say the work reached the tree", run.endReason !== "verified" && closeout.text.includes("수용 0/1"), `${run.status}/${run.endReason ?? "?"}: ${closeout.text}`);
+			// The status report is the surface that now carries what the card carried: the row and the acceptance count.
+			const from = rpc.frames.length;
+			await rpc.prompt("/storm status", 60_000);
+			const status = stormRecords(rpc.frames, from).map(record => record.text).join("\n");
+			check("the status of the stopped run does not say the work reached the tree", run.endReason !== "verified" && status.includes("이행 0/1"), `${run.status}/${run.endReason ?? "?"}: ${status.slice(0, 900)}`);
 		});
 	}, 300_000);
 
@@ -72,7 +114,10 @@ async function main(): Promise<void> {
 			const lane = "empty";
 			const steps: Step[] = [lanePlan(lane), { tasks: [{ name: lane, agent: "storm-implementer", task: "Do nothing", say: "E2E-CHILD-CLAIM nothing-to-keep" }] }, { wait: true }];
 			await rpc.turn(`E2E-STEPS ${JSON.stringify(steps)}`, 240_000);
-			const run = await files.finishedRun(before, 240_000);
+			const opened = await openedRun(files, before);
+			await waitingRun(files, opened.runId, undefined, 240_000);
+			await judgedRow(files, opened.runId, "empty-artifact").catch(() => undefined);
+			const run = await stopRun(rpc, files, opened.runId);
 			const row = (run.results ?? []).find(entry => entry.id === "empty-artifact");
 			check(
 				"the row names the successful run whose capture is unknown, not a failed host attempt",
@@ -99,7 +144,10 @@ async function main(): Promise<void> {
 			);
 			const cancelled = rpc.send({ type: "cancel_subagent", subagentId: spawn.spawnKey });
 			const answered = await until(() => rpc.frames.find(frame => frame.type === "response" && frame.id === cancelled), 20_000, "the cancel response").catch(() => undefined);
-			const run = await files.finishedRun(before, 120_000);
+			const opened = await openedRun(files, before);
+			await waitingRun(files, opened.runId, undefined, 240_000);
+			await judgedRow(files, opened.runId, "cancelled-artifact").catch(() => undefined);
+			const run = await stopRun(rpc, files, opened.runId);
 			const row = (run.results ?? []).find(entry => entry.id === "cancelled-artifact");
 			check("the host accepted the live cancel", answered?.success === true, JSON.stringify(answered ?? null));
 			// Seen on 19.2.1: the host reports the cancelled job without a bindable identity, so the row names the

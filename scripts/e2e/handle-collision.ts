@@ -48,12 +48,14 @@ async function main(): Promise<void> {
 				},
 				{ tasks: [{ agent: "storm-implementer", task: "Write a second file", say: "E2E-CHILD-CLAIM second-writer" }] },
 				{ wait: true },
+				// The shared-tree change is reviewed in the next round; its verdict lets the run close.
+				{ task: ["storm-reviewer"], as: "Review", say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
 			];
 			const from = rpc.frames.length;
 			await rpc.turn(`E2E-STEPS ${JSON.stringify(steps)}`, 180_000);
 			const run = await files.finishedRun(before, 180_000);
 			const frames = rpc.frames.slice(from);
-			const routed = run.spawns.filter(spawn => spawn.outcome !== "blocked");
+			const routed = run.spawns.filter(spawn => spawn.outcome !== "blocked" && spawn.agent !== "storm-reviewer");
 			// Spawn records are appended as the asynchronous admission decisions complete, not in placement order.
 			const reader = routed.find(spawn => spawn.agent === "storm-explorer");
 			const writer = routed.find(spawn => spawn.agent === "storm-implementer");
@@ -74,7 +76,7 @@ async function main(): Promise<void> {
 				taskResults.includes("[storm:lane-write]") && taskResults.includes(writer?.spawnKey ?? "no-writer") && !llm.of("child").some(entry => entry.lastUser.includes("E2E-CHILD-CLAIM second-writer")),
 				`laneWrite=${taskResults.includes("[storm:lane-write]")} writer=${writer?.spawnKey ?? "none"} ${taskResults.slice(-400)}`,
 			);
-			check("the reader and the writer each ran once", routed.length === 2 && (run.agents ?? []).length === 2, `agents=${run.agents?.length ?? 0}`);
+			check("the reader and the writer each ran once", routed.length === 2 && (run.agents ?? []).filter(agent => agent.role !== "reviewer").length === 2, `agents=${run.agents?.length ?? 0}`);
 		});
 	}, 300_000);
 
@@ -102,10 +104,11 @@ async function main(): Promise<void> {
 					plan,
 					{ tasks: [{ name: "Manual", agent: "storm-implementer", task: "Write", say: `E2E-CHILD-WRITE ${file} E2E-CHILD-CLAIM manual-${round}` }] },
 					{ wait: true },
+					{ task: ["storm-reviewer"], as: "Review", say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
 				];
 				await rpc.prompt(`E2E-STEPS ${JSON.stringify(steps)}`, 180_000);
 				const run = await files.finishedRun(before, 180_000);
-				const routed = run.spawns.filter(spawn => spawn.outcome !== "blocked");
+				const routed = run.spawns.filter(spawn => spawn.outcome !== "blocked" && spawn.agent !== "storm-reviewer");
 				const spawnKey = routed[0]?.spawnKey;
 				handles.push(spawnKey);
 				check(

@@ -177,7 +177,7 @@ describe("a plan-less placement carries the placement and cleanup qualification 
 
 	test("the card keeps it, and the fact is one fixed line", () => {
 		const brief = closeoutBrief(run);
-		const card = renderCloseout(brief, false).markdown;
+		const card = renderCloseout(brief).markdown;
 		expect(card).toContain(CHECKOUT_PLACEMENT_NOTE);
 		expect(card).toContain(CHECKOUT_CLEANUP_NOTE);
 		expect(card).toContain(PLANLESS_PLACEMENT_NOTE);
@@ -298,7 +298,7 @@ describe("empty, missing and failed are not the same fact (§5)", () => {
 		expect(captureUnknownLine(facts)).toContain("agent://K0");
 		const brief = closeoutBrief(run);
 		expect(brief.captureUnknown).toEqual({ count: 1, native: "agent://K0" });
-		const card = renderCloseout(brief, false).markdown;
+		const card = renderCloseout(brief).markdown;
 		expect(card).toContain(CAPTURE_UNKNOWN_LABEL);
 		expect(card).toContain("agent://K0");
 		expect(card).not.toContain("보존할 변경이 없었습니다");
@@ -351,7 +351,7 @@ describe("the judged source of a retained acceptance is outside the parent (§5)
 		expect(chip).toBeDefined();
 		for (const form of chip?.forms ?? []) expect(`${form.value}${form.suffix ?? ""}`).toContain(RETAINED_LABEL);
 		const brief = closeoutBrief(run);
-		const card = renderCloseout(brief, false).markdown;
+		const card = renderCloseout(brief).markdown;
 		expect(card).toContain(RETAINED_LABEL);
 		expect(card).toContain(RETAINED_SOURCE_NOTE);
 		expect(card).toContain("Storm은 적용하지 않았습니다");
@@ -408,7 +408,7 @@ describe("a hundred workers change no shape (D11)", () => {
 		expect(unknownLine).not.toContain("w0");
 		const planlessLine = brief.residual.find(line => line.includes(PLANLESS_PLACEMENT_NOTE));
 		expect(planlessLine).toContain(CHECKOUT_CLEANUP_NOTE);
-		expect(renderCloseout(brief, false).markdown.split("\n").length).toBeLessThan(20);
+		expect(renderCloseout(brief).markdown.split("\n").length).toBeLessThan(20);
 		expect(Buffer.byteLength(closeoutHandoff(run), "utf8")).toBeLessThanOrEqual(CLOSEOUT_HANDOFF_MAX_BYTES);
 	});
 });

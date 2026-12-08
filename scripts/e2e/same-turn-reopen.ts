@@ -14,7 +14,7 @@
  *   E2E_PORT=18902 E2E_WORK=/tmp/storm-e2e-same-turn ./node_modules/.bin/bun scripts/e2e/same-turn-reopen.ts
  */
 import { APPROVE } from "../../src/proposals/present.ts";
-import { choose, closeoutOf, LlmCursor, prepare, startFakeLlm, Suite, type Frame, type Step, until } from "./harness.ts";
+import { choose, closeoutRecords, factsOf, LlmCursor, prepare, startFakeLlm, Suite, type Frame, type Step } from "./harness.ts";
 import { installProfile, Sessions } from "./phase1-kit.ts";
 import { FACT_FILE, seedFact } from "./typed-fixture.ts";
 
@@ -72,8 +72,8 @@ async function main(): Promise<void> {
 			check("the aborted turn is not woken by its workers' late jobs: no director request follows the stop", afterStop.length === 0, `afterStop=${afterStop.length} results=${rpc.frames.slice(from).filter(frame => frame.type === "tool_execution_end").map(text).filter(text => text.includes("실행")).map(text => text.slice(0, 100)).join(" | ")}`);
 			check("no new run opened in the same user turn", files.runIds().size === 1, `runs=${files.runIds().size}`);
 			check("the scripted woken starts never ran", !llm.of("child").some(entry => entry.lastUser.includes("E2E-CHILD-CLAIM woken-task")), `children=${llm.of("child").length}`);
-			const closeout = await until(() => closeoutOf(rpc.frames, stopped.runId), 10_000, "the stopped closeout").catch(() => undefined);
-			check("the closeout names the budget stop", closeout !== undefined && (closeout.text.includes("예산") || closeout.text.includes("중단")), closeout?.text.slice(-300) ?? "no closeout");
+			check("the run's end posts no closeout in the conversation", closeoutRecords(rpc.frames, from).length === 0, `${closeoutRecords(rpc.frames, from).length} closeout record(s)`);
+			check("a budget stop owes no facts turn", factsOf(llm.all()).length === 0, JSON.stringify(factsOf(llm.all())));
 
 			// The user speaks again: drop the cap and open a run with one read task.
 			await rpc.prompt(route({ action: "budget", budgetUsd: 0 }, "drop the cap"));

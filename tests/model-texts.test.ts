@@ -7,7 +7,6 @@ import {
 	buildRoundMessage,
 	type Gate,
 	ROUND_RESULTS_CHECK,
-	ROUND_STALLED,
 	ROUND_STOP_CHECK,
 	type ResultRemedy,
 } from "../src/runtime/rounds.ts";
@@ -59,8 +58,8 @@ describe("agent definitions", () => {
 
 type Unverified = Extract<Gate, { state: "unverified" }>;
 const unverified = (over: Partial<Unverified> = {}): Unverified => ({ state: "unverified", cause: "no-review", changes: 1, reviews: 0, requests: 0, ...over });
-const round = (gate: Unverified, extra: { stalled?: number; max?: number } = {}): string =>
-	buildRoundMessage({ runId: "run-7", round: 2, maxRounds: extra.max ?? 4, gate, reviewer: "storm-reviewer", ...(extra.stalled === undefined ? {} : { stalled: extra.stalled }) });
+const round = (gate: Unverified, extra: { max?: number } = {}): string =>
+	buildRoundMessage({ runId: "run-7", round: 2, maxRounds: extra.max ?? 4, gate, reviewer: "storm-reviewer" });
 
 describe("round message decision points", () => {
 	const causes: Unverified["cause"][] = ["no-review", "stale-review", "incorrect", "unbound", "no-proof", "p0", "coverage", "lanes"];
@@ -85,15 +84,6 @@ describe("round message decision points", () => {
 		}
 	});
 
-	test("a stalled round names what to compare; it is added only after a round without progress", () => {
-		const plain = round(unverified(), { stalled: 0 });
-		const stalled = round(unverified(), { stalled: 1 });
-		expect(plain).not.toContain(ROUND_STALLED);
-		expect(stalled).toContain(ROUND_STALLED);
-		expect(stalled.indexOf(ROUND_STALLED)).toBeGreaterThan(stalled.indexOf(ROUND_STOP_CHECK));
-		expect(stalled.endsWith("</storm-run>")).toBe(true);
-	});
-
 	test("no round message forbids a rerun or a respawn that Storm itself would not refuse", () => {
 		for (const cause of causes) expect(round(unverified({ cause }))).not.toMatch(/do not rerun|do not respawn|stop retrying|never (send|rerun)/iu);
 		for (const resultRemedy of ["work", "replan", "review", "producer", "retry", "blocked"] as const) {
@@ -104,7 +94,7 @@ describe("round message decision points", () => {
 
 	test("a round message with a decision point stays within its size bound", () => {
 		for (const cause of causes) expect(round(unverified({ cause })).length).toBeLessThanOrEqual(480);
-		expect(round(unverified({ cause: "no-review" }), { stalled: 1, max: 2 }).length).toBeLessThanOrEqual(600);
+		expect(round(unverified({ cause: "no-review" }), { max: 2 }).length).toBeLessThanOrEqual(600);
 	});
 });
 
@@ -121,7 +111,9 @@ describe("run contract", () => {
 			const text = buildHandoff({ ...base, config: { ...five, isolation, budget: { perRunUsd: 5, onExceed: "block-spawns" } } });
 			expect(text).toContain(DECIDE_BEFORE_STOP);
 			expect(text).not.toMatch(/scope tiny|one lane|sequence|narrow/iu);
-			expect(text.length).toBeLessThanOrEqual(1_400);
+			expect(text).not.toContain("storm brief");
+			expect(text).toContain("stays open and waits for the user");
+			expect(text.length).toBeLessThanOrEqual(1_450);
 		}
 	});
 

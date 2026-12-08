@@ -9,7 +9,6 @@ import { readFileSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { resetCloseoutChoices } from "../src/runtime/closeout.ts";
 import { resetAgents } from "../src/runtime/agents.ts";
 import { resetLedger } from "../src/runtime/ledger.ts";
 import { resultContractIdentity } from "../src/runtime/result-evidence.ts";
@@ -24,7 +23,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-	resetCloseoutChoices();
+
 	resetLedger();
 	resetAgents();
 	await rm(root, { recursive: true, force: true });

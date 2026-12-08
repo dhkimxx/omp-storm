@@ -1,12 +1,10 @@
 /**
- * A settled run's closeout: the code-built brief every surface reads, the director's bounded draft, the bounded
- * historical handoff a later run or compaction may carry, and the one-shot numbered choice of a shown card.
+ * A settled run's closeout: the code-built brief every surface reads, the director's bounded draft and the bounded
+ * historical handoff a later run or compaction may carry.
  *
  * Official facts come only from the run record: status, end reason, result rows and the snapshot of facts taken at
  * finish (`closeoutFacts`). The director's draft is presentation data; it never changes a count, a state or a tier.
- * Drafts are validated before they are staged, so a malformed or multi-line value can never forge card lines or
- * choices, and the choice state is keyed by the public session id so a selection made in another session can never
- * resolve this session's card.
+ * A stored draft is validated before it is read, so a malformed or multi-line value can never forge card lines.
  */
 import * as path from "node:path";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -27,14 +25,12 @@ import { formatUsd } from "../policy/spawn.ts";
 import { workerStopNotice } from "../policy/thread.ts";
 import type { ResultRow } from "../view/results.ts";
 import { CHECKOUT_CLEANUP_NOTE, CHECKOUT_PLACEMENT_NOTE, PLANLESS_PLACEMENT_NOTE } from "./contract-text.ts";
-import { goalTotals } from "./goal.ts";
+import { goalTotals, activeMs } from "./goal.ts";
 import { integrationHandoffLine, integrationHasObservations, OUT_OF_PLAN_LABEL, resultFacts, workerCountText, type CaptureUnknown, type IntegrationFacts, type ResultFacts, type RetainedFacts, type StormStopFact, type StormStopFacts } from "./result-facts.ts";
 import { HANDOFF_RESUME_LABEL } from "./resume.ts";
 import { endLabel, NO_PARENT_CHANGE_HANDOFF, STATUS_LABEL } from "./rounds.ts";
 import { handoffOutcomes, outOfPlanLine, spendText, unplannedLine, unplannedSplit, userDirectedLine } from "./unplanned.ts";
 
-/** Verification is detail, kept for status; it is never repeated on the card. */
-export const CLOSEOUT_TEXT_MAX = 400;
 /** Result and remaining are the only director prose a card carries. */
 export const CLOSEOUT_RESULT_MAX = 240;
 /** One direction's task or user text. */
@@ -92,7 +88,6 @@ interface Bounds {
 	verification: number;
 	next: number;
 }
-const SUBMITTED: Bounds = { result: CLOSEOUT_RESULT_MAX, verification: CLOSEOUT_TEXT_MAX, next: CLOSEOUT_NEXT_MAX };
 const STORED: Bounds = { result: LEGACY_TEXT_MAX, verification: LEGACY_TEXT_MAX, next: LEGACY_NEXT_MAX };
 
 const NEXT_FIELDS: Readonly<Record<CloseoutNext["kind"], readonly string[]>> = {
@@ -155,14 +150,6 @@ function parseDraft(value: unknown, bounds: Bounds, legacy: boolean): CloseoutDr
 		next.push(item);
 	}
 	return { result, verification, ...(remaining !== undefined ? { remaining } : {}), next };
-}
-
-/**
- * `parseCloseout` accepts only a complete, single-line draft with 0–3 distinct typed directions. It never fills a
- * missing field: no draft is the same as no brief, never a synthetic one. Returns undefined for anything else.
- */
-export function parseCloseout(value: unknown): CloseoutDraft | undefined {
-	return parseDraft(value, SUBMITTED, false);
 }
 
 /**
@@ -286,6 +273,8 @@ export const HANDOFF_CHANGE_RECORD_NOTE = "file-change records, not parent-tree 
 function runReasonLabel(run: RunRecord, facts: ResultFacts): string {
 	const reason = run.endReason;
 	if (reason === undefined) return "";
+	// Every declared row is out of scope: the end is a fact about the user's exclusions, not about a review.
+	if (reason === "no-declared-results" && facts.allExcluded) return ALL_EXCLUDED_VERDICT;
 	if (reason !== "verified") return endLabel(reason);
 	if (!facts.hasDeclared) return NO_RESULTS_VERDICT;
 	if (facts.allExcluded) return ALL_EXCLUDED_VERDICT;
@@ -408,11 +397,10 @@ function residualOf(run: RunRecord, facts: CloseoutFacts | undefined, openLanes:
 
 /** Ends that settle without anything left to judge; every other end leaves a durable card. */
 const CLEAN_ENDS: Readonly<Record<string, true | undefined>> = { verified: true, "no-changes": true, unreviewed: true, "no-declared-results": true };
+/** The run's active minutes: wall time less every pause spent waiting for the user. */
 function minutesOf(run: RunRecord): number | undefined {
-	const start = Date.parse(run.startedAt);
-	const end = typeof run.endedAt === "string" ? Date.parse(run.endedAt) : Number.NaN;
-	if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
-	return (end - start) / 60_000;
+	if (!Number.isFinite(Date.parse(run.startedAt))) return undefined;
+	return activeMs(run) / 60_000;
 }
 
 function toneOf(run: RunRecord, facts: ResultFacts, open: number, residual: number): InfoTone {
@@ -483,6 +471,27 @@ export function closeoutBrief(run: RunRecord, options: { resumable?: boolean; in
 	}
 	const openTotal = Object.values(open).reduce((sum, n) => sum + n, 0);
 	const residual = residualOf(run, stored, openLanes, fact);
+	// 5.3: whether the director's last answer is enough, so a final turn would state nothing new. Stricter than the
+	// one-line `settled` below in three ways: an end without a review (`unreviewed`) is not clean, nor is a plan-less
+	// `no-declared-results` that recorded worker changes without a review pass, and the checkout qualification and a
+	// ten-minute duration are not risks. Asked-for helper activity is a fact the director already received, not a risk.
+	const reviewed = (Array.isArray(run.agents) ? run.agents : []).some(agent => (agent.review?.passed ?? 0) > 0);
+	const changed = (Array.isArray(run.agents) ? run.agents : []).some(agent => (agent.changes ?? 0) > 0);
+	const cleanReason =
+		run.endReason === "verified" ||
+		run.endReason === "no-changes" ||
+		(run.endReason === "no-declared-results" && (!changed || reviewed));
+	const cleanEnd =
+		cleanReason &&
+		run.status !== "budget-exceeded" &&
+		openTotal === 0 &&
+		!stale &&
+		progress.counts.excluded === 0 &&
+		fact.retained.count === 0 &&
+		fact.captureUnknown === undefined &&
+		fact.stormStops === undefined &&
+		!integrationHasObservations(fact.integration) &&
+		residual.every(line => line.startsWith(CHECKOUT_PLACEMENT_NOTE));
 	// Work that happened outside the declared results is a fact the card names, never a risk: asked-for helper activity
 	// is drawn as a normal fact line and shapes neither the tone nor the residual list. Arrivals nobody asked for and
 	// the user's own turns stay warnings; the two kinds are never merged into one count (B8).
@@ -549,9 +558,12 @@ export function closeoutBrief(run: RunRecord, options: { resumable?: boolean; in
 	}
 	const target = stored?.target;
 	const goal = goalTotals(run, Date.now());
+	const active = activeMs(run);
 	return {
 		runId: run.runId,
 		tier,
+		activeMs: active,
+		clean: cleanEnd,
 		retained: fact.retained,
 		...(fact.stormStops === undefined ? {} : { stormStops: fact.stormStops }),
 		...(fact.captureUnknown === undefined ? {} : { captureUnknown: fact.captureUnknown }),
@@ -593,7 +605,7 @@ export function closeoutBrief(run: RunRecord, options: { resumable?: boolean; in
 const ABSOLUTE_TOKEN = /(^|[\s"'`(\[{=,;])(?:~[\\/]|[A-Za-z]:[\\/]|[\\/][^\s"'`()\[\]{},;\\/]+[\\/])[^\s"'`()\[\]{},;]*/g;
 
 /** Model-context text: one line, bounded, no markup that could close a surrounding block, no absolute path. */
-function scrub(value: unknown, max: number): string {
+export function scrub(value: unknown, max: number): string {
 	const text = clean(value, 10_000)
 		.replace(ABSOLUTE_TOKEN, (_match, lead: string) => `${lead}‹경로›`)
 		.replace(/</g, "‹")
@@ -604,7 +616,7 @@ function scrub(value: unknown, max: number): string {
 const encoder = new TextEncoder();
 const bytesOf = (text: string): number => encoder.encode(text).length;
 
-function clipBytes(text: string, max: number): string {
+export function clipBytes(text: string, max: number): string {
 	if (bytesOf(text) <= max) return text;
 	let out = "";
 	let used = bytesOf("…");
@@ -754,7 +766,7 @@ export function closeoutHandoff(run: RunRecord, integration?: CandidateProjectio
 	return out.join("\n");
 }
 
-// ── Substantive runs and the numbered choice ─────────────────────────────────────────────────────
+// ── Substantive runs ─────────────────────────────────────────────────────────────────────────────
 
 /** Whether a settled run left work worth more than a quiet automatic end: a brief, a result, several lanes, or real work. */
 export function isSubstantiveRun(run: RunRecord): boolean {
@@ -785,15 +797,7 @@ export function isSubstantiveRun(run: RunRecord): boolean {
 	);
 }
 
-interface ShownCloseout {
-	runId: string;
-	actions: readonly CloseoutAction[];
-}
-
-/** The newest shown closeout per public session id; never keyed by cwd or a process-wide "current" run. */
-const shownBySession = new Map<string, ShownCloseout>();
-
-/** The public session identity a shown card is bound to; undefined when the host exposes none. */
+/** The public session identity a Storm surface is bound to; undefined when the host exposes none. */
 export function closeoutSessionId(ctx: ExtensionContext): string | undefined {
 	try {
 		const id = ctx.sessionManager?.getSessionId();
@@ -801,48 +805,4 @@ export function closeoutSessionId(ctx: ExtensionContext): string | undefined {
 	} catch {
 		return undefined;
 	}
-}
-
-/**
- * Makes a shown card's numbered actions answerable in exactly the session that saw it. Returns false when there is
- * nothing to number or the host exposes no public session identity: the card is still useful, but a number from any
- * session must not be resolved as its choice. The caller registers only on an interactive host it actually drew on.
- */
-export function rememberCloseoutReport(ctx: ExtensionContext, runId: string, actions: readonly CloseoutAction[]): boolean {
-	const id = closeoutSessionId(ctx);
-	if (id === undefined) return false;
-	const valid = actions
-		.slice(0, CLOSEOUT_NEXT_COUNT)
-		.filter(action => action.kind === "resume" || (action.kind === "run" && typeof action.task === "string" && action.task !== ""));
-	if (valid.length === 0) {
-		shownBySession.delete(id);
-		return false;
-	}
-	shownBySession.set(id, { runId, actions: valid.map(action => ({ ...action })) });
-	return true;
-}
-
-/**
- * Resolves a freshly submitted number against the most recent same-session card, once. Any other input, any later
- * use, and every approach from another session consume or miss the choice instead of acting on it. Returning
- * undefined never means "choose nothing": the caller must continue with its normal input handling. A `resume` pick
- * still has to pass the caller's exact resume validation for `runId`; a `run` pick is a new task.
- */
-export function takeCloseoutChoice(ctx: ExtensionContext, text: string): { runId: string; action: CloseoutAction } | undefined {
-	const id = closeoutSessionId(ctx);
-	if (id === undefined) return undefined;
-	const pending = shownBySession.get(id);
-	if (pending === undefined) return undefined;
-	shownBySession.delete(id);
-	const picked = text.trim();
-	if (!/^[1-9]$/.test(picked)) return undefined;
-	const action = pending.actions[Number(picked) - 1];
-	return action === undefined ? undefined : { runId: pending.runId, action };
-}
-
-/** Drops pending choices at a session lifecycle boundary; without a usable identity, every session is cleared. */
-export function resetCloseoutChoices(ctx?: ExtensionContext): void {
-	const id = ctx === undefined ? undefined : closeoutSessionId(ctx);
-	if (id === undefined) shownBySession.clear();
-	else shownBySession.delete(id);
 }

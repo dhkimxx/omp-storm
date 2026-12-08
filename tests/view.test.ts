@@ -3,6 +3,9 @@ import { configHash, shortHash } from "../src/config/canonical.ts";
 import { validateConfig } from "../src/config/schema.ts";
 import { renderApproval } from "../src/proposals/present.ts";
 import { changedFields, ISOLATION_ROUTED_STATE, renderConfigDiff, renderStatus, renderStatusBrief, renderTrial, resumeRunLine, runStatusText } from "../src/view/render.ts";
+import { WAITING_APPEARANCE, waitingOf } from "../src/view/appearance.ts";
+import { settledStatusText } from "../src/view/closeout.ts";
+import { endLabel } from "../src/runtime/rounds.ts";
 import { rollbackLabels, runRollback } from "../src/view/review.ts";
 import { recommendedConfig } from "../src/view/setup.ts";
 import { agentRows, renderAgentRows } from "../src/report/agents.ts";
@@ -1107,5 +1110,181 @@ describe("retained acceptance in every form (B7)", () => {
 		expect(handoff).not.toContain("accepted 0/0");
 		expect(handoff).toContain("none in scope");
 		expect(handoff).toContain("excluded by user 1");
+	});
+});
+
+describe("the settled status line", () => {
+	const at = (minutes: number): string => new Date(Date.parse("2026-11-20T09:00:00Z") + minutes * 60_000).toISOString();
+	const accepted = (n: number): NonNullable<RunRecord["results"]> =>
+		Array.from({ length: n }, (_, index) => ({ id: `r${index}`, lane: "L", state: "accepted" as const }));
+	const done = (over: Partial<RunRecord> = {}): RunRecord =>
+		runRecord({ status: "done", endReason: "verified", startedAt: at(0), endedAt: at(12), ...over });
+	const line = (run: RunRecord) => settledStatusText(closeoutBrief(run));
+
+	test("a clean verified run reads its status, results and verdict in the success tone", () => {
+		const out = line(done({ results: accepted(3), agents: [agentEntry({ id: "Rev", role: "reviewer", review: { reviews: 2, passed: 2, failed: 0, findings: [0, 0, 0, 0] } })] }));
+		expect(out).toEqual({ text: "직전 실행 ✓ 완료 · 결과 3/3 · 리뷰 통과", tone: "success" });
+	});
+
+	test("an end without a pass says what ended it, without a mark and in its own tone", () => {
+		expect(line(done({ status: "ended", endReason: "no-changes" }))).toEqual({
+			text: "직전 실행 끝남 · 부모 트리 전후 비교에서 변경 없음",
+			tone: "accent",
+		});
+		expect(line(done({ status: "ended", endReason: "no-declared-results", results: [{ id: "x", lane: "L", state: "pending", scope: "excluded-by-user" }] }))).toEqual({
+			text: "직전 실행 끝남 · 결과 전부 사용자 제외",
+			tone: "accent",
+		});
+		expect(line(done({ status: "ended", endReason: "no-reviewer", results: accepted(1) }))).toEqual({
+			text: "직전 실행 끝남 · 리뷰 역할 없음 · 결과 1/1",
+			tone: "accent",
+		});
+	});
+
+	test("a limit end is marked, names its results, and points at the status report for the rest", () => {
+		const rows: NonNullable<RunRecord["results"]> = [...accepted(1), { id: "b", lane: "L", state: "unmet" }, { id: "c", lane: "L", state: "pending" }];
+		const limited = line(done({ status: "stopped", endReason: "round-limit", turns: 3, maxRounds: 3, results: rows }));
+		expect(limited.tone).toBe("warning");
+		expect(limited.text).toStartWith("직전 실행 ⚠ 중단 · 라운드 한도 · 결과 1/3");
+		expect(limited.text).not.toContain("3/3라운드");
+		expect(limited.text).toEndWith("/storm status");
+	});
+
+	test("a budget end names the spend once and drops the duplicated reason", () => {
+		const rows: NonNullable<RunRecord["results"]> = [...accepted(2), { id: "b", lane: "L", state: "unmet" }];
+		const out = line(done({ status: "budget-exceeded", endReason: "budget", costUsd: 5, budget: { perRunUsd: 5, onExceed: "stop" }, results: rows }));
+		expect(out.text).toStartWith("직전 실행 ⚠ 예산 초과 · 결과 2/3 · $5.00");
+		expect(out.text.match(/\$5\.00/g)).toHaveLength(1);
+	});
+
+	test("a deliberate stop carries no mark, and a residual alone is marked 주의", () => {
+		const rows: NonNullable<RunRecord["results"]> = [...accepted(1), { id: "b", lane: "L", state: "unmet" }, { id: "c", lane: "L", state: "pending" }];
+		const stopped = line(done({ status: "stopped", endReason: "interrupted", results: rows }));
+		expect(stopped.text).toStartWith("직전 실행 중단 · 사용자가 중단 · 결과 1/3");
+		expect(stopped.text).not.toContain("⚠");
+		const residual = line(done({ status: "ended", endReason: "no-changes", unplanned: [{ id: "job:j1:peer", kind: "woken", agent: "peer", endedAt: 10_000 }] }));
+		expect(residual.text).toStartWith("직전 실행 끝남 · 부모 트리 전후 비교에서 변경 없음");
+		expect(residual.text).toEndWith("주의 · /storm status");
+	});
+});
+
+describe("a waiting run in the status report", () => {
+	const hash = configHash(TEAM);
+	const view = (over: Partial<StatusView> = {}): StatusView => ({
+		config: { status: "ok", path: "/repo/.omp/storm/config.json", config: TEAM, hash, warnings: [] },
+		approval: approvalRecord(hash, { repoId: "r", approvedAt: "2026-11-20T05:12:44.512Z", approvalId: "apr_OLD" }),
+		shadows: [],
+		...over,
+	});
+	const since = "2026-11-20T09:18:00.000Z";
+	const waiting = (cause: "stalled" | "blocked" | "interrupt" | "send-failed" | "job-fence" | "lease" | "config", over: Partial<RunRecord> = {}): RunRecord =>
+		runRecord({ status: "running", startedAt: "2026-11-20T09:06:00.000Z", costUsd: 0.42, turns: 2, waiting: { since, cause, round: 2 }, ...over });
+
+	test("the record decides the fold: between rounds, never inside a turn", () => {
+		const run = waiting("stalled");
+		expect(WAITING_APPEARANCE).toEqual({ label: "지시 대기", tone: "warning", motion: false });
+		expect(waitingOf(run, "between-rounds")).toBe(true);
+		expect(waitingOf(run, "workers")).toBe(false);
+		expect(waitingOf(run, "waiting-user")).toBe(false);
+		expect(waitingOf(runRecord({ status: "running" }), "between-rounds")).toBe(false);
+	});
+
+	test("a blocked result names why it waits, what releases it and how to end it", () => {
+		const run = waiting("blocked", {
+			results: [{ id: "api", lane: "L", state: "pending", remedy: "blocked", unblock: "API 키를 승인하세요" }],
+		});
+		const md = renderStatus(view({ run, runPhase: "between-rounds" }), NOW);
+		expect(md.split("\n")[0]).toContain("지시 대기 · 차단 1 · /storm status");
+		expect(md).toContain("- run-1 · 지시 대기 · 지출 $0.4200");
+		expect(md).toContain("- 대기 원인: 결과 1건이 막힘 · 대기 시작 ");
+		expect(md).toContain(" · 활성 시간 24분");
+		expect(md).toContain("- 풀리는 조건: API 키를 승인하세요");
+		expect(md).toContain("- 끝내려면: /storm stop (대화창에 말하면 이 실행에서 이어집니다)");
+		// The round counters give way to the wait.
+		expect(md).not.toMatch(/^- 3라운드/m);
+	});
+
+	test("a stalled wait asks for the review it waits on and names the rows set aside", () => {
+		const run = waiting("stalled", { results: [{ id: "rev", lane: "L", state: "reviewable" }] });
+		const md = renderStatus(view({ run, runPhase: "between-rounds", setAside: 2 }), NOW);
+		expect(md).toContain("- 대기 원인: 진전 없음");
+		expect(md).toContain("- 리뷰 필요 1 · 감독에게 리뷰를 시키면 이어집니다");
+		expect(md).toContain("- 미뤄 둔 결과 2건 · 다시 시키면 이어집니다");
+	});
+
+	test("a config wait says the plan does not fit and offers the two ways on", () => {
+		const md = renderStatus(view({ run: waiting("config"), runPhase: "between-rounds" }), NOW);
+		expect(md.split("\n")[0]).toContain("지시 대기 · 팀 설정이 계획과 안 맞음 · /storm status");
+		expect(md).toContain("- 풀리는 조건: 지금 계획이 새 팀 설정에서 성립하지 않습니다");
+	});
+
+	test("a settlement wait is named only after thirty seconds", () => {
+		const run = runRecord({ status: "running", startedAt: "2026-11-20T09:06:00.000Z" });
+		const at = (ms: number) => new Date(NOW - ms).toISOString();
+		const late = renderStatus(view({ run, runPhase: "verifying", settling: { workers: 2, since: at(31_000) } }), NOW);
+		expect(late).toContain("- 종료 판정 뒤 워커 2개를 기다리는 중 · 끝내려면 /storm stop");
+		const early = renderStatus(view({ run, runPhase: "verifying", settling: { workers: 2, since: at(20_000) } }), NOW);
+		expect(early).not.toContain("종료 판정 뒤");
+	});
+
+	test("a wait while workers run keeps their counters and only adds 지시 대기", () => {
+		const run = waiting("stalled", { agents: [agentEntry({ id: "W", state: "running" })] });
+		const md = renderStatus(view({ run, runPhase: "workers" }), NOW);
+		expect(md.split("\n")[0]).toContain("워커 작업 중 · 지시 대기");
+		expect(md).toContain("- 3라운드 · 서브에이전트 1(실행 중 1) · 24분");
+	});
+
+	test("a round in flight reads 라운드 N; the first round and a quiet run keep the counter", () => {
+		const run = runRecord({ status: "running", turns: 2, maxRounds: 5 });
+		expect(renderStatus(view({ run, runRound: 3 }), NOW)).toContain("- 라운드 3/5 · ");
+		expect(renderStatus(view({ run, runRound: 1 }), NOW)).toContain("- 3/5라운드 · ");
+		expect(renderStatus(view({ run }), NOW)).toContain("- 3/5라운드 · ");
+	});
+});
+
+describe("the settled run in the last-run section", () => {
+	const hash = configHash(TEAM);
+	const view = (over: Partial<StatusView> = {}): StatusView => ({
+		config: { status: "ok", path: "/repo/.omp/storm/config.json", config: TEAM, hash, warnings: [] },
+		approval: approvalRecord(hash, { repoId: "r", approvedAt: "2026-11-20T05:12:44.512Z", approvalId: "apr_OLD" }),
+		shadows: [],
+		...over,
+	});
+	const at = (minutes: number): string => new Date(Date.parse("2026-11-20T09:00:00Z") + minutes * 60_000).toISOString();
+
+	test("every end reason is named, not only the host's cut-off", () => {
+		for (const endReason of ["host-ended", "round-limit", "budget", "time-limit", "interrupted", "verified", "no-changes"] as const) {
+			const lastRun = runRecord({ status: endReason === "interrupted" || endReason === "round-limit" ? "stopped" : "done", endReason, startedAt: at(0), endedAt: at(12) });
+			const md = renderStatus(view({ lastRun }), NOW);
+			expect(md, endReason).toContain(endLabel(endReason));
+		}
+	});
+
+	test("it carries the time worked, the cautions and the user's own step", () => {
+		const lastRun = runRecord({
+			status: "stopped",
+			endReason: "round-limit",
+			turns: 1,
+			maxRounds: 2,
+			startedAt: at(0),
+			endedAt: at(12),
+			pausedMs: 3 * 60_000,
+			results: [
+				{ id: "api", lane: "L", state: "unmet", remedy: "blocked", unblock: "API 키를 승인하세요" },
+				{ id: "rest", lane: "L", state: "unmet" },
+			],
+			unplanned: [{ id: "job:j1:peer", kind: "woken", agent: "peer", endedAt: 10_000 }],
+		});
+		const md = renderStatus(view({ lastRun }), NOW);
+		expect(md).toContain("- 활성 시간 9분 · 대기 3분");
+		expect(md).toContain("- 사용자가 할 일: API 키를 승인하세요");
+		expect(md).toContain("- 주의: ");
+	});
+
+	test("a trusted resume candidate gets one line in the user's status, and nothing without it", () => {
+		const lastRun = runRecord({ status: "stopped", endReason: "interrupted", startedAt: at(0), endedAt: at(12) });
+		expect(renderStatus(view({ lastRun, resumableRunId: lastRun.runId }), NOW)).toContain("- 이어 가기: /storm 에서 이어 갈 수 있습니다");
+		expect(renderStatus(view({ lastRun }), NOW)).not.toContain("- 이어 가기: /storm 에서");
+		expect(renderStatus(view({ lastRun, resumableRunId: lastRun.runId }), NOW, "model")).not.toContain("- 이어 가기: /storm 에서");
 	});
 });

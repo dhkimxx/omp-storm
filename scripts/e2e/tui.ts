@@ -1,11 +1,14 @@
 #!/usr/bin/env bun
 /**
  * OMP Storm end-to-end check in omp's interactive TUI, on a pty: what only that host has. Setup through Storm's
- * approval, role interviews, a plain request, a run Storm sends back until its changes are reviewed, a native ask
- * that holds and then resumes the same run, shutdown while it waits, and narrow motion-off runs in dark and light.
- * Settled runs: a short clean run leaves one factual line and no menu; an incomplete run keeps the whole closeout
- * card at 60 columns, its first numbered direction starts one related follow-up, a restart draws the card again but
- * restores no choice, and an interrupted run's only numbered action is the recorded resume.
+ * approval, role interviews, a plain request, a run Storm drives back until its changes are reviewed, a native ask
+ * that holds and then resumes the same run, Escape pausing the run instead of ending it, shutdown while it waits,
+ * and narrow motion-off runs in dark and light. The waiting lifecycle: a clean run's judgment is the status line
+ * (no record in the conversation), an incomplete run draws no card either, a number typed after one is ordinary model
+ * input, Escape leaves the run open in a wait the user's next message continues, and a run stopped with `/storm stop`
+ * is resumed from the hub's first row. A run Storm drives back reaches the director on the hidden channel: the
+ * conversation draws no round or handoff text. An old session's saved card is a fixed fixture here: it is still
+ * drawn, and it restores no choice.
  * Same isolated profile and fake LLM as run.ts; Storm is installed as a plugin.
  *
  * Usage: npm run e2e:tui   (env: see harness.ts)
@@ -19,7 +22,7 @@
  *   setup (3 scenarios) ........ selection dialogs and context panel (C), model picker (D), omp's own forms
  *   a plain request ............ live widget and footer (A)
  *   a short clean run .......... the one-fact record (B)
- *   an incomplete run, numbered resume ... the closeout card (B), its numbered choices
+ *   an incomplete run, resumed card ... the closeout record (B), with no numbered choice
  *   a native ask ............... omp's own ask form, live widget (A)
  *   a run sent back ............ live widget (A), `/storm status` overlay (C)
  *   three lane view scenarios ... the lane view (A): its own height, no blank row under it, folding past the cap
@@ -32,7 +35,7 @@
  * log are what is asserted; the screen is read to know what has the focus. Directive payloads are typed as base64,
  * so no key of them means anything to the composer.
  */
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { lastTeamPath } from "../../src/approval/last-team.ts";
 import { readAutoDelegationChoice } from "../../src/approval/auto.ts";
@@ -47,14 +50,13 @@ import { STATE_WORD, TRUNK_LABEL } from "../../src/view/lane/layout.ts";
 import type { LaneState } from "../../src/view/lane/model.ts";
 import { LANE_MIN_ROWS, laneHeight } from "../../src/view/live.ts";
 import { priorityLabel } from "../../src/view/render.ts";
-import { CLOSEOUT_NEXT_MAX } from "../../src/runtime/closeout.ts";
-import { CLOSEOUT_CHOICE_HINT, GOAL_LABEL, goalText } from "../../src/view/closeout.ts";
-import { continuationTask } from "../../src/runtime/resume.ts";
-import { STATUS_LABEL } from "../../src/runtime/rounds.ts";
+import { GOAL_LABEL, goalText } from "../../src/view/closeout.ts";
+import { activeMs, goalTotals } from "../../src/runtime/goal.ts";
+import { endLabel, STATUS_LABEL } from "../../src/runtime/rounds.ts";
 import {
-	approveTeam, CLOSEOUT_DETAIL, CLOSEOUT_HEADING, closeoutBody, focused, isOneLineCloseout, KEY, LlmCursor, type LlmEntry, linkPlugin, modelId, modelsYml, numberedOffers, offeredDirections, persistedStormRecords,
-	price, PROFILE_CONFIG, prepare, Rpc, RESUME_NEXT, runNext, sessionFileIn, type Step, type StormRecord, statusLine, StormFiles, Suite, startFakeLlm, TEAM_PROVIDERS, Tui,
-	until, userNext, cancelAll,
+	approveTeam, CLOSEOUT_DETAIL, CLOSEOUT_HEADING, endedRun, factsOf, focused, hubLabel, KEY, LlmCursor, type LlmEntry, linkPlugin, modelId, modelsYml, persistedStormRecords,
+	price, PROFILE_CONFIG, prepare, Rpc, sessionFileIn, type Step, statusLine, StormFiles, Suite, startFakeLlm, TEAM_PROVIDERS, Tui,
+	until, waitingRun, cancelAll,
 } from "./harness.ts";
 import { FACT_CLAIM, FACT_FILE, FACT_LINE, seedFact } from "./typed-fixture.ts";
 
@@ -110,13 +112,15 @@ const RESUME = idleAppearance({ team: "approved", auto: "on", resume: true });
  * the managed-decision marker a Storm director must use for a genuine user choice. */
 const ASK_FORM = '<form data-storm-decision="e2e-tui-ask-v1" data-storm-reason="user-choice"><fieldset><legend>E2E 확인</legend><label>E2E-QUESTION <input name="e2e-answer" placeholder="E2E-ANSWER"></label></fieldset></form>';
 const ASK_ANSWER = "resume-ok";
-/** The file the 60-column card scenario's implementer writes and no reviewer ever judges. */
+/** The file the incomplete run's implementer writes and no reviewer ever judges. */
 const CARD_FILE = "e2e-card.txt";
-/** The file the goal step's implementer appends to, once per run of the goal. */
-const GOAL_FILE = "e2e-goal.txt";
-/** The official label of a done run, as the settled record and the status view print it. */
+/** The hub's first row while a stopped, unfinished run can be resumed. */
+const MENU_RESUME = "끝나지 않은 실행 이어 가기";
+/** A card an older session saved: the fixture appended to the session file, read back on a resume. */
+const OLD_CARD = `### ${CLOSEOUT_HEADING}\n\n- 감독 설명: E2E-OLD-CARD was written by an earlier session\n- 수용 1/1\n\n${CLOSEOUT_DETAIL}`;
+/** The official label of a done run, as the settled status line and the status view print it. */
 const STATUS_DONE = STATUS_LABEL.done;
-/** The incomplete run whose card offered a related follow-up; later unrelated handoffs must not carry its facts. */
+/** The incomplete run's id; later unrelated handoffs must not carry its facts. */
 let cardRunId: string | undefined;
 
 /** The widget's static header text: the shared mark, then the shared phase label. */
@@ -240,21 +244,6 @@ function phaseRow(text: string, phase: RunPhase): string | undefined {
 		.at(-1);
 }
 
-/** Screen rows without frame edges or padding, empty rows dropped: what a person reads of a framed record. */
-function screenRows(text: string): string[] {
-	return text
-		.split("\n")
-		.map(row => row.replace(/^[\s│|]+|[\s│|]+$/g, ""))
-		.filter(row => row !== "" && !/^[╭╮╰╯─+\-]+$/.test(row));
-}
-
-/** The raw painted rows of a closeout from its first row through its status pointer, frame edges kept, for width checks. */
-function cardRows(text: string): string[] {
-	const rows = text.split("\n");
-	const end = rows.findIndex(row => row.includes(CLOSEOUT_DETAIL));
-	return rows.slice(0, end < 0 ? rows.length : end + 1).filter(row => row.trim() !== "");
-}
-
 /**
  * Whether the footer names the approved team's idle state, calm or resumable. The head must be exact: a live
  * widget's `≋ STORM · 다음 라운드 대기 …` also contains "대기" and must not pass for a restored idle footer.
@@ -295,6 +284,28 @@ async function runOf(tui: Tui, files: StormFiles, command: string, timeoutMs: nu
 	const before = files.runIds();
 	await tui.submit(command);
 	return files.finishedRun(before, timeoutMs);
+}
+
+/**
+ * Appends a fixed card an older session saved to its native session file, so a resume replays it. The host reads the
+ * file at launch: call before opening the next TUI.
+ */
+function appendOldCard(sessionFile: string | undefined): void {
+	if (sessionFile === undefined) throw new Error("the fixture session has no native session file");
+	const lines = readFileSync(sessionFile, "utf8").split("\n").filter(line => line.trim() !== "");
+	const last = lines.length === 0 ? undefined : (JSON.parse(lines.at(-1)!) as { id?: string });
+	const entry = {
+		type: "custom_message",
+		customType: "storm-report",
+		content: OLD_CARD,
+		display: true,
+		attribution: "agent",
+		excludeFromContext: true,
+		id: `e2e-old-card-${Date.now()}`,
+		...(last?.id === undefined ? {} : { parentId: last.id }),
+		timestamp: new Date().toISOString(),
+	};
+	appendFileSync(sessionFile, `${JSON.stringify(entry)}\n`);
 }
 
 /**
@@ -501,7 +512,12 @@ async function narrowMotionOff(background: "dark" | "light", columns = LANE_MIN_
 		const run = await files.finishedRun(before, 120_000);
 		check(named("the narrow run verifies its accepted answer"),
 			run.results?.some(row => row.id === "impl-answer" && row.state === "accepted") === true && run.status === "done" && run.endReason === "verified", `${run.status} ${run.endReason}`);
-		await suite.eventually(named("the narrow footer returns to idle"), () => idleFooter(statusLine(tui)), () => statusLine(tui) ?? "no status line", 30_000);
+		await suite.eventually(
+			named("the narrow status line carries the settled run"),
+			() => statusLine(tui)?.startsWith(`${STORM_MARK} · 직전 실행 ✓ ${STATUS_DONE}`) === true,
+			() => statusLine(tui) ?? "no status line",
+			30_000,
+		);
 		if (background === "dark" && columns === LANE_MIN_COLUMNS && rows === 30 && terminal === "local") {
 			const hub = await tui.submit("/storm");
 			const full = await pickMenuRow(tui, hub, "Storm 메뉴", "전체 현황");
@@ -821,80 +837,64 @@ async function main(): Promise<void> {
 				check("one turn, ended with accepted evidence", run.turns === 1 && run.endReason === "verified" && run.status === "done", `turns=${run.turns} ${run.endReason} ${run.status}`);
 				check("its subagent ran on the approved model", run.spawns.length === 1 && run.spawns[0]?.outcome === "routed" && run.agents?.length === 1, JSON.stringify(run.spawns.map(spawn => spawn.outcome)));
 				check("it ended once", files.index().filter(line => line.runId === run.runId).length === 1);
-				await suite.eventually("the footer returns to its idle state after the run", () => idleFooter(statusLine(tui)), () => statusLine(tui) ?? "no status line", 30_000);
+				// The end is the status line's one sentence: the conversation gets no card, and the next prompt drops the line.
+				await suite.eventually(
+					"the status line carries the settled run",
+					() => statusLine(tui)?.startsWith(`${STORM_MARK} · 직전 실행 ✓ ${STATUS_DONE}`) === true,
+					() => statusLine(tui) ?? "no status line",
+					30_000,
+				);
+				check("the end draws no closeout record in the conversation", !tui.history().some(row => row.includes(CLOSEOUT_HEADING)), tui.history().slice(-8).join("\n"));
+				check(
+					"the start posts no announcement and the handoff was not drawn",
+					tui.history().every(row => !row.includes("Storm 실행을 시작합니다") && !row.includes("이번에 만들 결과") && !row.includes("<storm-run")),
+					tui.history().slice(-8).join("\n"),
+				);
 			});
 		},
 		240_000,
 	);
 
-	await scenario("a short clean automatic run leaves one factual line and registers no numbered choice", async () => {
+	await scenario("a short clean automatic run leaves no record in the conversation and the status line carries its judgment", async () => {
 		const llm = new LlmCursor(env);
-		const columns = 60;
-		const viewRows = 40;
 		await session(async (tui, files) => {
 			const scope = { name: "scope", kind: "explore", goal: "Locate the first input boundary", results: [trackedAnswer("scope-answer")] };
 			const compare = { name: "compare", kind: "code", goal: "Compare the current evidence without changing files", results: [trackedAnswer("compare-answer")] };
 			const setPlan = (...lanes: Array<typeof scope & { progress?: string }>): Step => ({ storm: { action: "plan", plan: { lanes } } });
-			// A typed brief on a clean run under ten minutes: the draft is kept on disk, but the record is one factual
-			// line. Neither the director's prose nor its directions become a card or a numbered offer.
-			const brief = {
-				result: "E2E-BRIEF-RESULT: the current comparison has one unresolved boundary.",
-				verification: "E2E-BRIEF-EVIDENCE: two local records were compared.",
-				remaining: "E2E-BRIEF-REMAINING: device latency was not measured.",
-				next: [runNext("E2E-NEXT compare the missing boundary offline"), userNext("Measure the device latency yourself")],
-			};
 			const steps: Step[] = [
 				setPlan(scope),
 				{ task: ["storm-explorer"], names: ["scope"], say: readProbe },
 				setPlan({ ...scope, goal: "Located the first input boundary (완료)" }, compare),
 				setPlan({ ...scope, progress: "Located the first input boundary (완료)" }, compare),
 				{ task: ["storm-implementer"], names: ["compare"], say: readProbe },
-				{ storm: { action: "brief", brief } },
 			];
 			const before = files.runIds();
+			const sessionFile = sessionFileIn(ownedSession!.dir, ownedSession!.id);
+			const savedBefore = sessionFile === undefined ? 0 : persistedStormRecords(sessionFile).length;
 			await tui.submit(`E2E-STEPS ${b64(steps)}`);
 			const run = await files.finishedRun(before, 60_000);
-			// The saved record is the source of the proof line: the resumed session also repaints earlier runs' records,
-			// and an earlier short clean run has its own one-line fact, so this run's row is found by this run's saved fact.
-			const sessionFile = sessionFileIn(ownedSession!.dir, ownedSession!.id);
-			const kept = await until(
-				() => (sessionFile === undefined ? [] : persistedStormRecords(sessionFile)).filter(entry => entry.details?.runId === run.runId).at(-1),
-				20_000,
-				"this run's saved settled record",
-			);
-			const fact = closeoutBody(kept.text)[0]?.replace(/^[-*]\s+/, "") ?? "";
-			// What a person sees, not the byte stream: the painted rows of the 60-column pty, replayed. The proof line is
-			// found by its own saved text, once the idle footer is back so nothing else is still being drawn.
-			// At 60 columns the fact fills the row and Storm's mark yields; wider, the row begins `Storm · `. Either is the same one row.
-			const PROOF = /(?:^|\s)완료 · 필수 결과 이행 · /u;
-			const ours = (row: string): boolean => fact !== "" && PROOF.test(row) && row.includes(fact);
-			const view = (): string[] => tui.history();
-			await until(() => (view().some(ours) && idleFooter(view().findLast(row => row.includes(STORM_MARK) && row.includes("대기"))?.trim()) ? true : undefined), 20_000, "the settled record and the idle footer on the screen");
-			const screen = view();
-			const at = screen.findIndex(ours);
-			const record = screen[at] ?? "";
-			const around = [screen[at - 1], screen[at + 1]];
+			// A clean run's judgment is the status line; the conversation gets neither a record nor a start notice.
+			const line = await until(() => {
+				const value = statusLine(tui);
+				return value?.startsWith(`${STORM_MARK} · 직전 실행 ✓ ${STATUS_DONE}`) && value.includes("결과 2/2") ? value : undefined;
+			}, 20_000, "the settled status line of the clean run");
+			check("the status line names the completion and the accepted results", line.includes("필수 결과 이행"), line);
+			const screen = tui.history();
 			check(
-				"the proof line is exactly one painted row at 60 columns: it fits, once, with nothing wrapped or stacked around it",
-				screen.filter(ours).length === 1 && Bun.stringWidth(record) <= columns && /수용\s*2\/2/u.test(record) && around.every(row => row !== undefined && row.trim() === ""),
-				`width=${Bun.stringWidth(record)} fact=${fact} rows=${JSON.stringify(screen.slice(Math.max(0, at - 1), at + 3))}`,
+				"the conversation holds no closeout title or card",
+				screen.every(row => !row.includes(CLOSEOUT_HEADING) && !row.includes("직접:")),
+				JSON.stringify(screen.filter(row => row.includes(CLOSEOUT_HEADING) || row.includes("직접:"))),
 			);
 			check(
-				"the proof line has no frame, title bar or menu: no border character on its row or any row around it, and no card or director text anywhere on the screen",
-				!/[│╭╮╰╯─┃┌┐└┘|]/u.test(`${screen[at - 1] ?? ""}${record}${screen[at + 1] ?? ""}`) &&
-					screen.every(row => !(/[│╭╮╰╯┃|]/u.test(row) && /수용\s*\d|완료 ·|Storm 실행 결과/u.test(row))) &&
-					screen.every(row => !/E2E-BRIEF-(?:RESULT|EVIDENCE|REMAINING)/.test(row) && !row.includes("추천") && !row.includes(CLOSEOUT_CHOICE_HINT) && !row.includes(CLOSEOUT_DETAIL) && !row.includes("직접:")) &&
-					offeredDirections(screen.map(row => row.trim())).length === 0,
-				JSON.stringify(screen.slice(Math.max(0, at - 2), at + 3)),
+				"no start announcement or hidden handoff was drawn",
+				screen.every(row => !row.includes("Storm 실행을 시작합니다") && !row.includes("이번에 만들 결과") && !row.includes("<storm-run")),
+				JSON.stringify(screen.filter(row => row.includes("실행을 시작합니다") || row.includes("<storm-run"))),
 			);
-			// The saved fact is the proof line's body; the fake model never said it, so it cannot be an echo of model text.
 			check(
-				"the painted row is the saved record itself, drawn by Storm, not text the model said",
-				kept !== undefined && isOneLineCloseout(kept) && fact !== "" && record.includes(fact) &&
-					!mains(llm.all()).some(entry => entry.lastTool.includes(fact) || entry.lastUser.includes(fact)),
-				`row=${record} saved=${kept?.text ?? "no saved record"}`,
+				"the session file saved no closeout record for this run",
+				sessionFile !== undefined && persistedStormRecords(sessionFile).length === savedBefore && persistedStormRecords(sessionFile).every(entry => entry.details?.runId !== run.runId),
+				`saved=${sessionFile === undefined ? "no file" : persistedStormRecords(sessionFile).length} before=${savedBefore}`,
 			);
-			check("the typed draft is still kept on disk", JSON.stringify(run.closeout?.next ?? null) === JSON.stringify(brief.next), JSON.stringify(run.closeout ?? null));
 			check(
 				"updating progress preserves real completed coverage even though a changed goal was refused",
 				run.endReason === "verified" && run.turns === 1 && run.spawns.filter(spawn => spawn.outcome === "routed").length === 2 &&
@@ -902,212 +902,164 @@ async function main(): Promise<void> {
 				`${run.status}/${run.endReason} in ${run.turns} turns`,
 			);
 			check("the director was told to leave an assigned goal alone", mains(llm.all()).some(entry => entry.lastTool.includes("계획 레인 'scope'") && entry.lastTool.includes("progress")));
-			check("briefing itself neither starts a run nor uses a classifier", files.runIds().size === before.size + 1 && llm.of("route").length === 0);
+			check("the start opened exactly one run and used no classifier", files.runIds().size === before.size + 1 && llm.of("route").length === 0);
 			// No menu was registered, so a bare number is ordinary model input and dispatches nothing.
 			const ordinary = new LlmCursor(env);
 			const after = files.runIds().size;
 			await tui.submit("1");
-			await until(() => mains(ordinary.all()).find(entry => /(?:^|\n)1\s*$/.test(entry.lastUser)), 15_000, "a number after a one-line record");
-			check("a number after the one-line record is ordinary model input and starts no run", files.runIds().size === after && ordinary.of("route").length === 0);
-		}, "fake/general-b", [], { columns, rows: viewRows });
+			await until(() => mains(ordinary.all()).find(entry => /(?:^|\n)1\s*$/.test(entry.lastUser)), 15_000, "a number after the settled line");
+			check("a number after the one-line status is ordinary model input and starts no run", files.runIds().size === after && ordinary.of("route").length === 0);
+			await suite.eventually("the settled line drops on the next user prompt", () => idleFooter(statusLine(tui)), () => statusLine(tui) ?? "no status line", 30_000);
+		});
 	}, 180_000);
 
-	await scenario("an incomplete run keeps the whole card at 60 columns, and its first direction starts one related follow-up", async () => {
+	await scenario("an incomplete run draws no card: the status line and the status view carry it, and an old saved card still replays", async () => {
 		if (ownedSession === undefined) throw new Error("the TUI fixture session was not created");
 		const resume = ownedSession;
 		const files = new StormFiles(env, resume.id);
-		requireApprovedTeam(files, "the 60-column closeout card");
+		requireApprovedTeam(files, "the incomplete run without a card");
 		const columns = 60;
 		const changed = join(env.project, CARD_FILE);
-		// The chosen direction is a typed `run` within the brief's task bound; inline JSON keeps it short. A review gate
-		// is the compact authorized run that still proves the choice opens a real plan and spawns its worker.
-		const chosen = `E2E-NEXT E2E-STEPS ${JSON.stringify([{ storm: { action: "plan", plan: { lanes: [{ name: "g", kind: "review" }] } } }, { task: ["storm-reviewer"], say: "E2E-CHILD-VERDICT correct" }])}`;
-		if (chosen.length > CLOSEOUT_NEXT_MAX) throw new Error(`the chosen direction exceeds the brief bound: ${chosen.length} > ${CLOSEOUT_NEXT_MAX}`);
-		const brief = {
-			result: "E2E-CARD-RESULT: the change was written; no reviewer judged it.",
-			verification: "E2E-CARD-EVIDENCE: only the child's own write was observed.",
-			remaining: "E2E-CARD-REMAINING: the change still needs one review.",
-			next: [runNext(chosen), userNext("E2E-CARD-USER keep or drop the change yourself")],
-		};
 		// The declared file change is accepted, but the run is still incomplete: no independent review was performed.
 		const steps: Step[] = [
 			{ storm: { action: "plan", plan: { lanes: [{ name: "impl", kind: "code", results: [{ id: "card-change", kind: "change", criterion: `the implementer wrote ${CARD_FILE}`, path: CARD_FILE, contains: "storm child change" }] }] } } },
 			{ task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-WRITE ${CARD_FILE}` },
-			{ storm: { action: "brief", brief } },
 		];
+		const sessionFile = sessionFileIn(resume.dir, resume.id);
+		const savedBefore = sessionFile === undefined ? 0 : persistedStormRecords(sessionFile).length;
 		let card: RunRecord | undefined;
 		const tui = new Tui(env, { model: "fake/general-b", flags: ["--motion", "none"], columns, rows: 40, resume: resume.id, sessionDir: resume.dir });
 		try {
 			await readyForSubmission(tui);
 			const before = files.runIds();
-			const started = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run", rounds: 2 })} E2E-STEPS ${b64(steps)}`);
+			await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run", rounds: 2 })} E2E-STEPS ${b64(steps)}`);
 			card = await files.finishedRun(before, 150_000);
 			check("the accepted result does not certify an unreviewed run", card.status === "stopped" && card.endReason === "round-limit" && card.results?.some(row => row.id === "card-change" && row.state === "accepted") === true, `${card.status}/${card.endReason}`);
-			const shown = await tui.seen(started, text => {
-				const at = text.lastIndexOf(CLOSEOUT_HEADING);
-				const tail = at < 0 ? "" : text.slice(at);
-				return tail.includes(CLOSEOUT_DETAIL) && tail.includes("E2E-CARD-USER") ? tail : undefined;
-			}, "the whole closeout card at 60 columns", 30_000);
-			const rows = screenRows(shown);
-			const region = rows.slice(0, rows.findIndex(row => row.includes(CLOSEOUT_DETAIL)) + 1);
-			check("every card row fits 60 columns", region.length > 2 && cardRows(shown).every(row => Bun.stringWidth(row) <= columns), cardRows(shown).find(row => Bun.stringWidth(row) > columns) ?? `rows=${region.length}`);
-			check(
-				"the card distinguishes the accepted result from the unfinished run and the residual risk",
-				// The header row may wrap at 60 columns (it names the spend), so the painted rows are read, not the byte stream.
-				/수용\s*1\/1/u.test(region.join(" ")) && region.some(row => row.includes("주의") && row.includes("검증되지 않은")),
-				region.join("\n"),
+			await suite.eventually(
+				"the settled status line names the round limit and the accepted result",
+				() => {
+					const line = statusLine(tui);
+					return line?.startsWith(`${STORM_MARK} · 직전 실행 ⚠ 중단 · 라운드 한도`) === true && line.includes("결과 1/1");
+				},
+				() => statusLine(tui) ?? "no status line",
+				30_000,
 			);
-			const sessionFile = sessionFileIn(resume.dir, resume.id);
-			const savedOf = (): StormRecord[] => (sessionFile === undefined ? [] : persistedStormRecords(sessionFile).filter(record => record.details?.runId === card!.runId));
-			const saved = await until(() => (savedOf().length > 0 ? savedOf() : undefined), 10_000, "the closeout in the session file").catch(() => savedOf());
+			const painted = tui.history();
 			check(
-				"the closed-out run is one saved message that carries the director's bounded text",
-				saved.length === 1 && saved[0]!.text.includes("E2E-CARD-RESULT") && saved[0]!.text.includes("E2E-CARD-REMAINING") && shown.includes("E2E-CARD-RESULT"),
-				`file=${sessionFile ?? "missing"} saved=${saved.length} ${saved.map(record => record.text.slice(0, 120)).join(" | ")}`,
+				"the conversation holds no closeout card or title",
+				painted.every(row => !row.includes(CLOSEOUT_HEADING)),
+				JSON.stringify(painted.filter(row => row.includes(CLOSEOUT_HEADING))),
 			);
-			check("verification prose moved to the status view", !shown.includes("E2E-CARD-EVIDENCE"), region.join("\n"));
-			const offers = numberedOffers(region);
 			check(
-				"the proposed run is offered first as the recommendation; the user-owned step is never numbered",
-				offers.length >= 1 && offers.length <= 3 && /^1\.\s*추천/u.test(offers[0] ?? "") && !offers.some(offer => offer.includes("E2E-CARD-USER")) && region.some(row => row.includes("직접:")),
-				region.join("\n"),
+				"the end saved no closeout record",
+				sessionFile !== undefined && persistedStormRecords(sessionFile).length === savedBefore && persistedStormRecords(sessionFile).every(entry => entry.details?.runId !== card!.runId),
+				`saved=${sessionFile === undefined ? "no file" : persistedStormRecords(sessionFile).length} before=${savedBefore}`,
 			);
-			// Settling makes no model call of its own: nothing reaches the provider until the user types.
-			const quiet = new LlmCursor(env);
+			// A round-limit end owes one closeout facts turn: it opens unseen and must settle before a command is typed.
+			const closeout = new LlmCursor(env);
+			const facts = await until(
+				() => {
+					const found = factsOf(closeout.all()).filter(block => block.run === card!.runId);
+					return found.length > 0 ? found : undefined;
+				},
+				20_000,
+				"the round-limit facts turn",
+			).catch(() => []);
+			check("the round-limit end owes exactly one closeout facts turn", facts.length === 1 && facts[0]?.mode === "closeout", JSON.stringify(facts));
 			await Bun.sleep(1_500);
-			check("settling the run asked the model nothing more", quiet.all().length === 0, JSON.stringify(quiet.all().map(entry => [entry.who, entry.lastUser.slice(0, 80)])));
-
-			const picked = new LlmCursor(env);
-			const withCard = files.runIds();
+			// The status view carries the run, its end and the open row without a model request.
+			const quiet = new LlmCursor(env);
+			const statusMark = await tui.submit("/storm status");
+			await tui.shows(OVERLAY_HINT, statusMark);
+			const status = tui.text(statusMark);
+			check("the status view names the run, its end and the open result", status.includes(card.runId) && status.includes("card-change") && status.includes(endLabel("round-limit")), status.slice(0, 1200));
+			check("the status view asked the model nothing", quiet.all().length === 0, JSON.stringify(quiet.all().map(entry => [entry.who, entry.lastUser.slice(0, 80)])));
+			tui.send(KEY.enter);
+			// No menu was registered, so a bare number is ordinary model input and dispatches nothing.
+			const runs = files.runIds().size;
+			const ordinary = new LlmCursor(env);
 			await tui.submit("1");
-			const followUp = await files.finishedRun(withCard, 120_000);
-			check(
-				"the first direction starts one new authorized run that names its source and is not a resume",
-				followUp.task.startsWith("E2E-NEXT") && followUp.followUpOf === card.runId && followUp.resumeOf === undefined && followUp.spawns.some(spawn => spawn.outcome === "routed"),
-				`task=${followUp.task.slice(0, 40)} followUpOf=${followUp.followUpOf} resumeOf=${followUp.resumeOf}`,
-			);
-			check("the choice used no classifier side turn", picked.of("route").length === 0);
-			const handoff = mains(picked.all()).map(entry => entry.lastUser).find(user => user.includes(`<storm-run id="${followUp.runId}"`)) ?? "";
-			check(
-				"only that related handoff carries the earlier run's bounded final facts, without its verification prose",
-				handoff.split(card.runId).length === 2 && handoff.includes("E2E-CARD-RESULT") && !handoff.includes("E2E-CARD-EVIDENCE"),
-				handoff.slice(0, 1600),
-			);
+			await until(() => mains(ordinary.all()).find(entry => /(?:^|\n)1\s*$/.test(entry.lastUser)), 20_000, "a number after the settled line");
+			check("a number is not a numbered choice: it is model input and starts no run", files.runIds().size === runs && ordinary.of("route").length === 0);
 			cardRunId = card.runId;
 		} finally {
 			await tui.close();
 			rmSync(changed, { force: true });
 		}
 
-		// A restart draws the persisted record again (rich, or as its readable plain text) but restores no choice.
-		const again = new Tui(env, { model: "fake/general-b", flags: ["--motion", "none"], columns, rows: 40, resume: resume.id, sessionDir: resume.dir });
+		// An older session's card is a fixed fixture in a session of its own: a restart draws it, and it restores no choice.
+		const old = await seedOwnSession(SESSION_SEED);
+		appendOldCard(sessionFileIn(old.dir, old.id));
+		const oldFiles = new StormFiles(env, old.id);
+		const again = new Tui(env, { model: "fake/general-b", flags: ["--motion", "none"], columns, rows: 40, resume: old.id, sessionDir: old.dir });
 		try {
 			await readyForSubmission(again);
-			const replay = await again.seen(0, text => text.split(CLOSEOUT_HEADING).findLast(part => {
-				const body = cardRows(part).join("\n");
-				return body.includes("감독 설명: E2E-CARD-RESULT") && body.includes(CLOSEOUT_DETAIL);
-			}), "the structured closeout card drawn again after a restart", 30_000);
+			await again.shows("E2E-OLD-CARD", 0, 30_000);
+			const replay = again.history().join("\n");
 			check(
-				"after a restart the card is readable again within 60 columns",
-				cardRows(replay).some(row => row.includes("E2E-CARD-USER")) && cardRows(replay).every(row => Bun.stringWidth(row) <= columns),
-				screenRows(replay).slice(0, 16).join("\n"),
+				"the old saved card is drawn again from the session file",
+				replay.includes(CLOSEOUT_HEADING) && replay.includes("E2E-OLD-CARD"),
+				again.history().slice(-12).join("\n"),
 			);
-			const runs = files.runIds().size;
+			const runs = oldFiles.runIds().size;
 			const ordinary = new LlmCursor(env);
 			await again.submit("1");
 			await until(() => mains(ordinary.all()).find(entry => /(?:^|\n)1\s*$/.test(entry.lastUser)), 20_000, "a number after the restart");
-			check("a restart restores no numbered choice: the number is model input and starts no run", files.runIds().size === runs && ordinary.of("route").length === 0);
+			check("a restart restores no numbered choice: the number is model input and starts no run", oldFiles.runIds().size === runs && ordinary.of("route").length === 0);
 		} finally {
 			await again.close();
 		}
 	}, 360_000);
 
-	await scenario("a numbered resume carries the goal's totals onto its card, and a direction picked after it starts a new goal", async () => {
+	await scenario("a run stopped with /storm stop is resumed from the hub's first row and carries the goal's totals", async () => {
 		if (ownedSession === undefined) throw new Error("the TUI fixture session was not created");
 		const resume = ownedSession;
 		const files = new StormFiles(env, resume.id);
-		requireApprovedTeam(files, "the goal totals across a numbered resume");
-		const changed = join(env.project, GOAL_FILE);
-		const marker = "E2E-GNXT";
-		const chosen = `${marker} E2E-STEPS ${JSON.stringify([{ storm: { action: "plan", plan: { lanes: [{ name: "g", kind: "review" }] } } }, { task: ["storm-reviewer"], say: "E2E-CHILD-VERDICT correct" }])}`;
-		if (chosen.length > CLOSEOUT_NEXT_MAX) throw new Error(`the chosen direction exceeds the brief bound: ${chosen.length} > ${CLOSEOUT_NEXT_MAX}`);
-		// The change is never reviewed, so each run of the goal stops at its round limit with a whole card that offers the
-		// recorded resume and the director's new direction. A resume replays the same request, so its card offers both again.
-		const brief = {
-			result: "E2E-GOAL-RESULT: the change was written; no reviewer judged it.",
-			verification: "E2E-GOAL-EVIDENCE: only the child's own write was observed.",
-			remaining: "E2E-GOAL-REMAINING: the change still needs one review.",
-			next: [RESUME_NEXT, runNext(chosen)],
-		};
-		const steps: Step[] = [
-			{ storm: { action: "plan", plan: { lanes: [{ name: "impl", kind: "code", results: [{ id: "goal-change", kind: "change", criterion: `the implementer wrote ${GOAL_FILE}`, path: GOAL_FILE, contains: "storm child change" }] }] } } },
-			{ task: ["storm-implementer"], names: ["impl"], say: `E2E-CHILD-WRITE ${GOAL_FILE}` },
-			{ storm: { action: "brief", brief } },
-		];
-		/** The newest whole card painted since `from`, once `ready` holds for it. */
-		const cardSince = (tui: Tui, from: number, ready: (tail: string) => boolean, what: string): Promise<string> =>
-			tui.seen(from, text => {
-				const at = text.lastIndexOf(CLOSEOUT_HEADING);
-				const tail = at < 0 ? "" : text.slice(at);
-				return tail.includes(CLOSEOUT_DETAIL) && ready(tail) ? tail : undefined;
-			}, what, 60_000);
-		/** The number of the first offer on `card` that `pick` accepts. */
-		const numberOf = (card: string, pick: (offer: string) => boolean): string | undefined => {
-			const rows = screenRows(card);
-			const offers = numberedOffers(rows.slice(0, rows.findIndex(row => row.includes(CLOSEOUT_DETAIL)) + 1));
-			return offers.find(pick)?.match(/[1-9]/)?.[0];
-		};
-		const savedText = (runId: string): string => {
-			const sessionFile = sessionFileIn(resume.dir, resume.id);
-			return (sessionFile === undefined ? [] : persistedStormRecords(sessionFile)).filter(record => record.details?.runId === runId).map(record => record.text).join("\n");
-		};
-		const span = (run: RunRecord): number => Date.parse(run.endedAt ?? "") - Date.parse(run.startedAt);
+		requireApprovedTeam(files, "the goal totals across a hub resume");
 		const tui = new Tui(env, { model: "fake/general-b", flags: ["--motion", "none"], resume: resume.id, sessionDir: resume.dir });
 		try {
 			await readyForSubmission(tui);
 			const before = files.runIds();
-			const started = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run", rounds: 2 })} E2E-STEPS ${b64(steps)}`);
-			const fresh = await files.finishedRun(before, 150_000);
-			const freshCard = await cardSince(tui, started, tail => tail.includes("E2E-GOAL-RESULT"), "the fresh run's whole card");
+			// A plan-only turn makes no progress: the run stays open, waiting for the user.
+			await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64([plan("scan", "design")] as Step[])}`);
+			const opened = await until(() => files.runs().find(run => !before.has(run.runId)), 30_000, "the planned run to open");
+			const waiting = await waitingRun(files, opened.runId, undefined, 60_000);
 			check(
-				"a fresh run has no goal and its card draws no goal line",
-				fresh.status === "stopped" && fresh.endReason === "round-limit" && fresh.goal === undefined && !freshCard.includes(GOAL_LABEL),
-				`${fresh.status}/${fresh.endReason} goal=${JSON.stringify(fresh.goal ?? null)} ${screenRows(freshCard).join("\n")}`,
+				"the plan-only turn leaves the run open in a wait",
+				waiting.status === "running" && waiting.endedAt === undefined && waiting.waiting !== undefined,
+				`${waiting.status}/${waiting.waiting?.cause ?? "?"}`,
 			);
-			const resumeNumber = numberOf(freshCard, offer => !offer.includes(marker));
-			if (resumeNumber === undefined) throw new Error(`the fresh card offers no resume: ${screenRows(freshCard).join(" | ")}`);
-			const withFresh = files.runIds();
-			const picked = await tui.submit(resumeNumber);
-			const resumed = await files.finishedRun(withFresh, 150_000);
-			const expected = goalText({ runs: 2, usd: fresh.costUsd + resumed.costUsd, ms: span(fresh) + span(resumed), turns: (fresh.turns ?? 0) + (resumed.turns ?? 0) });
+			// /storm stop closes it; the hub then offers the resume as its first row.
+			await tui.submit("/storm stop");
+			const stopped = await endedRun(files, opened.runId, 60_000);
+			check("the stop closes the waiting run as interrupted", stopped.status === "stopped" && stopped.endReason === "interrupted", `${stopped.status}/${stopped.endReason ?? "?"}`);
+			const closedIds = files.runIds();
+			const menu = await tui.submit("/storm");
+			const first = await tui.seen(menu, text => (text.includes("Storm 메뉴") ? focused(text) : undefined), "the hub menu", 15_000);
+			check("the hub offers the stopped run's resume first", hubLabel(first, MENU_RESUME), first);
+			await pickMenuRow(tui, menu, "Storm 메뉴", MENU_RESUME);
+			const openedAgain = await until(() => files.runs().find(run => !closedIds.has(run.runId)), 90_000, "the resumed run to open");
+			const resumed = await waitingRun(files, openedAgain.runId, undefined, 90_000);
 			check(
-				"the numbered resume carries the fresh run's cost, time and rounds",
-				resumed.resumeOf === fresh.runId && resumed.followUpOf === undefined && resumed.goal?.firstRunId === fresh.runId && resumed.goal.runs === 1 &&
-					resumed.goal.usd === fresh.costUsd && resumed.goal.ms === span(fresh) && resumed.goal.turns === fresh.turns,
-				`resumeOf=${resumed.resumeOf} goal=${JSON.stringify(resumed.goal ?? null)} fresh=${fresh.costUsd}/${span(fresh)}/${fresh.turns}`,
+				"the resume continues the stopped run and carries its cost, time and rounds",
+				resumed.resumeOf === stopped.runId && resumed.followUpOf === undefined && resumed.goal?.firstRunId === stopped.runId && resumed.goal.runs === 1 &&
+					resumed.goal.usd === stopped.costUsd && resumed.goal.ms === activeMs(stopped) && resumed.goal.turns === stopped.turns,
+				`resumeOf=${resumed.resumeOf} goal=${JSON.stringify(resumed.goal ?? null)} stopped=${stopped.costUsd}/${activeMs(stopped)}/${stopped.turns}`,
 			);
-			const resumedCard = await cardSince(tui, picked, tail => tail.includes("E2E-GOAL-RESULT") && tail.includes(GOAL_LABEL), "the resumed run's card with its goal line");
-			check(
-				"the resumed run's painted card and its saved record show both runs' totals",
-				expected !== undefined && resumedCard.includes(`${GOAL_LABEL}: ${expected}`) && savedText(resumed.runId).includes(`${GOAL_LABEL}: ${expected}`),
-				`expected=${expected} ${screenRows(resumedCard).join("\n")}`,
-			);
-			const directionNumber = numberOf(resumedCard, offer => offer.includes(marker));
-			if (directionNumber === undefined) throw new Error(`the resumed card offers no direction: ${screenRows(resumedCard).join(" | ")}`);
-			const withResumed = files.runIds();
-			await tui.submit(directionNumber);
-			const followUp = await files.finishedRun(withResumed, 120_000);
-			const saved = await until(() => savedText(followUp.runId) || undefined, 20_000, "the follow-up's settled record").catch(() => "");
-			check(
-				"a direction picked after the resume is a new goal: no carry, no goal line",
-				followUp.followUpOf === resumed.runId && followUp.resumeOf === undefined && followUp.goal === undefined && saved !== "" && !saved.includes(GOAL_LABEL),
-				`followUpOf=${followUp.followUpOf} resumeOf=${followUp.resumeOf} goal=${JSON.stringify(followUp.goal ?? null)} saved=${saved.slice(0, 400)}`,
-			);
+			const statusMark = await tui.submit("/storm status");
+			await tui.shows(OVERLAY_HINT, statusMark);
+			const view = tui.text(statusMark);
+			const expected = goalText(goalTotals(resumed, Date.now()));
+			check("the status view carries the goal's totals for the resumed run", expected !== undefined && view.includes(`${GOAL_LABEL}: ${expected}`), `expected=${expected} ${view.slice(0, 900)}`);
+			tui.send(KEY.enter);
+			// The resumed run replays the plan and waits again; stop it so the scenarios after this one start with no open run.
+			await tui.submit("/storm stop");
+			const closed = await endedRun(files, resumed.runId, 60_000);
+			check("the resumed run closes as interrupted too", closed.endReason === "interrupted", `${closed.status}/${closed.endReason ?? "?"}`);
 		} finally {
 			await tui.close();
-			rmSync(changed, { force: true });
 		}
-	}, 420_000);
+	}, 300_000);
 
 	await scenario(
 		"a native ask pauses the run and its answer resumes it",
@@ -1194,7 +1146,12 @@ async function main(): Promise<void> {
 					unrelated.slice(0, 800),
 				);
 				check("the answered run verifies its result after one round", run.endReason === "verified" && run.turns === 1, `${run.status} ${run.endReason} turns=${run.turns}`);
-				await suite.eventually("the footer returns after the answered run", () => idleFooter(statusLine(tui)), () => statusLine(tui) ?? "no status line", 30_000);
+				await suite.eventually(
+					"the status line carries the answered run",
+					() => statusLine(tui)?.startsWith(`${STORM_MARK} · 직전 실행 ✓ ${STATUS_DONE}`) === true,
+					() => statusLine(tui) ?? "no status line",
+					30_000,
+				);
 			});
 		},
 		180_000,
@@ -1244,6 +1201,9 @@ async function main(): Promise<void> {
 						},
 						{ task: ["storm-implementer"], names: ["impl"], say: "E2E-CHILD-WRITE e2e-rounded.txt" },
 						{ task: ["storm-reviewer"], names: ["review"], say: "E2E-CHILD-VERDICT correct", after: '<storm-run id="' },
+						// Round 2's turn stays open on this call for eight seconds, so the status line and report can be read
+						// while the round is really in flight.
+						{ read: FACT_FILE, pauseMs: 8_000 },
 					];
 					const before = files.runIds();
 					const started = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
@@ -1257,6 +1217,36 @@ async function main(): Promise<void> {
 						() => liveScreen(tui)?.rows.slice(0, 2).join(" | ") ?? "no live widget",
 						30_000,
 					);
+					const live = await until(() => files.runs().find(candidate => !before.has(candidate.runId)), 30_000, "the run to open");
+					const roundTag = `<storm-run id="${live.runId}" round="2">`;
+					// The round runs on the hidden channel: the director receives it, the conversation draws nothing. Watch
+					// the status line while the round is in flight, before the run settles.
+					const roundLine = (async (): Promise<string> => {
+						const deadline = Date.now() + 180_000;
+						while (Date.now() < deadline) {
+							const line = statusLine(tui);
+							if (line?.includes("라운드 2")) return line;
+							if (files.run(live.runId)?.endedAt !== undefined) break;
+							await Bun.sleep(50);
+						}
+						return "";
+					})();
+					await until(
+						() => mains(llm.all()).some(entry => entry.lastUser.replace(/^<system-reminder>[\s\S]*?<\/system-reminder>\s*/, "").startsWith(roundTag)),
+						120_000,
+						"the hidden round to reach the director",
+					);
+					// The model can take the round's text inside the turn still waiting on round 1's background job; the round is
+					// Storm's own once its turn opens and the status line names it. Open the report then: the paused read keeps
+					// that turn in flight.
+					const inFlight = await roundLine;
+					const roundMark = await tui.submit("/storm status");
+					await tui.shows(OVERLAY_HINT, roundMark);
+					// The overlay may first paint while the screen still catches up with the round; give it the paused read's time.
+					await tui.shows(/-\s*라운드 2(?:\/\d+)? ·/u, roundMark, 6_000).catch(() => undefined);
+					const roundView = tui.text(roundMark);
+					check("the status view names the round in flight", /-\s*라운드 2(?:\/\d+)? ·/u.test(roundView), roundView.slice(0, 900));
+					tui.send(KEY.enter);
 					const verifying = await tui.seen(
 						started,
 						text => (phaseRow(text, "verifying") !== undefined ? text : undefined),
@@ -1266,26 +1256,38 @@ async function main(): Promise<void> {
 					const currentCheck = "e2e-verify-hold passed(0)";
 					check("verification in flight does not display this run's final evidence", !verifying.includes(currentCheck));
 					const run = await files.finishedRun(before, 240_000);
-					const completed = await tui.seen(started, text => text.split("\n").findLast(row => row.includes("Storm ·") && /수용\s*1\/1/u.test(row)),
-						"the settled record of the verified run", 20_000);
-					// Short and verified: one factual line. The check evidence is status detail (asserted on the overview below).
-					check(
-						"the verified run's record is one factual line without check receipts or a menu",
-						completed.includes(STATUS_DONE) && !completed.includes(currentCheck) && !completed.includes(CLOSEOUT_DETAIL) && offeredDirections(screenRows(completed)).length === 0,
-						completed.slice(0, 500),
-					);
 					await suite.eventually(
-						"the status line returns to idle after the run",
-						() => idleFooter(statusLine(tui)),
+						"the status line carries the verified run",
+						() => {
+							const line = statusLine(tui);
+							return line?.startsWith(`${STORM_MARK} · 직전 실행 ✓ ${STATUS_DONE}`) === true && line.includes("결과 1/1") && line.includes("리뷰 통과");
+						},
 						() => statusLine(tui) ?? "no status line",
-						60_000,
+						20_000,
 					);
-					const roundTag = `<storm-run id="${run.runId}" round="2">`;
+					check(
+						"the verified run's status line carries its judgment, not a card or check receipts",
+						!tui.history().some(row => row.includes(currentCheck) || row.includes(CLOSEOUT_HEADING)),
+						tui.history().slice(-8).join("\n"),
+					);
 					const stormMessages = [...new Set(mains(llm.all()).map(entry => entry.lastUser.replace(/^<system-reminder>[\s\S]*?<\/system-reminder>\s*/, "")))].filter(user => user.startsWith("<storm-run"));
 					check(
 						"Storm sent round 2 by itself, exactly once",
 						stormMessages.length === 2 && stormMessages.filter(user => user.startsWith(roundTag)).length === 1,
 						`storm=${stormMessages.map(user => user.slice(0, 50)).join(" | ")}`,
+					);
+					// The hidden round is the newest main request: it kept the previous turn's system prompt and was not drawn.
+					const director = mains(llm.all());
+					const roundAt = director.findIndex(entry => entry.lastUser.replace(/^<system-reminder>[\s\S]*?<\/system-reminder>\s*/, "").startsWith(roundTag));
+					check(
+						"the hidden round reached the director with the previous turn's system prompt",
+						roundAt > 0 && director[roundAt]!.systemSha256 !== undefined && director[roundAt]!.systemSha256 === director[roundAt - 1]!.systemSha256,
+						`at=${roundAt} hashes=${director.slice(Math.max(0, roundAt - 2), roundAt + 1).map(entry => entry.systemSha256).join(",")}`,
+					);
+					check(
+						"the conversation never draws the handoff or the round text",
+						tui.history().every(row => !row.includes("<storm-run") && !row.includes("Storm 실행을 시작합니다")),
+						tui.history().slice(-8).join("\n"),
 					);
 					const implementer = run.agents?.find(agent => agent.role === "implementer");
 					const reviewer = run.agents?.find(agent => agent.role === "reviewer");
@@ -1317,7 +1319,16 @@ async function main(): Promise<void> {
 					const overview = await tui.press("\x1b[D", text => text.includes("마지막 실행"), "Left to return to the overview");
 					check("overview takes no focus away from the report", tui.text(overview).includes(run.runId));
 					tui.send(KEY.enter);
-					await suite.eventually("the footer returns to idle after the status report", () => idleFooter(statusLine(tui)), () => statusLine(tui) ?? "no status line", 30_000);
+					// The settled line stands until the next user prompt; closing a report is not one.
+					await suite.eventually(
+						"the status line still carries the settled run after the report",
+						() => statusLine(tui)?.startsWith(`${STORM_MARK} · 직전 실행 ✓ ${STATUS_DONE}`) === true,
+						() => statusLine(tui) ?? "no status line",
+						30_000,
+					);
+					// The design's round piece (6.1절): the status line names the round in flight. The live widget does not
+					// draw it yet (WP13f); this stays the scenario's last check so the red one hides nothing else.
+					check("the status line names the round in flight", inFlight.includes("라운드 2"), inFlight || (statusLine(tui) ?? "no status line"));
 				}, undefined, [], { owner });
 			} finally {
 				rmSync(changed, { force: true });
@@ -1490,7 +1501,12 @@ async function main(): Promise<void> {
 						JSON.stringify([...sizes].map(([rows, statuses]) => [rows, [...statuses]])),
 					);
 					check("the run ended accepted for every in-scope result", finished.results?.every(row => row.state === "accepted" || row.scope === "excluded-by-user") === true, JSON.stringify(finished.results?.map(row => [row.id, row.state])));
-					await suite.eventually("the footer returns to idle after the run", () => idleFooter(statusLine(tui)), () => statusLine(tui) ?? "no status line", 60_000);
+					await suite.eventually(
+						"the status line carries the settled lane-view run",
+						() => statusLine(tui)?.startsWith(`${STORM_MARK} · 직전 실행 ✓ ${STATUS_DONE}`) === true,
+						() => statusLine(tui) ?? "no status line",
+						60_000,
+					);
 					check("the lane view is gone after the run", liveScreen(tui) === undefined || !liveScreen(tui)!.lanes);
 				})(laneTui, new StormFiles(env, owned.id));
 			} finally {
@@ -1578,7 +1594,7 @@ async function main(): Promise<void> {
 					const files = new StormFiles(env, owned.id);
 					const before = files.runIds();
 					await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
-					await until(() => files.runs().find(candidate => !before.has(candidate.runId) && candidate.status === "running" && candidate.plan?.lanes.length === laneCount), 60_000, named("the run to be bound"));
+					const run = await until(() => files.runs().find(candidate => !before.has(candidate.runId) && candidate.status === "running" && candidate.plan?.lanes.length === laneCount), 60_000, named("the run to be bound"));
 					const screen = await until(
 						() => workers.every(name => shownState(tui, name) === "running") ? liveScreen(tui) : undefined,
 						30_000, named("both worker rows showing active work"),
@@ -1603,7 +1619,9 @@ async function main(): Promise<void> {
 					check(named("typing did not move the view"), above.status === screen.status && above.blankUnder === 0, `${above.status} vs ${screen.status}`);
 					tui.send("\x7f".repeat(typed.length));
 					await until(() => (liveScreen(tui)?.viewport.some(row => row.includes(typed)) ? undefined : true), 15_000, named("the typed text to be erased"));
-					await files.finishedRun(before, 120_000);
+					// The unstarted lanes keep open results: the run waits instead of ending, so close it once the view was read.
+					await tui.submit("/storm stop");
+					await endedRun(files, run.runId, 120_000);
 				} finally {
 					await tui.close();
 				}
@@ -1643,10 +1661,9 @@ async function main(): Promise<void> {
 
 	await scenario("the OMP ASCII preset keeps the live chips and status usable", asciiDashboard, 90_000);
 
-	await scenario("the host's Escape flow cancels a waiting ask and restores the resumable footer", async () => {
+	await scenario("the host's Escape flow pauses the run in a wait and the next message continues it", async () => {
 		await session(async (tui, files) => {
 			const before = files.runIds();
-			// The fresh card is for substantive work; it must not pick a different older unfinished run.
 			const steps: Step[] = [plan("scan", "design"), { ask: ASK_FORM }, { awaitChild: true }];
 			const started = await tui.submit(`/storm E2E-ROUTE ${b64({ action: "run" })} E2E-STEPS ${b64(steps)}`);
 			await tui.seen(
@@ -1655,47 +1672,49 @@ async function main(): Promise<void> {
 				"the cancellable native ask",
 				30_000,
 			);
+			const live = await until(() => files.runs().find(run => !before.has(run.runId) && run.status === "running"), 20_000, "the asked run to be active");
 			// In a terminal form, the first Escape releases focus back to the composer; the second interrupts the turn.
 			await tui.press("\x1b", text => text.includes("answer the questions above, or type here to skip them"), "Escape to return focus to the composer", 10_000);
 			const cancelled = tui.send("\x1b");
-			const run = await files.finishedRun(before, 30_000);
-			check("Escape interrupts the waiting run", run.status === "stopped" && run.endReason === "interrupted", `${run.status} ${run.endReason}`);
+			const waiting = await waitingRun(files, live.runId, "interrupt", 30_000);
+			check(
+				"Escape interrupts the turn, not the run: the run stays open waiting for the user",
+				waiting.status === "running" && waiting.endedAt === undefined,
+				`${waiting.status}/${waiting.waiting?.cause ?? "?"}`,
+			);
 			await tui.seen(
 				cancelled,
-				() => (statusLine(tui)?.startsWith(`${STORM_MARK} · ${RESUME.label}`) ? true : undefined),
-				"the resumable footer after cancelling",
+				() => (statusLine(tui)?.startsWith(`${STORM_MARK} · 지시 대기 · 중단됨`) ? true : undefined),
+				"the waiting status line after Escape",
 				30_000,
 			);
-			// An interrupted run with no draft keeps the whole card, and its only numbered action is the code-written
-			// resume: nothing is invented to fill three slots.
-			const shown = await tui.seen(cancelled, text => {
-				const at = text.lastIndexOf(CLOSEOUT_HEADING);
-				const tail = at < 0 ? "" : text.slice(at);
-				return tail.includes(CLOSEOUT_DETAIL) ? tail : undefined;
-			}, "the interrupted run's closeout card", 30_000);
-			const rows = screenRows(shown);
-			const region = rows.slice(0, rows.findIndex(row => row.includes(CLOSEOUT_DETAIL)) + 1);
-			const offers = numberedOffers(region);
+			const painted = tui.history();
 			check(
-				"the interrupted card offers exactly one numbered action, the recorded resume",
-				offers.length === 1 && /^1\.\s*추천/u.test(offers[0] ?? "") && offers[0]!.includes("이어 가기") && !region.some(row => row.includes("감독 설명")),
-				region.join("\n"),
+				"the interruption draws no closeout card",
+				painted.every(row => !row.includes(CLOSEOUT_HEADING)),
+				JSON.stringify(painted.filter(row => row.includes(CLOSEOUT_HEADING))),
 			);
-			// Choosing it goes through the existing resume path: the recorded same-target candidate, revalidated at start.
-			const resumeLlm = new LlmCursor(env);
-			const withStopped = files.runIds();
-			await tui.submit("1");
-			const resumed = await until(() => files.runs().find(candidate => !withStopped.has(candidate.runId)), 20_000, "the chosen run to be recorded");
-			const handoff = await until(
-				() => mains(resumeLlm.all()).map(entry => entry.lastUser).find(user => user.includes(`<storm-run id="${resumed.runId}"`)),
-				20_000,
-				"the trusted resume handoff to reach the director",
+			// The user's next message is a turn of the same run: no new run opens.
+			const llm = new LlmCursor(env);
+			const runs = files.runIds();
+			await tui.submit("carry on, nothing to answer");
+			await until(() => mains(llm.all()).find(entry => entry.lastUser.includes("carry on, nothing to answer")), 30_000, "the next user turn to reach the director");
+			check("the next message continues the same run", files.runIds().size === runs.size && files.run(live.runId) !== undefined, `${files.runIds().size}/${runs.size}`);
+			await until(
+				() => {
+					const run = files.run(live.runId);
+					return run !== undefined && (run.endedAt !== undefined || run.waiting !== undefined) ? true : undefined;
+				},
+				60_000,
+				"the same run to settle or wait after the user's turn",
 			);
-			check(
-				"the numbered resume continues the interrupted run's own request through the resume path",
-				resumed.resumeOf === run.runId && resumed.followUpOf === undefined && resumed.request === continuationTask(run as RunRecord & { request: string }) && (run.request === undefined || resumed.request?.includes(run.request) === true) && handoff.includes(run.runId) && resumeLlm.of("route").length === 0,
-				`resumeOf=${resumed.resumeOf} followUpOf=${resumed.followUpOf} request=${resumed.request === run.request} handoff=${handoff.slice(0, 400)}`,
-			);
+			check("the user's turn drew no closeout record for the run", !tui.history().some(row => row.includes(CLOSEOUT_HEADING)), tui.history().slice(-8).join("\n"));
+			// Leave the session with no open run for the scenarios after this one.
+			if (files.run(live.runId)?.status === "running") {
+				await tui.submit("/storm stop");
+				const closed = await endedRun(files, live.runId, 60_000);
+				check("the close after the user's turn is the same run", closed.runId === live.runId, closed.runId);
+			}
 		});
 	}, 210_000);
 

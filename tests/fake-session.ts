@@ -1,5 +1,5 @@
 /** A main session as the run controller sees it: omp's session modes, a scripted UI and a fake ctx. */
-import type { AsyncJobSnapshot, ExtensionContext, SessionModeRequest, SessionModeResult, SessionModeState } from "@oh-my-pi/pi-coding-agent";
+import type { AsyncJobSnapshot, CustomMessagePayload, ExtensionContext, SessionModeRequest, SessionModeResult, SessionModeState } from "@oh-my-pi/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import type { RunControllerDeps, RunTimers } from "../src/runtime/controller.ts";
@@ -366,6 +366,16 @@ export interface SessionOptions {
 	exec?: RunControllerDeps["exec"];
 	/** What the session reports while Storm decides; idle and empty unless the test says otherwise. */
 	hold?: Partial<SessionHold>;
+	/** The host's mode; `"rpc"` when absent, as the extension's own fake session starts. */
+	mode?: ExtensionContext["mode"];
+	/** The host's active tool list, when the test exercises the hidden turn's system prompt. */
+	activeTools?: () => readonly string[];
+	/** Omits `pi.sendMessage`, as a host or fake with no hidden channel. */
+	noSendMessage?: boolean;
+	/** A test's switch for the hidden channel; the product's `HIDDEN_ROUNDS` when absent. */
+	hiddenRounds?: boolean;
+	/** The text appended to a manual run's hidden handoff. */
+	handoffContract?: () => string;
 	/** The whole process ledger; the run's agents when absent. */
 	ledger?: () => AgentEntry[];
 	/** omp's agent dir: with it the run-end janitor may delete omp records below `<agentDir>/sessions`. */
@@ -384,6 +394,12 @@ export interface SessionOptions {
 	integration?: RunControllerDeps["integration"];
 }
 
+/** One custom message the controller sent (a hidden round, adjustment or facts block), with its delivery options. */
+export interface SentCustom {
+	message: CustomMessagePayload;
+	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" };
+}
+
 /** A run controller over a fake main session. */
 export interface FakeSession {
 	controller: RunController;
@@ -399,6 +415,8 @@ export interface FakeSession {
 	ui: ScriptedUi;
 	/** Messages sent to the session. */
 	sent: string[];
+	/** Custom messages sent with `pi.sendMessage` (facts blocks, hidden rounds, adjustments), in order. */
+	sentMessages: SentCustom[];
 	notices: ScriptedUi["notices"];
 	/** What the fake ctx reports while Storm decides whether the next round may start. */
 	hold: SessionHold;
@@ -429,6 +447,7 @@ export function fakeSession(opts: SessionOptions): FakeSession {
 	const modes = opts.modes === null ? undefined : (opts.modes ?? fakeModes());
 	const ui = scriptedUi(opts.answers ?? []);
 	const sent: string[] = [];
+	const sentMessages: SentCustom[] = [];
 	const hold: SessionHold = { idle: opts.hold?.idle ?? true, pending: opts.hold?.pending ?? false, editor: opts.hold?.editor ?? "" };
 	const timers = fakeTimers();
 	let aborts = 0;
@@ -471,7 +490,17 @@ export function fakeSession(opts: SessionOptions): FakeSession {
 				ui.events.push("send");
 				await opts.send?.(text);
 			},
+			...(opts.noSendMessage === true
+				? {}
+				: {
+						sendMessage: (message: CustomMessagePayload, options?: SentCustom["options"]) => {
+							sentMessages.push({ message, ...(options === undefined ? {} : { options }) });
+						},
+					}),
+			...(opts.activeTools === undefined ? {} : { getActiveTools: opts.activeTools }),
 		},
+		...(opts.hiddenRounds === undefined ? {} : { hiddenRounds: opts.hiddenRounds }),
+		...(opts.handoffContract === undefined ? {} : { handoffContract: opts.handoffContract }),
 		ui: () => ui.ui,
 		loadState: opts.loadState ?? (async () => state),
 		now: opts.now ?? Date.now,
@@ -490,6 +519,7 @@ export function fakeSession(opts: SessionOptions): FakeSession {
 	const ctx = {
 		cwd: opts.root,
 		hasUI: true,
+		mode: opts.mode ?? "rpc",
 		isIdle: () => hold.idle,
 		hasPendingMessages: () => hold.pending,
 		ui: { getEditorText: () => hold.editor },
@@ -532,6 +562,7 @@ export function fakeSession(opts: SessionOptions): FakeSession {
 		modes,
 		ui,
 		sent,
+		sentMessages,
 		notices: ui.notices,
 		hold,
 		timers,

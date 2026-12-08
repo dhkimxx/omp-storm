@@ -173,7 +173,7 @@ export interface CoverageLane {
 }
 
 /** The one bounded next action an open requirement admits, from the run's own evidence. */
-export type ResultRemedy = "work" | "replan" | "review" | "producer" | "retry" | "blocked";
+export type ResultRemedy = "work" | "replan" | "review" | "producer" | "retry" | "blocked" | "set-aside";
 
 /** The media a required result is observed in; mirrors the plan's kind without importing plan types. */
 export type ResultKind = "change" | "artifact" | "answer";
@@ -227,6 +227,12 @@ export interface CoverageResult {
 	 * the accepted content version, or the producer result version a consumer observed). Never proof, never rendered.
 	 */
 	evidence?: string;
+	/**
+	 * The user came back from a wait without touching this row, so Storm set it aside until they ask about it again.
+	 * It still blocks `verified`; the round rules name another open row first and wait when only these remain. A row
+	 * whose own next action is `blocked` keeps that action: a real blocker must not hide behind "set aside".
+	 */
+	setAside?: true;
 }
 
 /**
@@ -299,7 +305,7 @@ export type Gate =
 			resultBlockedBy?: string;
 			/** What must change outside the team before a blocked row can continue. */
 			resultUnblock?: string;
-			/** Stable requirement witness for no-progress: id, state, remedy and evidence, never activity or prose. */
+			/** Stable requirement witness for repeated-evidence comparison: id, state, remedy and evidence, never activity or prose. */
 			resultProgress?: string;
 			/** The runtime's bounded reason for the open requirement. */
 			resultReason?: string;
@@ -395,7 +401,7 @@ function coverageProblem(
 }
 
 /** Which open requirement the next round should act on: actionable work first, a hard blocker last. */
-const REMEDY_ORDER: Readonly<Record<ResultRemedy, number>> = { work: 0, replan: 1, review: 2, producer: 3, retry: 4, blocked: 5 };
+const REMEDY_ORDER: Readonly<Record<ResultRemedy, number>> = { work: 0, replan: 1, review: 2, producer: 3, retry: 4, blocked: 5, "set-aside": 6 };
 
 /**
  * The next action one open requirement admits. The caller's explicit classification wins; otherwise a submitted row
@@ -405,6 +411,15 @@ const REMEDY_ORDER: Readonly<Record<ResultRemedy, number>> = { work: 0, replan: 
  * and a submission the tree cannot show is a blocker rather than a review loop.
  */
 export function nextRemedy(row: CoverageResult, reviewer?: boolean): ResultRemedy {
+	const ordinary = ordinaryRemedy(row, reviewer);
+	// A set-aside row is not an action for the next round, but it never covers a hard blocker: only the user can
+	// clear that, and the wait must say so.
+	if (row.setAside === true && ordinary !== "blocked") return "set-aside";
+	return ordinary;
+}
+
+/** The row's own bounded action, before the user's set-aside choice is considered. */
+function ordinaryRemedy(row: CoverageResult, reviewer?: boolean): ResultRemedy {
 	if (row.remedy === "review" && (reviewer === false || row.judgeable === false)) return "blocked";
 	if (row.remedy !== undefined) return row.remedy;
 	if (row.state === "reviewable") {
@@ -534,6 +549,25 @@ export function treeMoved(
 		(tree?.start !== undefined && (tree.now === undefined || tree.start.diff !== tree.now.diff || tree.start.files !== tree.now.files));
 }
 
+/**
+ * The ledger numbers the gate compares: every worker's recorded file changes, every request any ledger entry made,
+ * and the reviews of the approved reviewer role that changed no file. The gate itself counts through this function,
+ * so a baseline taken while the gate is not consulted cannot disagree with it. Reads only the ledger, never the tree.
+ */
+export function gateCounts(agents: readonly AgentEntry[], config: StormConfig): { changes: number; reviews: number; requests: number } {
+	const changes = agents.reduce((sum, agent) => sum + (agent.changes ?? 0), 0);
+	const requests = agents.reduce((sum, agent) => sum + agent.requests, 0);
+	const reviewerName = usableRole(config, "reviewer")?.agent;
+	// Only the approved reviewer role that did not write counts: a scout, implementer or quick verdict is not a review.
+	const reviews =
+		reviewerName === undefined
+			? 0
+			: agents
+					.filter(agent => agent.role === "reviewer" && agent.name === reviewerName && (agent.changes ?? 0) === 0)
+					.reduce((sum, agent) => sum + (agent.review?.reviews ?? 0), 0);
+	return { changes, reviews, requests };
+}
+
 /** What a run's file changes, the work tree and review verdicts amount to: nothing to verify, verified, or unverified with why. */
 export function reviewGate(
 	agents: readonly AgentEntry[],
@@ -555,8 +589,9 @@ function gateCore(
 	facts?: GateFacts,
 ): Gate {
 	const writers = agents.filter(agent => (agent.changes ?? 0) > 0 && agent.role !== "quick");
-	const changes = agents.reduce((sum, agent) => sum + (agent.changes ?? 0), 0);
-	const requests = agents.reduce((sum, agent) => sum + agent.requests, 0);
+	const counts = gateCounts(agents, config);
+	const changes = counts.changes;
+	const requests = counts.requests;
 	// A read that fails after a known start is a change Storm cannot rule out; a run without a start tree has no tree evidence.
 	const treeChanged = treeMoved(tree, coverage);
 	// A change the director made itself (a path edit or a command that could write) removes that reading: the change
@@ -570,7 +605,7 @@ function gateCore(
 	const reviewerName = reviewer?.agent;
 	// Only the approved reviewer role that did not write counts: a scout, explorer, implementer or quick verdict is not a review.
 	const verdicts = reviewerName === undefined ? [] : agents.filter(agent => agent.role === "reviewer" && agent.name === reviewerName && (agent.changes ?? 0) === 0);
-	const reviews = verdicts.reduce((sum, agent) => sum + (agent.review?.reviews ?? 0), 0);
+	const reviews = counts.reviews;
 	const unverified = (cause: UnverifiedCause, extra: UnverifiedExtra = {}): Unverified => {
 		const gate: Unverified = { state: "unverified", cause, changes, reviews, requests };
 		if (extra.by !== undefined) gate.by = extra.by;
@@ -646,8 +681,7 @@ function gateCore(
 
 /**
  * Most rounds the run may take, or `undefined` for no cap: the user's limit when stated, else the config's explicit
- * extra rounds on top of the first. A team that never set `rounds` runs until its gate, budget, time limit or the
- * no-progress rule ends it.
+ * extra rounds on top of the first. A team that never set `rounds` runs until its gate, budget or time limit ends it.
  */
 export function maxRounds(spec: { rounds?: number }, config: StormConfig): number | undefined {
 	const asked = spec.rounds;
@@ -657,117 +691,135 @@ export function maxRounds(spec: { rounds?: number }, config: StormConfig): numbe
 	return valid ? 1 + extra : undefined;
 }
 
-/** Rounds in a row without progress that end a run: the first gets a directive to change approach, the second ends it. */
-export const NO_PROGRESS_ROUNDS = 2;
-
-/** What the team had done when Storm sent its last round message: what the next round is expected to move. */
-export interface RoundProgress {
+/** The team's work when Storm last set the baseline a turn is judged from. */
+export interface TurnBaseline {
+	/** The event that set it. "wait" is a wait entry and the user prompt that came back from a wait. */
+	from: "start" | "round" | "wait";
+	/** File changes workers recorded when it was set. */
 	changes: number;
+	/** Verdicts of the approved reviewer when it was set. */
 	reviews: number;
+	/** Requests approved workers made when it was set. */
 	requests: number;
-	/** The open requirement's witness at that send, kept across a round that had none. */
+	/** Director-path edit commits counted when it was set. */
+	edits: number;
+	/** The open requirement's witness the gate named then. */
 	result?: string;
-	/** That round asked only to re-review a tree an outside writer had moved. */
+	/** The decision that set it asked only to re-review a tree an outside writer had moved. */
 	tree?: true;
+	/** The requirement and lane marks at that moment: `<id>:<state>` rows and finished lane names. */
+	ledger?: string;
 }
 
-export type RoundDecision =
+/** A run that has just started: no changes, reviews, requests or director edits. The controller adds its ledger mark. */
+export const ZERO_BASELINE: TurnBaseline = { from: "start", changes: 0, reviews: 0, requests: 0, edits: 0 };
+
+/** Wait causes the pure turn rules can name; the controller adds "config" when a rebind failed. */
+export type TurnWaitCause = "stalled" | "blocked";
+
+/** What one finished turn decides: end the run, send another round, or wait for the user. */
+export type TurnDecision =
 	| { action: "end"; reason: RunEndReason }
-	| {
-			action: "continue";
-			gate: Unverified;
-			round: number;
-			/** Absent for an uncapped run. */
-			maxRounds?: number;
-			/** Rounds in a row, the one that just ended included, that moved nothing; 0 after any progress. */
-			stalled: number;
-	  };
+	| { action: "continue"; gate: Unverified; round: number; maxRounds?: number; review?: true }
+	| { action: "wait"; gate: Unverified; cause: TurnWaitCause };
+
+/** Review rounds in a row, without a new verdict, that Storm may ask for; then the run waits. */
+export const REVIEW_ASK_MAX = 2;
 
 /**
- * Whether the round that just ended moved anything since Storm's last round message. Without that message there is
- * no baseline, so the round counts as progress.
+ * Whether the turn that just ended moved anything Storm can attribute to its own team. The tree's own fingerprint never
+ * counts: an outside writer moving files must not keep a run alive. The numbers come from `gateCounts`, not from the
+ * gate, because a results gate zeroes them when the gate it replaced had nothing to verify.
  */
-function roundProgressed(gate: Unverified, since: RoundProgress | undefined): boolean {
-	if (since === undefined) return true;
-	// Re-reviewing a tree that an outside writer moved again changes nothing the team owns. The new verdict raises the
-	// review count, so counting it would let a writer that touches tracked files every round keep the run alive forever.
+export function turnProgressed(
+	gate: Unverified,
+	since: TurnBaseline,
+	now: { edits: number; ledger?: string; counts: { changes: number; reviews: number; requests: number } },
+	flags: { adjusted?: boolean | undefined } = {},
+): boolean {
+	// The user's adjustment (exclude, retry) is a new external fact, like the baseline delete it replaces.
+	if (flags.adjusted === true) return true;
+	// Re-reviewing a tree an outside writer moved again changes nothing the team owns.
 	if (since.tree === true && gate.by === "tree") return false;
-	// A results gate compares the requirement's own witness: a new attempt with the same state, prerequisites and
-	// content is not progress even when its request count grew. A changed state, producer input or content is.
+	if (now.counts.changes !== since.changes || now.counts.reviews !== since.reviews || now.edits !== since.edits) return true;
 	// Request counts never extend a contracted result; a new repair must change the requirement or its inputs.
-	const contracted = gate.cause === "results";
-	const witnessed = contracted && since.result !== undefined && gate.resultProgress !== undefined;
-	// A result first seen after a round that had no requirement witness is a new obligation to act on, not a
-	// count-only repeat. With the controller storing the witness, only that transition misses it once.
-	const firstContractRound = contracted && (since.result === undefined || gate.resultProgress === undefined);
-	const activityProgressed = contracted
-		? since.changes !== gate.changes || since.reviews !== gate.reviews
-		: since.changes !== gate.changes || since.reviews !== gate.reviews || since.requests !== gate.requests;
-	const witnessProgressed = witnessed && since.result !== gate.resultProgress;
-	return activityProgressed || witnessProgressed || firstContractRound;
+	if (gate.cause !== "results" && now.counts.requests !== since.requests) return true;
+	// Any row's state, or a lane finishing, is progress even when the gate names one row and its witness holds.
+	if (now.ledger !== since.ledger) return true;
+	// A result gate compares the named requirement's own witness. Both must exist: a witness first seen is not progress.
+	if (gate.cause === "results" && since.result !== undefined && gate.resultProgress !== undefined && since.result !== gate.resultProgress) return true;
+	return false;
 }
 
-/** The one decision after a round, in the order the contract fixes: interruption first, then the gate, then limits. */
-export function decideRound(input: {
+/**
+ * Whether only a review is left, so the next round is a review round: the approved reviewer is usable, the gate is
+ * unverified on a readable tree, and its cause is a review cause or a result whose next action is review. An outside
+ * writer's repeated tree move is not.
+ */
+export function reviewDue(gate: Gate, since: TurnBaseline, reviewerUsable: boolean): boolean {
+	if (!reviewerUsable || gate.state !== "unverified" || gate.unread === true) return false;
+	if (since.tree === true && gate.by === "tree") return false;
+	if (gate.cause === "results") return gate.resultRemedy === "review";
+	return gate.cause === "no-review" || gate.cause === "stale-review" || gate.cause === "unbound" || gate.cause === "no-proof";
+}
+
+/**
+ * The one decision after a turn, in the contract's order. Limits end the run; a hard blocker waits; only a review may be
+ * asked again without progress, and only up to REVIEW_ASK_MAX. A quiet turn waits instead of ending the run.
+ */
+export function decideTurn(input: {
 	gate: Gate;
-	/** Rounds finished so far, the one that just ended included. */
+	/** Rounds Storm has sent and finished so far, the one that just ended included. */
 	turns: number;
-	/** Absent for an uncapped run: only an explicit request or config limit makes `round-limit` possible. */
+	/** Absent for an uncapped run. */
 	maxRounds?: number | undefined;
-	aborted: boolean;
 	/** The run has passed its team budget. */
 	overBudget: boolean;
+	/** Active time; time spent waiting with no live work is not counted. */
 	elapsedMs: number;
-	minutes?: number;
-	/** The team's activity when Storm sent its last round message; absent before the first one. */
-	progressSince?: RoundProgress;
-	/** Rounds in a row without progress before the one that just ended, as the last continue decision counted them. */
-	stalled?: number;
-	/**
-	 * The record holds no declared result row. No result check can pass, so a passed gate must not become `verified`
-	 * (R11), and a `no-review` gate created only by worker change counters is the end of the work, not a stall.
-	 */
-	noDeclaredResults?: boolean;
+	minutes?: number | undefined;
+	/** The baseline the turn is judged from. The turn itself never moves it. */
+	since: TurnBaseline;
+	/** What the ledger and director-path edits hold now. */
+	now: { edits: number; ledger?: string; counts: { changes: number; reviews: number; requests: number } };
+	/** Every declared result row was excluded by the user. */
+	allExcluded?: boolean | undefined;
+	/** The user adjusted the run (exclude, retry) since the baseline was set. */
+	adjusted?: boolean | undefined;
+	/** The approved reviewer role is usable. */
+	reviewerUsable?: boolean | undefined;
+	/** Review rounds sent in a row without a new verdict. */
+	reviewAsks?: number | undefined;
+	/** The record holds no declared result row. */
+	noDeclaredResults?: boolean | undefined;
 	/** The parent work tree moved since the run's baseline, or an accepted change was restored. */
-	parentChanged?: boolean;
-	/** The director changed the tree itself (a path edit or a write-capable command) and no review covers it yet. */
-	directorEdit?: boolean;
-}): RoundDecision {
-	if (input.aborted) return { action: "end", reason: "interrupted" };
+	parentChanged?: boolean | undefined;
+	/** The director changed the tree itself and no review covers it yet. */
+	directorEdit?: boolean | undefined;
+}): TurnDecision {
 	const gate = input.gate;
 	if (gate.state === "none") return { action: "end", reason: gate.why === "quick-only" ? "unreviewed" : gate.why };
-	// No result row means nothing a result check could pass: it ends as what it is, never as verified.
-	if (gate.state === "passed") return { action: "end", reason: input.noDeclaredResults === true ? NO_DECLARED_END_REASON : "verified" };
+	if (gate.state === "passed") {
+		return { action: "end", reason: input.noDeclaredResults === true || input.allExcluded === true ? NO_DECLARED_END_REASON : "verified" };
+	}
 	if (input.overBudget) return { action: "end", reason: "budget" };
-	// The only unverified cause Storm's own worker change counters create: a worker changed files in its own checkout
-	// and the parent tree did not move. The run is done; it is not a stall, and no review is owed on the parent.
+	// The only unverified cause Storm's own change counters create: a worker changed files in its own checkout and the
+	// parent tree did not move. The run is done, not stalled, and no review is owed on the parent.
 	const workerChangesOnly = gate.cause === "no-review";
 	const sharedChange = input.parentChanged === true || input.directorEdit === true;
 	if (input.noDeclaredResults === true && workerChangesOnly && !sharedChange) return { action: "end", reason: NO_DECLARED_END_REASON };
-	// An explicit round or time limit reached before the remedy is reported as that limit, not as a new reason.
 	if (input.maxRounds !== undefined && input.turns >= input.maxRounds) return { action: "end", reason: "round-limit" };
 	if (input.minutes !== undefined && input.elapsedMs >= input.minutes * 60_000) return { action: "end", reason: "time-limit" };
-	// A known external blocker gets no new model round: only a user/config change can clear it. Host retry exhaustion
-	// gets a directed round to replan onto a different approved route (never the same work), then repeated identical
-	// evidence stops below. This is not a new Storm retry: the host's configured retry/fallback already failed.
-	if (gate.cause === "results" && gate.resultRemedy === "blocked") {
-		return { action: "end", reason: "no-progress" };
-	}
-	// One quiet round may be a slow repair, so it buys one directed round; a second in a row is a loop.
-	const stalled = roundProgressed(gate, input.progressSince) ? 0 : (input.stalled ?? 0) + 1;
-	if (stalled >= NO_PROGRESS_ROUNDS) {
-		// A run that declared nothing and only missed a review of worker-owned changes ends as what it is. When the
-		// parent tree moved or the director changed it, the honest end is that no review happened.
-		if (input.noDeclaredResults === true && workerChangesOnly) return { action: "end", reason: sharedChange ? "unreviewed" : NO_DECLARED_END_REASON };
-		return { action: "end", reason: "no-progress" };
-	}
-	return {
-		action: "continue",
-		gate,
-		round: input.turns + 1,
-		...(input.maxRounds === undefined ? {} : { maxRounds: input.maxRounds }),
-		stalled,
-	};
+	// A hard blocker is the user's to clear; no round may run before it.
+	if (gate.cause === "results" && gate.resultRemedy === "blocked") return { action: "wait", gate, cause: "blocked" };
+	// Only rows the user set aside are open: Storm does not restart them on its own.
+	if (gate.cause === "results" && gate.resultRemedy === "set-aside") return { action: "wait", gate, cause: "stalled" };
+	const review = reviewDue(gate, input.since, input.reviewerUsable === true);
+	const next = { action: "continue" as const, gate, round: input.turns + 1, ...(input.maxRounds === undefined ? {} : { maxRounds: input.maxRounds }) };
+	if (turnProgressed(gate, input.since, input.now, { adjusted: input.adjusted })) return review ? { ...next, review: true } : next;
+	// A review round nobody took may be asked again, but not after a wait: the user did not restart that work.
+	if (review && input.since.from !== "wait" && (input.reviewAsks ?? 0) < REVIEW_ASK_MAX) return { ...next, review: true };
+	return { action: "wait", gate, cause: "stalled" };
 }
 
 /** The cause sentence of each unverified gate; the instruction depends on the cause in `buildRoundMessage`. */
@@ -782,6 +834,11 @@ const CAUSE: Record<UnverifiedCause, string> = {
 	lanes: "The run plan still has an unfinished lane.",
 	results: "A declared required result is still open.",
 };
+
+/** The one sentence naming why an unverified gate is not proof; the review brief's `Why:` line uses it. */
+export function causeSentence(gate: Unverified): string {
+	return CAUSE[gate.cause];
+}
 
 /** The one-line reason a check entry is not proof; no command output or log text is carried. */
 const CHECK_PROBLEM: Record<CoverageEvidence, string> = {
@@ -952,12 +1009,43 @@ function answerReviewGate(gate: Unverified): boolean {
 /**
  * What a round says at the moment the director must decide, in place of a generic "think": a round that begins with a
  * result open asks for the cause to be read first (the same call meets the same check); every other round asks for the
- * evidence behind the next stop. A stalled round names what to compare. Tests import these, not their words.
+ * evidence behind the next stop. Tests import these, not their words.
  */
 export const ROUND_RESULTS_CHECK = "Read why it is open first: the same work meets the same check.";
 export const ROUND_STOP_CHECK = "Before stopping again, check each requested result against your evidence.";
-export const ROUND_STALLED =
-	"Nothing changed since the last round. Name what you expected to change and why it did not, then act on that or state the blocker; another round without progress ends the run.";
+
+/** One directive line naming the rows the user set aside after coming back from a wait. */
+function setAsideLine(ids: readonly string[] | undefined): string | undefined {
+	if (ids === undefined) return undefined;
+	const safe: string[] = [];
+	for (const id of ids.slice(0, 3)) {
+		const value = detail(id, 48);
+		if (value !== undefined) safe.push(value);
+	}
+	if (safe.length === 0) return undefined;
+	const extra = ids.length - safe.length;
+	return `Set aside until the user asks: ${safe.join(", ")}${extra > 0 ? ` (+${extra})` : ""}. Do not restart them.`;
+}
+
+/**
+ * A review round's instruction: Storm drives the reviewer task instead of the ordinary cause instruction, then carries
+ * the tree review brief it attaches to that call and, when scoped submissions wait, the existing batch instruction.
+ */
+function reviewRoundInstruction(review: { reviewer: string; brief?: string; batches?: AnswerReviewLoad }): string[] {
+	const who = detail(review.reviewer, 40) ?? review.reviewer;
+	const brief = review.brief !== undefined && review.brief !== "" ? review.brief : undefined;
+	const lines = ["Review is the next step, and Storm drives it. Do not report to the user first."];
+	const load = review.batches;
+	if (load !== undefined && load.answers > 0 && load.batches > 0) {
+		lines.push(answerBatchInstruction(load, review.reviewer));
+		if (brief !== undefined) lines.push("Storm attaches the review task below to that call; you do not need to restate it.", brief);
+		return lines;
+	}
+	lines.push(`Send one task to \`${who}\` now: task({ agent: "${who}", task: "Review the current tree for this run." })`);
+	lines.push("Storm attaches the review task below to that call; you do not need to restate it.");
+	if (brief !== undefined) lines.push(brief);
+	return lines;
+}
 
 /** The model-facing section that starts a round: why Storm sent it, what to do, and whether another round follows. */
 export function buildRoundMessage(input: {
@@ -969,19 +1057,20 @@ export function buildRoundMessage(input: {
 	gate: Unverified;
 	/** The reviewer agent's name, e.g. `storm-reviewer`. */
 	reviewer?: string | undefined;
-	/** Rounds in a row that moved nothing (`RoundDecision.stalled`); any above 0 asks for a different approach. */
-	stalled?: number;
 	/** Reviewable answers whose packets Storm hands to reviewer turns this round; absent or none adds nothing. */
 	answerReviews?: AnswerReviewLoad | undefined;
-	/**
-	 * §7.2: the current tree (a director edit) leaves every declared result reviewable, so a worker rerun buys nothing
-	 * and an approved reviewer is the next step.
-	 */
+	/** The official-results line the director already knows; it goes right after the cause line. Absent adds nothing. */
+	official?: string | undefined;
+	/** A review round: the reviewer task instruction, its tree review brief, and any scoped answer batches. */
+	review?: { reviewer: string; brief?: string; batches?: AnswerReviewLoad } | undefined;
+	/** Result ids the user set aside on returning from a wait; one directive line. Absent adds nothing. */
+	setAside?: readonly string[] | undefined;
+	/** §7.2: the current tree (a director edit) leaves every declared result reviewable, so a worker rerun buys nothing and an approved reviewer is the next step. */
 	directorReview?: true;
 	/** §7.2: result ids newly observed in the current tree outside any attempt, one bounded line each. */
 	treeObserved?: readonly string[];
 }): string {
-	const why = input.gate.unread ? "The work tree could not be read, so Storm cannot bind a verdict to it." : CAUSE[input.gate.cause];
+	const why = input.gate.unread ? "The work tree could not be read, so Storm cannot bind a verdict to it." : causeSentence(input.gate);
 	const details: string[] = [];
 	if (input.gate.cause === "coverage" && input.gate.evidence !== undefined) details.push(CHECK_PROBLEM[input.gate.evidence]);
 	for (const id of (input.treeObserved ?? []).slice(0, 3)) {
@@ -996,17 +1085,23 @@ export function buildRoundMessage(input: {
 	const lines = [
 		`<storm-run id="${input.runId}" round="${input.round}${capped ? `/${input.maxRounds}` : ""}">`,
 		`Storm checked the run when you stopped: it is not done. ${why}`,
-		...details,
 	];
-	const load = input.answerReviews;
-	const batched = load !== undefined && load.answers > 0 && load.batches > 0 ? answerBatchInstruction(load, input.reviewer) : undefined;
-	if (batched !== undefined && answerReviewGate(input.gate)) lines.push(batched);
-	else lines.push(roundInstruction(input.gate, input.reviewer), ...(batched === undefined ? [] : [batched]));
+	if (input.official !== undefined && input.official !== "") lines.push(input.official);
+	const aside = setAsideLine(input.setAside);
+	if (aside !== undefined) lines.push(aside);
+	lines.push(...details);
+	if (input.review !== undefined) {
+		lines.push(...reviewRoundInstruction(input.review));
+	} else {
+		const load = input.answerReviews;
+		const batched = load !== undefined && load.answers > 0 && load.batches > 0 ? answerBatchInstruction(load, input.reviewer) : undefined;
+		if (batched !== undefined && answerReviewGate(input.gate)) lines.push(batched);
+		else lines.push(roundInstruction(input.gate, input.reviewer), ...(batched === undefined ? [] : [batched]));
+	}
 	if (input.directorReview === true) {
 		lines.push("Every declared result is reviewable in the current tree (from the director's own edit). No implementation worker rerun is needed; have an approved reviewer verify the current tree.");
 	}
 	lines.push(input.gate.cause === "results" ? ROUND_RESULTS_CHECK : ROUND_STOP_CHECK);
-	if ((input.stalled ?? 0) > 0) lines.push(ROUND_STALLED);
 	if (capped && input.round === input.maxRounds) lines.push("This is the last round.");
 	lines.push("</storm-run>");
 	return lines.join("\n");

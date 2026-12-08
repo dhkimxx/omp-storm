@@ -7,7 +7,7 @@ import { symbolOf, visibleWidth, type UiNode } from "../src/tui/kit.ts";
 import { infoFrame, infoSymbol } from "../src/ui/info-node.ts";
 import { registerReportRenderer } from "../src/ui.ts";
 import type { CloseoutBrief, CloseoutRecordStyle, InfoLine } from "../src/types.ts";
-import { CLOSEOUT_CHOICE_HINT, CLOSEOUT_STATUS_COMMAND, closeoutDetails, closeoutDuration, readCloseoutRecord, renderCloseout } from "../src/view/closeout.ts";
+import { CLOSEOUT_STATUS_COMMAND, closeoutDetails, closeoutDuration, readCloseoutRecord, renderCloseout } from "../src/view/closeout.ts";
 import { NO_DECLARED_RESULTS } from "../src/runtime/result-facts.ts";
 import { mountMessage, type TuiView } from "./tui-host.ts";
 
@@ -128,9 +128,7 @@ const flatten = (rows: readonly string[]): string => rows.join("").replace(/[\s\
 describe("closeout text", () => {
 	test("a line brief is one factual line with no title, choices or prose", () => {
 		const { markdown, info } = renderCloseout(
-			brief({ tier: "line", endedAt: "2026-11-25T09:03:00Z", official: { ...brief().official, accepted: 1, inScope: 1 } }),
-			true,
-		);
+			brief({ tier: "line", endedAt: "2026-11-25T09:03:00Z", official: { ...brief().official, accepted: 1, inScope: 1 } }));
 		expect(markdown).toBe("- 완료 · 검증됨 · 수용 1/1 · 3분");
 		expect(markdown).not.toContain(TITLE);
 		expect(info).toEqual([
@@ -142,7 +140,7 @@ describe("closeout text", () => {
 		const rowless = brief({
 			official: { label: "완료 · 리뷰 통과(결과 집계 없음)", tone: "accent", hasResults: false, accepted: 0, inScope: 0, excluded: 0, open: NONE_OPEN },
 		});
-		const { markdown, info } = renderCloseout(rowless, false);
+		const { markdown, info } = renderCloseout(rowless);
 		expect(markdown).toContain(NO_DECLARED_RESULTS);
 		expect(markdown).not.toContain("0/0");
 		const title = info.find(line => line.emphasis === "title");
@@ -150,7 +148,7 @@ describe("closeout text", () => {
 	});
 
 	test("a card leads with request, target and duration, then the official line, warnings, account, proof and actions", () => {
-		const { markdown } = renderCloseout(F2, true);
+		const { markdown } = renderCloseout(F2);
 		const lines = markdown.split("\n");
 		expect(lines).toEqual([
 			"- 요청: 실험 10개를 돌려 가장 좋은 설정을 고르기",
@@ -162,9 +160,8 @@ describe("closeout text", () => {
 			"- 근거: exp-3 · attempt a2 · results/exp-3.json",
 			"- 직접: GPU 노드 접근 권한을 확인하세요",
 			"",
-			"1. 추천 — 이어 가기 — 수용 1건은 현재 증거로 다시 확인하고 나머지 9건을 다시 엽니다",
-			"2. 실험 exp-4만 좁게 다시 돌리기",
-			`- ${CLOSEOUT_CHOICE_HINT}`,
+			"- 추천 방향: 이어 가기 — 수용 1건은 현재 증거로 다시 확인하고 나머지 9건을 다시 엽니다",
+			"- 다른 방향: 실험 exp-4만 좁게 다시 돌리기",
 			"- 상세: /storm status",
 		]);
 		expect(markdown).not.toContain(TITLE);
@@ -172,7 +169,7 @@ describe("closeout text", () => {
 	});
 
 	test("the director's claim never precedes or replaces the official counts", () => {
-		const lines = renderCloseout(F2, true).markdown.split("\n");
+		const lines = renderCloseout(F2).markdown.split("\n");
 		const official = lines.findIndex(line => line.includes("수용 1/10"));
 		const warning = lines.findIndex(line => line.startsWith("- 주의:"));
 		const account = lines.findIndex(line => line.includes("검증 완료"));
@@ -181,8 +178,8 @@ describe("closeout text", () => {
 		expect(warning).toBeLessThan(account);
 	});
 
-	test("without registered choices there is no number, no input instruction, and user actions stay", () => {
-		const { markdown, info } = renderCloseout(F2, false);
+	test("no number, no input instruction, and user actions stay", () => {
+		const { markdown, info } = renderCloseout(F2);
 		expect(markdown).not.toMatch(/^\d+\. /m);
 		expect(markdown).not.toContain("번호");
 		expect(markdown).not.toContain("입력");
@@ -193,8 +190,8 @@ describe("closeout text", () => {
 		expect(info.every(line => line.spans.every(span => !/[[\]]/.test(span.text)))).toBe(true);
 	});
 
-	test("no action means no choice block and no opt-in sentence", () => {
-		const { markdown } = renderCloseout(brief(), true);
+	test("no action means no direction block", () => {
+		const { markdown } = renderCloseout(brief());
 		expect(markdown).not.toContain("번호");
 		expect(markdown).not.toMatch(/^\d+\. /m);
 		expect(markdown.split("\n")).toEqual(["- 요청: 결제 API 재시도 정책 정리", "- 대상: omp-storm · 소요 42분", "- 완료 · 검증됨 · 수용 2/2", "- 상세: /storm status"]);
@@ -208,14 +205,13 @@ describe("closeout text", () => {
 				userActions: ["u1", "u2", "u3"],
 				actions: [1, 2, 3, 4].map(n => ({ kind: "run" as const, label: `작업 ${n}`, task: `t${n}` })),
 			}),
-			true,
 		);
 		expect(markdown).not.toContain("\x1b");
 		expect(markdown).not.toContain("‮");
 		expect(markdown).toContain("- 요청: 요청 [31m빨강 둘째 줄");
 		expect(markdown.match(/^- 주의:/gm)).toHaveLength(3);
 		expect(markdown.match(/^- 직접:/gm)).toHaveLength(2);
-		expect(markdown.match(/^\d\. /gm)).toHaveLength(3);
+		expect(markdown.match(/^- (?:추천|다른) 방향:/gm)).toHaveLength(3);
 		expect(markdown).not.toContain("작업 4");
 		// Every visible line is annotated with exactly its own text.
 		const lines = markdown.split("\n");
@@ -228,6 +224,14 @@ describe("closeout text", () => {
 		expect(closeoutDuration("2026-11-25T09:00:00Z", "2026-11-25T10:05:00Z")).toBe("1시간 5분");
 		expect(closeoutDuration("2026-11-25T09:00:00Z", undefined)).toBeUndefined();
 		expect(closeoutDuration("nope", "2026-11-25T09:00:00Z")).toBeUndefined();
+		// A pause is not duration; a pause longer than the span is no negative time.
+		expect(closeoutDuration("2026-11-25T09:00:00Z", "2026-11-25T10:05:00Z", 35 * 60_000)).toBe("30분");
+		expect(closeoutDuration("2026-11-25T09:00:00Z", "2026-11-25T10:05:00Z", 99 * 60 * 60_000)).toBe("1분 미만");
+	});
+
+	test("the brief's active time, not the wall span, is what the card shows", () => {
+		expect(renderCloseout(brief()).markdown).toContain("소요 42분");
+		expect(renderCloseout(brief({ activeMs: 20 * 60_000 })).markdown).toContain("소요 20분");
 	});
 });
 
@@ -236,8 +240,8 @@ describe("goal totals on the card", () => {
 	const withGoal = brief({ goal: GOAL });
 
 	test("a card with a goal adds exactly one item and keeps the run's own duration; without one it is unchanged", () => {
-		const plain = renderCloseout(brief(), true).markdown.split("\n");
-		const goal = renderCloseout(withGoal, true).markdown.split("\n");
+		const plain = renderCloseout(brief()).markdown.split("\n");
+		const goal = renderCloseout(withGoal).markdown.split("\n");
 		const added = goal.filter(line => !plain.includes(line));
 		expect(goal).toHaveLength(plain.length + 1);
 		expect(added).toHaveLength(1);
@@ -249,16 +253,16 @@ describe("goal totals on the card", () => {
 
 	test("a one-line closeout never shows the goal", () => {
 		const line = brief({ tier: "line", endedAt: "2026-11-25T09:03:00Z" });
-		expect(renderCloseout({ ...line, goal: GOAL }, true)).toEqual(renderCloseout(line, true));
+		expect(renderCloseout({ ...line, goal: GOAL })).toEqual(renderCloseout(line));
 	});
 
 	test("an unreadable goal is not drawn", () => {
 		const bad = { runs: Number.NaN, usd: -1, ms: Number.POSITIVE_INFINITY, turns: 1 };
-		expect(renderCloseout(brief({ goal: bad }), true)).toEqual(renderCloseout(brief(), true));
+		expect(renderCloseout(brief({ goal: bad }))).toEqual(renderCloseout(brief()));
 	});
 
 	test("the card fits 60 columns and survives the persisted-details round trip", () => {
-		const { markdown, info } = renderCloseout({ ...F2, goal: { runs: 12, usd: 123.456, ms: 5_000 * 60_000, turns: 480 } }, true);
+		const { markdown, info } = renderCloseout({ ...F2, goal: { runs: 12, usd: 123.456, ms: 5_000 * 60_000, turns: 480 } });
 		const view = drawCloseout(markdown, info, { columns: 60 });
 		for (const row of view.screen()) expect(visibleWidth(row)).toBeLessThanOrEqual(60);
 		view.dispose();
@@ -268,7 +272,7 @@ describe("goal totals on the card", () => {
 	});
 
 	test("a card persisted before the goal item existed still draws as a closeout", () => {
-		const old = renderCloseout(brief(), true);
+		const old = renderCloseout(brief());
 		expect(readCloseoutRecord(content(old.markdown), JSON.parse(JSON.stringify(closeoutDetails(old.markdown, style(old.info)))))).toEqual({
 			title: TITLE,
 			markdown: old.markdown,
@@ -287,7 +291,7 @@ describe("closeout frame", () => {
 	}
 
 	test("the worst-case Korean card fits 60, 80 and 120 columns on every row, with the title once", () => {
-		const { markdown, info } = renderCloseout(WORST, true);
+		const { markdown, info } = renderCloseout(WORST);
 		for (const width of [60, 80, 120]) {
 			const { rows, text } = cardAt(markdown, info, width);
 			for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
@@ -297,12 +301,12 @@ describe("closeout frame", () => {
 		// Every field is bounded, so even this worst case is a finite card (about 100 rows at 60 columns), never a wall
 		// that grows with the run. Typical cards are a handful of rows.
 		expect(cardAt(markdown, info, 60).rows.length).toBeLessThanOrEqual(120);
-		const typical = renderCloseout(F2, true);
+		const typical = renderCloseout(F2);
 		expect(cardAt(typical.markdown, typical.info, 60).rows.length).toBeLessThanOrEqual(30);
 	});
 
 	test("the whole worst-case card survives the wrapping: every field's text is still there", () => {
-		const { markdown, info } = renderCloseout(WORST, true);
+		const { markdown, info } = renderCloseout(WORST);
 		const { rows } = cardAt(markdown, info, 60);
 		const flat = flatten(rows);
 		// A field is bounded to its own maximum; the longest prefix of it that every field keeps is on screen.
@@ -312,7 +316,7 @@ describe("closeout frame", () => {
 
 	test("an uncapped run's round count has no maximum and the card stays within 60 columns", () => {
 		const open = brief({ official: { ...F2.official, label: "완료 아님 · 변경 없음 · 7라운드" } });
-		const { markdown, info } = renderCloseout(open, true);
+		const { markdown, info } = renderCloseout(open);
 		const { rows, text } = cardAt(markdown, info, 60);
 		for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(60);
 		expect(text).toContain("7라운드");
@@ -320,7 +324,7 @@ describe("closeout frame", () => {
 	});
 
 	test("the frame carries Storm's mark and the title in its head, once, and no heading mark-up", () => {
-		const { markdown, info } = renderCloseout(F2, true);
+		const { markdown, info } = renderCloseout(F2);
 		const { rows } = cardAt(markdown, info, 80);
 		expect(rows[0]).toContain("🌀");
 		expect(rows[0]).toContain(TITLE);
@@ -332,7 +336,7 @@ describe("closeout frame", () => {
 	for (const name of ["dark", "light"]) {
 		test(`ASCII preset on the ${name} theme keeps the width and paints with theme tokens, not hard-coded colours`, () => {
 			const theme = loadThemeSync(name, { symbolPreset: "ascii" });
-			const { markdown, info } = renderCloseout(F2, true);
+			const { markdown, info } = renderCloseout(F2);
 			withActiveTheme(theme, () => {
 				const view = drawCloseout(markdown, info, { columns: 60, theme });
 				for (const row of view.screen()) expect(visibleWidth(row)).toBeLessThanOrEqual(60);
@@ -341,7 +345,7 @@ describe("closeout frame", () => {
 				expect(painted).toContain(theme.style("warning strong", "완료 아님 · 라운드 한도 · 3/3라운드"));
 				// A run with no tone takes the custom message's body colour; its muted label keeps its own.
 				expect(painted).toContain(theme.style("customMessageText", "실험 10개를 돌려 가장 좋은 설정을 고르기"));
-				expect(view.text()).toContain("1. 추천");
+				expect(view.text()).toContain("추천 방향:");
 				// The warning symbol is the preset's ASCII glyph, and the frame's border is the preset's too.
 				const glyph = infoSymbol(theme, "status.warning");
 				expect(glyph).toBe(symbolOf(theme, "status.warning"));
@@ -353,7 +357,7 @@ describe("closeout frame", () => {
 	}
 
 	test("a theme switch repaints the icons of the lines that are already on screen", () => {
-		const { markdown, info } = renderCloseout(F2, true);
+		const { markdown, info } = renderCloseout(F2);
 		const unicode = loadThemeSync("dark", { symbolPreset: "unicode" });
 		const ascii = loadThemeSync("dark", { symbolPreset: "ascii" });
 		withActiveTheme(unicode, () => {
@@ -367,7 +371,7 @@ describe("closeout frame", () => {
 	});
 
 	test("the nodes carry the text as semantic spans, never ANSI and never Markdown", () => {
-		const { markdown, info } = renderCloseout(F2, true);
+		const { markdown, info } = renderCloseout(F2);
 		const view = drawCloseout(markdown, info, { columns: 60, native: true });
 		const texts = nodeTexts(view.root);
 		view.dispose();
@@ -378,7 +382,7 @@ describe("closeout frame", () => {
 	});
 
 	test("a card whose details are tampered or missing draws the plain frame, never a half-styled one", () => {
-		const { markdown } = renderCloseout(F2, true);
+		const { markdown } = renderCloseout(F2);
 		const view = mountMessage(
 			reportRenderer(),
 			{ customType: "storm-report", content: content(markdown), details: { v: 1, kind: "closeout", runId: "run-1", info: [] } },
@@ -393,7 +397,7 @@ describe("closeout frame", () => {
 });
 
 describe("one fact", () => {
-	const line = () => renderCloseout(brief({ tier: "line", endedAt: "2026-11-25T09:03:00Z", official: { ...brief().official, accepted: 1, inScope: 1 } }), true);
+	const line = () => renderCloseout(brief({ tier: "line", endedAt: "2026-11-25T09:03:00Z", official: { ...brief().official, accepted: 1, inScope: 1 } }));
 
 	test("a line brief is one row led by Storm's name, with no frame and no title", () => {
 		const { markdown, info } = line();
@@ -533,7 +537,7 @@ describe("frame body", () => {
 });
 
 describe("persisted details", () => {
-	const { markdown, info } = renderCloseout(F2, true);
+	const { markdown, info } = renderCloseout(F2);
 
 	test("round trip: valid details restyle exactly the plain body", () => {
 		const details = closeoutDetails(markdown, style(info));

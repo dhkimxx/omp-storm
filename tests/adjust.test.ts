@@ -10,6 +10,7 @@ import * as path from "node:path";
 import type { AttemptReport } from "../src/runtime/attempt-report.ts";
 import { parseAdjustment, retryProblem, type AdjustRequest } from "../src/runtime/adjust.ts";
 import { resetAgents } from "../src/runtime/agents.ts";
+import { noteWorkerEnd } from "../src/runtime/controller.ts";
 import { resetLedger } from "../src/runtime/ledger.ts";
 import { noteResumePointer } from "../src/runtime/resume.ts";
 import { resultContractIdentity } from "../src/runtime/result-evidence.ts";
@@ -17,7 +18,7 @@ import { readRun, writeRun } from "../src/runtime/run.ts";
 import type { AttemptSettlement } from "../src/runtime/attempt-bridge.ts";
 import type { RunPlan, RunResult, StormConfig } from "../src/types.ts";
 import { fakeSession, until, type FakeSession } from "./fake-session.ts";
-import { runRecord, teamOf } from "./fixtures.ts";
+import { agentEntry, runRecord, teamOf } from "./fixtures.ts";
 
 const T0 = Date.parse("2026-11-20T09:00:00Z");
 const TEAM: StormConfig = teamOf({ explorer: "a/x", implementer: "a/i", quick: "a/q", reviewer: "a/r" });
@@ -194,6 +195,28 @@ describe("native exclusion and retry", () => {
 		await h.controller.finish("no-progress");
 	});
 
+	test("an adjustment made while the wait polls becomes a notice and its own progress", async () => {
+		const agents = [agentEntry({ id: "Exp", role: "explorer", state: "running" })];
+		const h = fakeSession({ root, agents, config: TEAM });
+		const runId = await h.start();
+		expect(await h.controller.setPlan(h.ctx, planFor())).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting()?.cause === "stalled");
+		// The wait's own poll is the scheduled look the hint would otherwise start ahead of.
+		expect(h.timers.pending()).toBe(1);
+		expect(await h.controller.adjust(h.ctx, { kind: "exclude", target: "UI", source: "interactive" })).toMatchObject({ ok: true });
+		expect(h.sent.some(message => message.includes("<storm-adjust"))).toBe(false);
+		// The director reads the deferred note at its next request, not at the end of the run.
+		expect((await h.controller.noticesForDirector()) ?? "").toContain("<storm-adjust");
+		// The adjustment itself is progress: the worker's end now sends the round the wait withheld.
+		agents[0]!.state = "idle";
+		noteWorkerEnd(runId);
+		h.timers.fire();
+		await until(() => h.sent.length === 2);
+		expect(h.sent[1]?.split("\n")[0]).toBe(`<storm-run id="${runId}" round="2">`);
+		await h.controller.finish("interrupted");
+	});
+
 	test("the only lane and a write lane are refused with explicit reasons", async () => {
 		const only = session();
 		await only.start();
@@ -341,6 +364,24 @@ describe("checkpoint continuation", () => {
 			ok: false,
 			reason: expect.stringContaining("제외"),
 		});
+		await h.controller.finish("interrupted");
+	});
+});
+
+describe("hidden adjustment channel", () => {
+	test("in a TUI an exclusion with no round to ride goes through the hidden adjustment channel", async () => {
+		const h = fakeSession({ root, agents: [], config: TEAM, mode: "tui" });
+		await h.start();
+		expect(await h.controller.setPlan(h.ctx, planFor())).toEqual({ ok: true });
+		await h.turn();
+		await until(() => h.controller.waiting() !== undefined);
+		expect(h.timers.pending()).toBe(0);
+		expect(await h.controller.adjust(h.ctx, { kind: "exclude", target: "UI", source: "interactive" })).toMatchObject({ ok: true });
+		const hidden = h.sentMessages.at(-1);
+		expect(hidden?.message).toMatchObject({ customType: "storm-adjust", display: false, excludeFromContext: false, attribution: "agent" });
+		expect(hidden?.options).toEqual({ deliverAs: "nextTurn", triggerTurn: true });
+		// It is not a user-authored message and the boundary carries the same words as before.
+		expect(h.sent.some(message => message.includes("<storm-adjust"))).toBe(false);
 		await h.controller.finish("interrupted");
 	});
 });

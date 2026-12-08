@@ -14,7 +14,7 @@ import { addQuotaMark, readQuotaMarks, readTrialStates, updateTrialState } from 
 import { assertSessionStoreSafe, sessionStateDir, sessionStoreDir } from "../src/session-scope.ts";
 import type { LiveDiscovery } from "../src/approval/shadow.ts";
 import { createStateCache, isApproved, liveDiscovery, loadProjectState, type ProjectEnv } from "../src/state.ts";
-import type { RunSummary, StormConfig } from "../src/types.ts";
+import type { RunRecord, RunSummary, StormConfig } from "../src/types.ts";
 import { runRecord } from "./fixtures.ts";
 import { makeProject, TEAM, type TestProject } from "./support.ts";
 
@@ -275,6 +275,78 @@ describe("session-scoped project state", () => {
 		expect(await (await loadProjectState(env)).store.clear()).toBe(1);
 
 		for (const [i, file] of files.entries()) expect(await readFile(file)).toEqual(before[i]!);
+	});
+});
+
+describe("an optional run field is dropped, never the record", () => {
+	const session = (): string => sessionStoreDir(path.join(project.tmp, "normalize-profile"), "normalize-session");
+	const base = (over: Partial<RunRecord> = {}): RunRecord =>
+		runRecord({ runId: "run-20261123-000000-norm", startedAt: "2026-11-23T00:00:00.000Z", status: "running", ...over });
+
+	test("a stopped record loses a stale wait and keeps its pause and everything else", async () => {
+		const dir = session();
+		const run = base({
+			status: "stopped",
+			waiting: { since: "2026-11-23T00:10:00.000Z", cause: "stalled", round: 2 },
+			pausedMs: 4 * 60_000,
+		});
+		await writeRun(dir, run);
+		const found = await readRun(dir, run.runId);
+		expect(found).toMatchObject({ runId: run.runId, status: "stopped", pausedMs: 4 * 60_000, task: run.task });
+		expect(found?.waiting).toBeUndefined();
+	});
+
+	test("a running record with a malformed wait is still read; only the wait is dropped", async () => {
+		const dir = session();
+		const malformed = [
+			{ since: "not a time", cause: "stalled", round: 1 },
+			{ since: "2026-11-23T00:10:00.000Z", cause: "from-the-future", round: 1 },
+			{ since: "2026-11-23T00:10:00.000Z" },
+			"waiting",
+			null,
+		];
+		for (const [index, waiting] of malformed.entries()) {
+			const run = { ...base({ runId: `run-20261123-00010${index}-bad`, costUsd: 1 }), waiting } as unknown as RunRecord;
+			await writeRun(dir, run);
+			const found = await readRun(dir, run.runId);
+			expect(found).toMatchObject({ runId: run.runId, status: "running", costUsd: 1 });
+			expect(found?.waiting).toBeUndefined();
+		}
+	});
+
+	test("a well-formed wait is kept with a usable open pause", async () => {
+		const dir = session();
+		const run = base({
+			waiting: { since: "2026-11-23T00:10:00.000Z", cause: "lease", round: 3, idleSince: "2026-11-23T00:12:00.000Z" },
+		});
+		await writeRun(dir, run);
+		expect((await readRun(dir, run.runId))?.waiting).toEqual({
+			since: "2026-11-23T00:10:00.000Z",
+			cause: "lease",
+			round: 3,
+			idleSince: "2026-11-23T00:12:00.000Z",
+		});
+	});
+
+	test("a negative or non-finite pause and a malformed config history are dropped; a usable pair stays", async () => {
+		const dir = session();
+		for (const pausedMs of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+			const run = base({ runId: `run-20261123-00020${pausedMs < 0 ? 0 : 1}-pause`, pausedMs });
+			await writeRun(dir, run);
+			expect((await readRun(dir, run.runId))?.pausedMs).toBeUndefined();
+		}
+		const bad = base({
+			runId: "run-20261123-000300-hist",
+			configHistory: [{ hash: "", until: "2026-11-23T00:05:00.000Z" }],
+		});
+		await writeRun(dir, bad);
+		expect((await readRun(dir, bad.runId))?.configHistory).toBeUndefined();
+		const good = base({
+			runId: "run-20261123-000400-hist",
+			configHistory: [{ hash: "old", until: "2026-11-23T00:05:00.000Z" }],
+		});
+		await writeRun(dir, good);
+		expect((await readRun(dir, good.runId))?.configHistory).toEqual([{ hash: "old", until: "2026-11-23T00:05:00.000Z" }]);
 	});
 });
 

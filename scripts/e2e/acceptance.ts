@@ -72,6 +72,7 @@ import {
 	startFakeLlm,
 	TEAM_PROVIDERS,
 	until,
+	endedRun,
 } from "./harness.ts";
 
 /** The label Storm offers for turning automatic delegation off; not exported by the plugin. */
@@ -272,18 +273,27 @@ async function session<T>(answer: Answer, body: (rpc: Rpc, files: StormFiles) =>
 	}
 }
 
-/** Starts a Storm run through the request router and waits for the record, index line and report. */
+/**
+ * Starts a Storm run through the request router and gives its final record: a run that ends on its own is left alone;
+ * one the lifecycle leaves waiting for the user is closed with `/storm stop`, the only way a scenario ends it.
+ */
 async function runOf(rpc: Rpc, files: StormFiles, message: string): Promise<RunRecord> {
 	const before = files.runIds();
-	await rpc.prompt(message);
-	const run = await files.finishedRun(before);
-	const reported = (): true | undefined => {
-		const lastTurn = rpc.frames.findLastIndex(frame => frame.type === "agent_end");
-		// A verified run's closeout menu does not repeat the run id; one run per session makes its final report unique.
-		return rpc.frames.slice(lastTurn + 1).some(frame => customMessage(frame) === "storm-report") ? true : undefined;
-	};
-	await until(reported, 60_000, `the report of ${run.runId}`);
-	return run;
+	await rpc.prompt(message, 120_000);
+	const opened = await until(() => files.runs().find(candidate => !before.has(candidate.runId)), 60_000, "the run to open");
+	await until(
+		() => {
+			const run = files.run(opened.runId);
+			return run !== undefined && (run.endedAt !== undefined || run.waiting !== undefined) ? run : undefined;
+		},
+		240_000,
+		`run ${opened.runId} to wait or end`,
+	);
+	if (files.run(opened.runId)?.endedAt === undefined) {
+		await Bun.sleep(2_000);
+		if (files.run(opened.runId)?.endedAt === undefined) await rpc.prompt("/storm stop", 60_000);
+	}
+	return endedRun(files, opened.runId, 120_000);
 }
 
 /** Edits the one required check and goes through Storm's explicit approval for the new config hash. */

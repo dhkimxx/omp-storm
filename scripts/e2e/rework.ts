@@ -53,8 +53,8 @@ import {
 	TRACKED_FILE,
 	TRACKED_TEXT,
 	until,
-	closeoutBody,
-	closeoutOf,
+	endedRun,
+	stormRecords,
 	pendingLanesOf,
 } from "./harness.ts";
 import { FACT_CLAIM, FACT_FILE, seedFact } from "./typed-fixture.ts";
@@ -109,13 +109,33 @@ async function session<T>(answer: Answer, body: (rpc: Rpc, files: StormFiles) =>
 
 const startRun = (sequence: Step[], rounds = 3): string =>
 	`/storm E2E-ROUTE ${JSON.stringify({ action: "run", rounds })} E2E-STEPS ${JSON.stringify(sequence)}`;
-/** The run record, the frames of the turn that started it, and where that turn began. */
-async function runOf(rpc: Rpc, files: StormFiles, message: string): Promise<{ run: RunRecord; frames: Frame[]; from: number }> {
+/**
+ * Waits for the newest run to settle, then gives its final record: a run that ends on its own is left alone; one the
+ * lifecycle leaves waiting for the user is closed with `/storm stop`, the only way a scenario ends it.
+ */
+async function settleRun(rpc: Rpc, files: StormFiles, before: ReadonlySet<string>): Promise<RunRecord> {
+	const opened = await until(() => files.runs().find(candidate => !before.has(candidate.runId)), 60_000, "the run to open");
+	await until(
+		() => {
+			const run = files.run(opened.runId);
+			return run !== undefined && (run.endedAt !== undefined || run.waiting !== undefined) ? run : undefined;
+		},
+		180_000,
+		`run ${opened.runId} to wait or end`,
+	);
+	if (files.run(opened.runId)?.endedAt === undefined) {
+		await Bun.sleep(2_000);
+		if (files.run(opened.runId)?.endedAt === undefined) await rpc.prompt("/storm stop", 60_000);
+	}
+	return endedRun(files, opened.runId, 90_000);
+}
+
+/** The run this prompt opened and the frames of that turn, once the run has settled. */
+async function runOf(rpc: Rpc, files: StormFiles, message: string): Promise<{ run: RunRecord; frames: Frame[] }> {
 	const before = files.runIds();
 	const from = rpc.frames.length;
 	await rpc.prompt(message, 90_000);
-	const run = await files.finishedRun(before);
-	return { run, frames: rpc.frames.slice(from), from };
+	return { run: await settleRun(rpc, files, before), frames: rpc.frames.slice(from) };
 }
 
 /** Waits for the durable automatic-delegation choice a slash command writes before it returns. */
@@ -140,10 +160,11 @@ function resultText(frame: Frame): string {
 		.join("\n");
 }
 
-/** The run's settled-run record (its closeout), once Storm writes it. */
-async function reportOf(rpc: Rpc, runId: string, from: number, timeoutMs = 20_000): Promise<string> {
-	const record = await until(() => closeoutOf(rpc.frames, runId, from), timeoutMs, `the end report of ${runId}`).catch(() => undefined);
-	return record?.text ?? "";
+/** The last run's report as the user reads it now: `/storm status` owns the rows and cautions a card used to carry. */
+async function reportOf(rpc: Rpc): Promise<string> {
+	const mark = rpc.frames.length;
+	await rpc.prompt("/storm status", 60_000);
+	return stormRecords(rpc.frames, mark).map(record => record.text).join("\n");
 }
 
 const children = (llm: LlmCursor): string[] => [...new Set(llm.of("child").map(entry => entry.lastUser))];
@@ -184,12 +205,11 @@ function pendingLanes(run: RunRecord, report: string): string[] {
 }
 
 /**
- * Whether a settled run reports `row` as still open: the final ledger keeps the row unaccepted, and the run's record
- * is a whole card rather than the one-line clean tier. Row ids and their reasons are ledger and `/storm status`
- * detail; the compact card carries only the official aggregate.
+ * Whether a settled run reports `row` as still open: the final ledger keeps the row unaccepted, and `/storm status`,
+ * which now owns the per-result detail the card used to carry, has a report to read.
  */
-function closeoutKeepsOpen(row: ResultRow | undefined, report: string): boolean {
-	return row !== undefined && row.state !== "accepted" && closeoutBody(report).length > 1;
+function openRowReported(row: ResultRow | undefined, report: string): boolean {
+	return row !== undefined && row.state !== "accepted" && report.trim() !== "";
 }
 
 /**
@@ -485,8 +505,8 @@ async function main(): Promise<void> {
 		];
 		try {
 			await session(cancelAll, async (rpc, files) => {
-				const { run, from } = await runOf(rpc, files, startRun(steps, 4));
-				const report = await reportOf(rpc, run.runId, from);
+				const { run } = await runOf(rpc, files, startRun(steps, 4));
+				const report = await reportOf(rpc);
 				const pending = pendingLanes(run, report);
 				const bOutput = readProject("b-output.txt");
 				const aReport = readProject("a-report.txt");
@@ -513,7 +533,7 @@ async function main(): Promise<void> {
 					aNeeds !== undefined && aNeeds.version !== bRow.contentVersion && typeof aNeeds.version === "string" && aNeeds.version !== "" &&
 					cRow?.state === "accepted" && laneIs(cRow.lane, "c-independent") && typeof cRow.contentVersion === "string" &&
 					explorerAgents.length === 1 && aSpawns.length === 1;
-				const closeoutOpen = closeoutKeepsOpen(aRow, report);
+				const closeoutOpen = openRowReported(aRow, report);
 				observationOf("T05", run, report);
 				check("T05: the plan persisted all four native lanes", run.plan?.lanes.length === 4, JSON.stringify(run.plan?.lanes.map(lane => lane.name)));
 				// The downstream review is only attempted: a valid S2 implementation may block it while A is invalid.
@@ -612,8 +632,8 @@ async function main(): Promise<void> {
 		];
 		try {
 			await session(cancelAll, async (rpc, files) => {
-				const { run, from } = await runOf(rpc, files, startRun(steps, 5));
-				const report = await reportOf(rpc, run.runId, from);
+				const { run } = await runOf(rpc, files, startRun(steps, 5));
+				const report = await reportOf(rpc);
 				const pending = pendingLanes(run, report);
 				const aReport = readProject("a-report.txt");
 				const bOutput = readProject("b-output.txt");
@@ -636,7 +656,7 @@ async function main(): Promise<void> {
 					aNeeds !== undefined && aNeeds.version === bRow.contentVersion &&
 					cRow?.state === "accepted" && laneIs(cRow.lane, "c-independent") &&
 					explorerAgents.length === 1 && aSpawns.length === 2;
-				const closeoutOpen = closeoutKeepsOpen(aRow, report);
+				const closeoutOpen = openRowReported(aRow, report);
 				observationOf("T05-retry", run, report);
 				check(
 					"T05 retry: A's first success and its retry both ran; the retry consumed B v2",
@@ -709,8 +729,8 @@ async function main(): Promise<void> {
 		];
 		try {
 			await session(cancelAll, async (rpc, files) => {
-				const { run, from } = await runOf(rpc, files, startRun(steps, 3));
-				const report = await reportOf(rpc, run.runId, from);
+				const { run } = await runOf(rpc, files, startRun(steps, 3));
+				const report = await reportOf(rpc);
 				const pending = pendingLanes(run, report);
 				const quick = agentRows(run, "quick");
 				const aSpawns = run.spawns.filter(spawn => laneIs(spawn.lane, "a-consume") && spawn.outcome !== "blocked");
@@ -800,8 +820,8 @@ async function main(): Promise<void> {
 		];
 		try {
 			await session(cancelAll, async (rpc, files) => {
-				const { run, frames, from } = await runOf(rpc, files, startRun(steps, 4));
-				const report = await reportOf(rpc, run.runId, from);
+				const { run, frames } = await runOf(rpc, files, startRun(steps, 4));
+				const report = await reportOf(rpc);
 				const pending = pendingLanes(run, report);
 				const replanFrame = frames.filter(frame => frame.type === "tool_execution_end" && frame.toolName === "storm").at(-1);
 				const replanReply = replanFrame === undefined ? "" : resultText(replanFrame);
@@ -821,7 +841,7 @@ async function main(): Promise<void> {
 				const claimSeen = children(llm).some(user => user.includes(TRACKED_CLAIM));
 				const tracked = readProject(TRACKED_FILE);
 				const rows = `b=${resultRowText(bRow)} a=${resultRowText(aRow)}`;
-				const closeoutOpen = closeoutKeepsOpen(bRow, report);
+				const closeoutOpen = openRowReported(bRow, report);
 				observationOf("T04-drop", run, report);
 				check(
 					"T04 drop: A ran once and stayed intact while B failed",
@@ -900,8 +920,8 @@ async function main(): Promise<void> {
 		];
 		try {
 			await session(cancelAll, async (rpc, files) => {
-				const { run, from } = await runOf(rpc, files, startRun(steps, 4));
-				const report = await reportOf(rpc, run.runId, from);
+				const { run } = await runOf(rpc, files, startRun(steps, 4));
+				const report = await reportOf(rpc);
 				const pending = pendingLanes(run, report);
 				const explorer = agentRows(run, "explorer");
 				const quick = agentRows(run, "quick");

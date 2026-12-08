@@ -5,19 +5,20 @@ import { agentRows, agentStatusSpans, renderAgentRows } from "../report/agents.t
 import { PREFLIGHT_HANDS_OFF, preflightItemLines, preflightSummary } from "../report/preflight-text.ts";
 import { ROLE_AGENT_PREFIX, roleTitle, STORM_VERSION, workerRange } from "../roles.ts";
 import { CHECKOUT_CLEANUP_NOTE, CHECKOUT_PLACEMENT_NOTE, CHECKOUT_SNAPSHOT_NOTE, PLANLESS_PLACEMENT_NOTE, RETAINED_SOURCE_NOTE } from "../runtime/contract-text.ts";
-import { CAPTURE_UNKNOWN_LABEL, WORKER_STOP_LABEL } from "../runtime/closeout.ts";
-import { goalTotals } from "../runtime/goal.ts";
+import { CAPTURE_UNKNOWN_LABEL, WORKER_STOP_LABEL, closeoutBrief } from "../runtime/closeout.ts";
+import { activeMs, goalTotals } from "../runtime/goal.ts";
 import { integrationLine, resultFacts, workerCountText, type ResultFacts } from "../runtime/result-facts.ts";
 import { CONTINUATION_HEAD } from "../runtime/resume.ts";
 import { reviewLine } from "../runtime/review.ts";
 import { endLabel, STATUS_LABEL } from "../runtime/rounds.ts";
 import { outOfPlanLine, unplannedLine } from "../runtime/unplanned.ts";
-import { idleAppearance, RUN_APPEARANCE, STORM_MARK } from "./appearance.ts";
+import { idleAppearance, roundChip, RUN_APPEARANCE, STORM_MARK, waitingLook, waitingOf } from "./appearance.ts";
 import { GOAL_LABEL, goalText } from "./closeout.ts";
 import { resultRowText, type ResultProgress } from "./results.ts";
 import type { CandidateProjection } from "../runtime/integration-controller-port.ts";
 import type {
 	BudgetConfig,
+	CloseoutBrief,
 	InfoLine,
 	InfoSpan,
 	InfoTone,
@@ -27,6 +28,7 @@ import type {
 	RoleConfig,
 	RunRecord,
 	RunSpendNote,
+	RunWaitingState,
 	RunPlan,
 	ShadowInfo,
 	SpawnRecord,
@@ -37,6 +39,7 @@ import type {
 	TrialConfig,
 	TrialSide,
 	TrialView,
+	WaitCause,
 } from "../types.ts";
 
 const DASH = "—";
@@ -387,6 +390,11 @@ interface StatusState {
 /** The team and consent state an idle status reports; a run's live phase takes precedence over both. */
 function statusState(view: StatusView, resume: boolean, resumeAction = true): StatusState {
 	if (view.run) {
+		// The record says the run waits; a dialog inside a turn (`waiting-user`) is not this wait.
+		const waiting = view.run.waiting === undefined
+			? undefined
+			: waitingLook(view.run, view.runPhase ?? "between-rounds", view.reviewNeeded);
+		if (waiting !== undefined) return { label: waiting.label, tone: waiting.tone };
 		const phase = view.runPhase ? RUN_APPEARANCE[view.runPhase] : undefined;
 		// Without a phase the record's status is all that is known; a phase name is never invented.
 		return phase ? { label: phase.label, tone: phase.tone } : { label: "실행 중", tone: runTone(view.run) };
@@ -536,13 +544,76 @@ function goalLine(run: RunRecord, now: number): string | undefined {
 }
 
 /** The round/agents/minutes part of the run details; spend has its own authoritative line and meter. */
-function runProgressParts(run: RunRecord, now: number): string[] {
-	const parts = [runRoundText(run)];
+function runProgressParts(run: RunRecord, now: number, runRound?: number): string[] {
+	// A round in flight says which one it is; otherwise the established counter says what the next round would be.
+	const parts = [roundChip(runRound, run.maxRounds) ?? runRoundText(run)];
 	const agents = runAgentsText(run);
 	if (agents) parts.push(agents);
 	const minutes = Math.max(0, Math.floor((now - Date.parse(run.startedAt)) / 60_000));
 	parts.push(`${minutes}분`);
 	return parts;
+}
+
+/** How long a settlement wait stays quiet: past this the status says it still waits for workers (3.4절 8번). */
+const SETTLING_VISIBLE_MS = 30_000;
+
+/** Why the run waits, as the status report's own sentence: the same cause the status line chips. */
+function waitCauseText(cause: WaitCause, counts: ResultProgress["counts"]): string {
+	if (cause === "stalled") return "진전 없음";
+	if (cause === "blocked") return counts.blocked > 0 ? `결과 ${counts.blocked}건이 막힘` : "결과가 막힘";
+	if (cause === "interrupt") return "중단됨";
+	if (cause === "send-failed") return "라운드 전송 실패";
+	if (cause === "job-fence") return "정형 작업 종료 미확인";
+	if (cause === "lease") return "다른 세션이 작업 트리 사용 중";
+	return "팀 설정이 계획과 안 맞음";
+}
+
+/** What releases the wait (4.5절's last column); a blocked result names its own condition when the record has one. */
+function waitReleaseText(wait: RunWaitingState, facts: ResultFacts): string {
+	const cause = wait.cause;
+	if (cause === "stalled") return "대화창에 말하면 이어집니다";
+	if (cause === "blocked") {
+		const row = facts.progress.rows.find(entry => !entry.excluded && entry.remedy === "blocked" && entry.unblock !== undefined);
+		return row?.unblock ?? "막힘을 풀고 대화창에 말하면 이어집니다";
+	}
+	if (cause === "interrupt") return "대화창에 말하면 이어집니다";
+	if (cause === "send-failed") return "대화창에 말하면 이어집니다. 대기 중 워커가 끝나면 라운드를 다시 보냅니다";
+	if (cause === "job-fence") return "정형 작업의 끝이 확인되면 다시 판정합니다. 확인할 수 없으면 /storm stop";
+	if (cause === "lease") return "다른 세션의 실행이 끝난 뒤 대화창에 말하면 이어집니다";
+	const reason = wait.reason === undefined || wait.reason.trim() === "" ? "" : `: ${wait.reason}`;
+	return `지금 계획이 새 팀 설정에서 성립하지 않습니다${reason} · 팀 설정을 다시 고치거나 계획을 바꾸도록 말하세요. 안 되면 /storm stop 뒤 이어가기`;
+}
+
+/**
+ * The waiting run's own lines (6.2): why, what releases it, what is set aside and how to end it, then a settlement
+ * wait past its quiet period. Advice, so the model's status reads none of it.
+ */
+function waitingLines(run: RunRecord, view: StatusView, now: number): Array<{ text: string; tone: InfoTone }> {
+	const out: Array<{ text: string; tone: InfoTone }> = [];
+	const wait = run.waiting;
+	if (wait !== undefined) {
+		const facts = resultFacts(run);
+		const counts = facts.progress.counts;
+		const since = isoText(wait.since).split(" ").at(-1) ?? isoText(wait.since);
+		const active = Math.floor(Math.max(0, activeMs(run, now)) / 60_000);
+		out.push({ text: `- 대기 원인: ${waitCauseText(wait.cause, counts)} · 대기 시작 ${since} · 활성 시간 ${active}분`, tone: "warning" });
+		// Accepted rows wait on the run's review too; the controller's count names them, the rows alone would not (4.3절 (다)).
+		const reviewNeeded = view.reviewNeeded ?? (counts.reviewable > 0 ? counts.reviewable : undefined);
+		if (wait.cause === "stalled" && reviewNeeded !== undefined) {
+			out.push({ text: `- 리뷰 필요 ${Math.max(1, Math.floor(reviewNeeded))} · 감독에게 리뷰를 시키면 이어집니다`, tone: "warning" });
+		}
+		if (view.setAside !== undefined && view.setAside > 0) {
+			out.push({ text: `- 미뤄 둔 결과 ${Math.floor(view.setAside)}건 · 다시 시키면 이어집니다`, tone: "warning" });
+		}
+		out.push({ text: `- 풀리는 조건: ${waitReleaseText(wait, facts)}`, tone: "muted" });
+		out.push({ text: "- 끝내려면: /storm stop (대화창에 말하면 이 실행에서 이어집니다)", tone: "muted" });
+	}
+	const settling = view.settling;
+	const since = settling === undefined ? Number.NaN : Date.parse(settling.since);
+	if (settling !== undefined && Number.isFinite(since) && now - since >= SETTLING_VISIBLE_MS) {
+		out.push({ text: `- 종료 판정 뒤 워커 ${Math.floor(settling.workers)}개를 기다리는 중 · 끝내려면 /storm stop`, tone: "muted" });
+	}
+	return out;
 }
 
 /**
@@ -657,18 +728,25 @@ export function renderStatus(
 			}
 		}
 		styled(runLineSpans(run), runMeter(run), "status.running");
-		const progress = runProgressParts(run, now);
-		const index = out.length;
-		out.push(`- ${progress.join(" · ")}`);
-		if (info) {
-			info.push({
-				index,
-				spans: [
-					{ text: "- " },
-					{ text: progress[0]!, tone: "accent" },
-					{ text: ` · ${progress.slice(1).join(" · ")}` },
-				],
-			});
+		// A folded wait says why it waits instead of the round counters; a wait with live workers keeps them.
+		if (!waitingOf(run, view.runPhase)) {
+			const progress = runProgressParts(run, now, view.runRound);
+			const index = out.length;
+			out.push(`- ${progress.join(" · ")}`);
+			if (info) {
+				info.push({
+					index,
+					spans: [
+						{ text: "- " },
+						{ text: progress[0]!, tone: "accent" },
+						{ text: ` · ${progress.slice(1).join(" · ")}` },
+					],
+				});
+			}
+		}
+		if (!model) for (const line of waitingLines(run, view, now)) {
+			const icon: InfoLine["icon"] = line.tone === "warning" ? "status.warning" : "status.info";
+			styled([{ text: line.text, tone: line.tone }], undefined, icon);
 		}
 		// The model already reads the goal's earlier use in its resume handoff; the status line is for the user.
 		const goal = model ? undefined : goalLine(run, now);
@@ -711,6 +789,8 @@ export function renderStatus(
 		heading("마지막 실행", undefined, "status.info");
 		const lines = model ? modelLastRunLines(run, view.lastHandoff) : lastRunLines(run, true, now);
 		if (model && view.resumableRunId !== undefined) lines.push(resumeFactLine(view.resumableRunId, view.directorMayContinue === true, view.resumableEnded));
+		// The caller's trusted candidate only: the status never offers a resume that `/storm` would refuse.
+		if (!model && view.resumableRunId === run.runId) lines.push("- 이어 가기: /storm 에서 이어 갈 수 있습니다");
 		const index = out.length;
 		out.push(...lines);
 		if (info) {
@@ -937,7 +1017,7 @@ export function renderStatusBrief(view: StatusView, now: number, info?: InfoLine
 		if (unknownCapture !== undefined) out.push(unknownCapture);
 		const integrationFact = integrationLine(outcome.integration);
 		if (integrationFact !== undefined) out.push(`- ${integrationFact}`);
-		const progress = runProgressParts(run, now);
+		const progress = runProgressParts(run, now, view.runRound);
 		const progressIndex = out.length;
 		out.push(`- ${progress.join(" · ")}`);
 		if (info) {
@@ -1091,13 +1171,15 @@ const RUN_ICON: Record<InfoTone, NonNullable<InfoLine["icon"]>> = {
 	muted: "status.info",
 };
 
-/** The run line's Markdown, as spans: run id, start time, then spend colored by threshold/overage. */
+/** The run line's Markdown, as spans: run id, then the start time or the wait it is in, then spend by threshold. */
 function runLineSpans(run: RunRecord): InfoSpan[] {
 	const tone = spendTone(run);
 	return [
 		{ text: "- " },
 		{ text: visible(run.runId), tone: "accent" },
-		{ text: ` · 시작 ${isoText(run.startedAt)} · ` },
+		...(run.waiting === undefined
+			? [{ text: ` · 시작 ${isoText(run.startedAt)} · ` }]
+			: [{ text: " · " }, { text: "지시 대기", tone: "warning" as const }, { text: " · " }]),
 		{ text: spendText(run.costUsd, run.budget, run.spend), ...(tone ? { tone } : {}) },
 	];
 }
@@ -1105,13 +1187,19 @@ function runLineSpans(run: RunRecord): InfoSpan[] {
 /** The first line of `lastRunLines`, with the result badge in its verified/unverified tone. */
 function lastRunLineSpans(run: RunRecord): InfoSpan[] {
 	const tone = spendTone(run);
+	const brief = closeoutBrief(run);
+	const label = brief.official.label === "" ? STATUS_LABEL[run.status] : visible(brief.official.label);
+	const cut = label.indexOf(" · ");
+	const status = cut < 0 ? label : label.slice(0, cut);
+	const reason = cut < 0 ? "" : label.slice(cut);
+	const spent = / · 비용 /.test(label);
 	return [
 		{ text: "- " },
 		{ text: visible(run.runId), tone: "accent" },
 		{ text: " · " },
-		{ text: STATUS_LABEL[run.status], tone: runTone(run) },
-		{ text: " · " },
-		{ text: spendText(run.costUsd, run.budget, run.spend), ...(tone ? { tone } : {}) },
+		{ text: status, tone: runTone(run) },
+		...(reason === "" ? [] : [{ text: reason, tone: "muted" as const }]),
+		...(spent ? [] : [{ text: " · " }, { text: spendText(run.costUsd, run.budget, run.spend), ...(tone ? { tone } : {}) }]),
 	];
 }
 
@@ -1144,6 +1232,24 @@ export function resumeRunLine(run: RunRecord): string {
 	return `- 이어 갈 실행: ${head} · ${end} · ${rounds} · ${isoText(run.endedAt ?? run.updatedAt ?? run.startedAt)}`;
 }
 
+/** How long the settled run worked and waited for the user; undefined when neither end is readable (7.3절). */
+function runTimeLine(run: RunRecord, brief: CloseoutBrief): string | undefined {
+	const start = Date.parse(run.startedAt);
+	const endText = run.endedAt ?? run.updatedAt;
+	const end = endText === undefined ? Number.NaN : Date.parse(endText);
+	if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
+	const active = Math.min(end - start, Math.max(0, brief.activeMs ?? activeMs(run)));
+	const waited = Math.max(0, end - start - active);
+	const minutes = Math.floor(active / 60_000);
+	return waited >= 60_000 ? `- 활성 시간 ${minutes}분 · 대기 ${Math.floor(waited / 60_000)}분` : `- 활성 시간 ${minutes}분`;
+}
+
+/** The settled run's first line: the record's official label (status, reason, rounds, cost), then spend if it is not there. */
+function lastRunHead(run: RunRecord, brief: CloseoutBrief): string {
+	const label = brief.official.label === "" ? STATUS_LABEL[run.status] : visible(brief.official.label);
+	return `- ${visible(run.runId)} · ${label}${/ · 비용 /.test(label) ? "" : ` · ${spendText(run.costUsd, run.budget, run.spend)}`}`;
+}
+
 function lastRunLines(run: RunRecord, details: boolean, now = 0): string[] {
 	const counts = new Map<SpawnRecord["outcome"], number>();
 	for (const s of run.spawns) counts.set(s.outcome, (counts.get(s.outcome) ?? 0) + 1);
@@ -1153,9 +1259,9 @@ function lastRunLines(run: RunRecord, details: boolean, now = 0): string[] {
 				.map((o) => `${OUTCOME[o]} ${counts.get(o)}`)
 				.join(", ")
 		: "없음";
-	// A run the host cut off says so: neither the user nor the director may read it as the user pressing Esc.
-	const hostEnded = run.endReason === "host-ended" ? ` (${endLabel(run.endReason)})` : "";
-	const out = [`- ${visible(run.runId)} · ${STATUS_LABEL[run.status]}${hostEnded} · ${spendText(run.costUsd, run.budget, run.spend)}`];
+	// A run's official label already names its end reason, rounds and cost; the old line named only a host cut-off.
+	const brief = closeoutBrief(run);
+	const out = [lastRunHead(run, brief)];
 	// The official result disposition leads a settled run; spawn receipts and plan shape follow it.
 	const facts = resultFacts(run);
 	const outcome = resultLine(facts, { detailed: details });
@@ -1164,6 +1270,13 @@ function lastRunLines(run: RunRecord, details: boolean, now = 0): string[] {
 	const stops = stormStopStatusLine(facts);
 	if (stops !== undefined) out.push(stops);
 	if (details) for (const row of facts.progress.rows) out.push(`- ${resultRowText(row, { includeScope: true })}`);
+	// What the one-row card used to carry and the settled status now owns: time worked, cautions and the user's step.
+	if (details) {
+		const time = runTimeLine(run, brief);
+		if (time !== undefined) out.push(time);
+		if (brief.residual.length > 0) out.push(`- 주의: ${brief.residual.join(" · ")}`);
+		if (brief.userActions.length > 0) out.push(`- 사용자가 할 일: ${brief.userActions.join(" · ")}`);
+	}
 	// Work that answered no declared result: out-of-plan work and unasked arrivals are separate facts.
 	const unplannedWork = outOfPlanLine(run);
 	if (unplannedWork !== undefined) out.push(`- ${unplannedWork}`);

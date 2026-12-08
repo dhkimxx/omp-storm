@@ -69,7 +69,7 @@ describe("the closeout card", () => {
 		const card = closeoutBrief(finished({ costUsd: 2.5, unplanned: [delivery(1)], endedAt: "2026-11-26T08:30:00.000Z" }));
 		expect(card.tier).toBe("card");
 		expect(card.official.label).toContain("$2.50");
-		expect(renderCloseout(card, false).markdown).toContain(unplannedLine({ unplanned: [delivery(1)] })!);
+		expect(renderCloseout(card).markdown).toContain(unplannedLine({ unplanned: [delivery(1)] })!);
 	});
 
 	test("it takes the place of the lowest risk, never a place beyond the three the card shows", () => {
@@ -106,7 +106,8 @@ describe("the status", () => {
 		for (const auto of [true, false]) {
 			const text = await statusText({ ...env, autoEnabled: () => auto }, { quota: false });
 			expect(text).toContain(unplannedLine(run)!);
-			expect(text).toContain("$1.2500(하한)");
+			// The official label carries the floor and its cause: cost is read where the record put it.
+			expect(text).toContain("$1.25(하한");
 		}
 		// The record on disk is the record read: the new fields survive a write and a read.
 		const back = await readRun(state.sessionDir, run.runId);

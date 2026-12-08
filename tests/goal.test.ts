@@ -94,6 +94,34 @@ describe("activeMs", () => {
 		expect(activeMs(without(parent(), "endedAt", "updatedAt"))).toBe(0);
 		expect(activeMs(parent({ endedAt: at(-MIN) }))).toBe(0);
 	});
+
+	test("pauses are not active time: a closed pause and an open wait are both subtracted, never below zero", () => {
+		expect(activeMs(parent({ pausedMs: 10 * MIN }))).toBe(20 * MIN);
+		// A pause longer than the span is no negative time.
+		expect(activeMs(parent({ pausedMs: 40 * MIN }))).toBe(0);
+		expect(activeMs(parent({ pausedMs: Number.NaN }))).toBe(30 * MIN);
+		const waiting = without(
+			parent({
+				status: "running",
+				pausedMs: 5 * MIN,
+				waiting: { since: at(5 * MIN), cause: "stalled", round: 2, idleSince: at(10 * MIN) },
+				updatedAt: at(20 * MIN),
+			}),
+			"endedAt",
+		);
+		// 20 minutes wall, 5 closed and 10 open.
+		expect(activeMs(waiting)).toBe(5 * MIN);
+		// A closed record carries no wait, whatever an old file says.
+		expect(activeMs(parent({ status: "stopped", waiting: { since: at(5 * MIN), cause: "stalled", round: 2, idleSince: at(10 * MIN) } }))).toBe(30 * MIN);
+	});
+
+	test("a given now ends the count instead of the last live write", () => {
+		const running = without(parent({ status: "running", updatedAt: at(12 * MIN), pausedMs: MIN }), "endedAt");
+		expect(activeMs(running)).toBe(11 * MIN);
+		expect(activeMs(running, T0 + 20 * MIN)).toBe(19 * MIN);
+		// An end already written still wins.
+		expect(activeMs(parent({ updatedAt: at(25 * MIN) }), T0 + 20 * MIN)).toBe(30 * MIN);
+	});
 });
 
 describe("goalTotals", () => {
@@ -111,6 +139,24 @@ describe("goalTotals", () => {
 		const ended = parent({ goal });
 		expect(goalTotals(ended, T0 + 999 * MIN)).toEqual({ runs: 3, usd: 4.5, ms: 50 * MIN, turns: 9 });
 		sane(goalTotals(parent({ costUsd: Number.NaN, turns: -1, goal: { ...goal, usd: -1 } }), Number.NaN)!);
+	});
+
+	test("carryGoal and a running goalTotals count only active time", () => {
+		const goal = { firstRunId: "run-20261120-090000-root", runs: 2, usd: 3, ms: 20 * MIN, turns: 6 };
+		expect(carryGoal(parent({ pausedMs: 10 * MIN }))).toMatchObject({ ms: 20 * MIN });
+		const waiting = without(
+			parent({
+				status: "running",
+				pausedMs: 5 * MIN,
+				waiting: { since: at(10 * MIN), cause: "stalled", round: 2, idleSince: at(10 * MIN) },
+				updatedAt: at(20 * MIN),
+				goal,
+			}),
+			"endedAt",
+			"endReason",
+		);
+		// 30 minutes to now, 5 closed and 20 open (the wait began 10 minutes in), so 5 active plus the carry.
+		expect(goalTotals(waiting, T0 + 30 * MIN)).toMatchObject({ ms: 25 * MIN });
 	});
 });
 

@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
 	buildRoundMessage,
-	decideRound,
 	END_STATUS,
 	endLabel,
 	type CoverageCheck,
@@ -472,14 +471,6 @@ describe("reviewGate planned lanes and early proof", () => {
 		});
 	});
 
-	test("the lane reason is a continuation, not an end", () => {
-		const gate = reviewGate([], TEAM, { start: CLEAN, now: CLEAN }, { checks: [], lanes: [lane("pending")] });
-		expect(decideRound({ gate, turns: 1, maxRounds: 4, aborted: false, overBudget: false, elapsedMs: 0 })).toMatchObject({
-			action: "continue",
-			round: 2,
-		});
-	});
-
 	test("quick-only stays unreviewed when its checks pass or none are configured", () => {
 		expect(reviewGate([quick], CHECKED, { start: CLEAN, now: CHANGED }, coverage())).toEqual({ state: "none", why: "quick-only" });
 		expect(reviewGate([quick], TEAM, { start: CLEAN, now: CHANGED })).toEqual({ state: "none", why: "quick-only" });
@@ -691,142 +682,6 @@ describe("maxRounds", () => {
 	});
 });
 
-describe("decideRound", () => {
-	const base = {
-		gate: unverified(),
-		turns: 1,
-		maxRounds: 4,
-		aborted: false,
-		overBudget: false,
-		elapsedMs: 0,
-	};
-
-	test("an interrupted turn ends the run before anything else", () => {
-		expect(decideRound({ ...base, gate: { state: "passed" }, aborted: true, overBudget: true })).toEqual({
-			action: "end",
-			reason: "interrupted",
-		});
-	});
-
-	test("a none gate ends with the reason it names, even past the budget", () => {
-		expect(decideRound({ ...base, gate: { state: "none", why: "no-changes" }, overBudget: true })).toEqual({ action: "end", reason: "no-changes" });
-		expect(decideRound({ ...base, gate: { state: "none", why: "quick-only" }, overBudget: true })).toEqual({ action: "end", reason: "unreviewed" });
-		expect(decideRound({ ...base, gate: { state: "none", why: "no-reviewer" }, overBudget: true })).toEqual({ action: "end", reason: "no-reviewer" });
-	});
-
-	test("a passed gate verifies, even past the budget", () => {
-		expect(decideRound({ ...base, gate: { state: "passed" }, overBudget: true })).toEqual({ action: "end", reason: "verified" });
-	});
-
-	test("an over-budget unverified run ends on the budget before its limits", () => {
-		expect(decideRound({ ...base, turns: 4, overBudget: true, minutes: 1, elapsedMs: 60_000 })).toEqual({
-			action: "end",
-			reason: "budget",
-		});
-	});
-
-	test("no rounds left ends on the round limit before the time limit", () => {
-		expect(decideRound({ ...base, turns: 4, minutes: 1, elapsedMs: 60_000 })).toEqual({
-			action: "end",
-			reason: "round-limit",
-		});
-	});
-
-	test("the user's time limit is checked between rounds", () => {
-		expect(decideRound({ ...base, minutes: 1, elapsedMs: 59_999 })).toMatchObject({ action: "continue" });
-		expect(decideRound({ ...base, minutes: 1, elapsedMs: 60_000 })).toEqual({ action: "end", reason: "time-limit" });
-	});
-
-	test("no progress needs changes, reviews and requests unchanged", () => {
-		expect(decideRound({ ...base, progressSince: { changes: 1, reviews: 0, requests: 0 }, stalled: 1 })).toEqual({
-			action: "end",
-			reason: "no-progress",
-		});
-		expect(decideRound({ ...base, progressSince: { changes: 1, reviews: 1, requests: 0 }, stalled: 1 })).toMatchObject({ action: "continue", stalled: 0 });
-		expect(decideRound({ ...base, progressSince: { changes: 2, reviews: 0, requests: 0 }, stalled: 1 })).toMatchObject({ action: "continue", stalled: 0 });
-	});
-
-	test("an agent request alone is progress, and three unchanged counts are none", () => {
-		const gate = unverified({ changes: 0, reviews: 0, requests: 2 });
-		expect(decideRound({ ...base, gate, progressSince: { changes: 0, reviews: 0, requests: 1 }, stalled: 1 })).toMatchObject({ action: "continue", stalled: 0 });
-		expect(decideRound({ ...base, gate, progressSince: { changes: 0, reviews: 0, requests: 2 }, stalled: 1 })).toEqual({
-			action: "end",
-			reason: "no-progress",
-		});
-	});
-
-	test("one round without progress continues with a stall count; two in a row end; progress in between resets", () => {
-		// Uncapped, so the only possible end in this sequence is the stall rule.
-		const open = { ...base, maxRounds: undefined };
-		const still = { changes: 1, reviews: 0, requests: 0 };
-		const first = decideRound({ ...open, turns: 2, progressSince: still });
-		expect(first).toMatchObject({ action: "continue", round: 3, stalled: 1 });
-		const stalled = first.action === "continue" ? first.stalled : 0;
-		expect(decideRound({ ...open, turns: 3, progressSince: still, stalled })).toEqual({ action: "end", reason: "no-progress" });
-		// A round that moved anything resets the count, so the next quiet round is a first one again.
-		const moved = decideRound({ ...open, turns: 3, progressSince: { changes: 0, reviews: 0, requests: 0 }, stalled });
-		expect(moved).toMatchObject({ action: "continue", stalled: 0 });
-		const reset = moved.action === "continue" ? moved.stalled : 9;
-		expect(decideRound({ ...open, turns: 4, progressSince: still, stalled: reset })).toMatchObject({ action: "continue", stalled: 1 });
-	});
-
-	test("without a stored baseline a round is progress, whatever the stall count was", () => {
-		expect(decideRound({ ...base, stalled: 1 })).toMatchObject({ action: "continue", stalled: 0 });
-	});
-
-	test("an uncapped run keeps sending rounds past four while each round shows progress", () => {
-		const uncapped = { gate: unverified(), aborted: false, overBudget: false, elapsedMs: 0 };
-		let stalled = 0;
-		for (let turns = 1; turns <= 12; turns++) {
-			const decision = decideRound({ ...uncapped, gate: unverified({ changes: turns + 1 }), turns, progressSince: { changes: turns, reviews: 0, requests: 0 }, stalled });
-			expect(decision).toMatchObject({ action: "continue", round: turns + 1, stalled: 0 });
-			expect(decision.action === "continue" && "maxRounds" in decision).toBe(false);
-			if (decision.action === "continue") stalled = decision.stalled;
-		}
-		expect(decideRound({ ...uncapped, turns: 13, gate: { state: "passed" } })).toEqual({ action: "end", reason: "verified" });
-	});
-
-	test("round-limit ends only a capped run", () => {
-		expect(decideRound({ ...base, turns: 1, maxRounds: 1 })).toEqual({ action: "end", reason: "round-limit" });
-		expect(decideRound({ ...base, turns: 2, maxRounds: 2 })).toEqual({ action: "end", reason: "round-limit" });
-		expect(decideRound({ gate: unverified(), turns: 100, aborted: false, overBudget: false, elapsedMs: 0 })).toMatchObject({ action: "continue", round: 101 });
-	});
-
-	test("a tree an outside writer moved again after a re-review is a round without progress; twice in a row ends the run", () => {
-		// Only the reviewer acted: its new verdict raised the review count, which alone must not keep the run alive.
-		const tree = unverified({ cause: "stale-review", by: "tree", changes: 0, reviews: 2, requests: 3 });
-		const sinceTree = { changes: 0, reviews: 1, requests: 2, tree: true as const };
-		const first = decideRound({ ...base, turns: 2, gate: tree, progressSince: sinceTree });
-		expect(first).toMatchObject({ action: "continue", stalled: 1 });
-		const next = unverified({ cause: "stale-review", by: "tree", changes: 0, reviews: 3, requests: 4 });
-		expect(decideRound({ ...base, turns: 3, gate: next, progressSince: { changes: 0, reviews: 2, requests: 3, tree: true }, stalled: 1 })).toEqual({
-			action: "end",
-			reason: "no-progress",
-		});
-		// The first tree move after other work is a re-review worth a round: the baseline was not tree-only.
-		expect(decideRound({ ...base, turns: 2, gate: tree, progressSince: { changes: 0, reviews: 1, requests: 2 }, stalled: 1 })).toMatchObject({
-			action: "continue",
-			stalled: 0,
-		});
-		// A re-review that found a problem is the team's evidence, not churn.
-		expect(decideRound({ ...base, turns: 2, gate: unverified({ cause: "incorrect", changes: 0, reviews: 2, requests: 3 }), progressSince: sinceTree, stalled: 1 })).toMatchObject({
-			action: "continue",
-			stalled: 0,
-		});
-	});
-
-	test("a blocked-only open requirement ends at once, with no stall needed", () => {
-		const blocked = unverified({ cause: "results", result: "r1", resultState: "unmet", resultRemedy: "blocked" });
-		expect(decideRound({ ...base, gate: blocked })).toEqual({ action: "end", reason: "no-progress" });
-		expect(decideRound({ gate: blocked, turns: 1, aborted: false, overBudget: false, elapsedMs: 0 })).toEqual({ action: "end", reason: "no-progress" });
-	});
-
-	test("otherwise the next round is the one after the turn that ended", () => {
-		const gate = unverified({ cause: "incorrect" });
-		expect(decideRound({ ...base, gate })).toEqual({ action: "continue", gate, round: 2, maxRounds: 4, stalled: 0 });
-	});
-});
-
 describe("buildRoundMessage", () => {
 	const message = (round: number, max: number, gate: Unverified = unverified(), reviewer = "storm-reviewer"): string =>
 		buildRoundMessage({ runId: "run-7", round, maxRounds: max, gate, reviewer });
@@ -872,13 +727,6 @@ describe("buildRoundMessage", () => {
 		const text = buildRoundMessage({ runId: "run-7", round: 6, gate: unverified(), reviewer: "storm-reviewer" });
 		expect(text.startsWith('<storm-run id="run-7" round="6">')).toBe(true);
 		expect(text.split("\n").length).toBe(message(3, 4).split("\n").length);
-	});
-
-	test("a round after one without progress adds the directive; a round after progress does not", () => {
-		const plain = buildRoundMessage({ runId: "run-7", round: 3, gate: unverified(), reviewer: "storm-reviewer", stalled: 0 });
-		const stalled = buildRoundMessage({ runId: "run-7", round: 3, gate: unverified(), reviewer: "storm-reviewer", stalled: 1 });
-		expect(stalled.split("\n").length).toBe(plain.split("\n").length + 1);
-		for (const line of plain.split("\n")) expect(stalled).toContain(line);
 	});
 
 	test("the last-round sentence appears only in the last round", () => {
@@ -946,18 +794,6 @@ describe("declared results", () => {
 		expect(p0).toMatchObject({ cause: "p0" });
 	});
 
-	test("an open result over a tree an outside writer keeps moving still ends by the no-progress rule", () => {
-		const old = reviewer(T0 + 2, true, { tree: "d0:f0" });
-		const gate = reviewGate([writer({ lastChangeAt: T0 }), old], TEAM, { start: CLEAN, now: CHANGED }, { checks: [check()], lanes: [], results: [result("unmet")] });
-		// The results gate keeps the tree-only mark, so a re-review's verdict count cannot pass for the team's progress.
-		expect(gate).toMatchObject({ state: "unverified", cause: "results", by: "tree" });
-		if (gate.state !== "unverified") throw new Error("expected an unverified gate");
-		const since = { changes: gate.changes, reviews: gate.reviews - 1, requests: gate.requests, result: gate.resultProgress ?? "", tree: true as const };
-		const round = { turns: 3, aborted: false, overBudget: false, elapsedMs: 0, gate, progressSince: since };
-		expect(decideRound(round)).toMatchObject({ action: "continue", stalled: 1 });
-		expect(decideRound({ ...round, stalled: 1 })).toEqual({ action: "end", reason: "no-progress" });
-	});
-
 	test("an open result outranks a waiting lane it may unblock", () => {
 		const gate = reviewGate([], TEAM, { start: CLEAN, now: CLEAN }, { lanes: [{ name: "review", state: "pending" }], results: [result("unmet")] });
 		expect(gate).toMatchObject({ state: "unverified", cause: "results", result: "r1", resultLane: "work" });
@@ -1004,11 +840,6 @@ describe("non-code output settlement", () => {
 		).toEqual({ state: "passed" });
 		// Absent lanes mean no plan coverage remains, exactly as the ordinary no-changes gate reads it.
 		expect(reviewGate([], TEAM, { start: CLEAN, now: CLEAN }, { checks: [], results: [output()] })).toEqual({ state: "passed" });
-		const gate = reviewGate([], TEAM, { start: CLEAN, now: CLEAN }, { checks: [], lanes: [], results: [output()] });
-		expect(decideRound({ gate, turns: 1, maxRounds: 4, aborted: false, overBudget: false, elapsedMs: 0 })).toEqual({
-			action: "end",
-			reason: "verified",
-		});
 	});
 
 	test("an open required result stays the results cause instead of passing", () => {
@@ -1196,10 +1027,6 @@ describe("S3 directed result feedback", () => {
 		const message = messageOf(gate);
 		expect(message).not.toContain("have `storm-reviewer`");
 		expect(message).not.toContain("fix or rerun");
-		expect(decideRound({ turns: 1, maxRounds: 4, aborted: false, overBudget: false, elapsedMs: 0, gate })).toEqual({
-			action: "end",
-			reason: "no-progress",
-		});
 	});
 
 	test("an external blocker and a host retry are rendered as no team action", () => {
@@ -1227,58 +1054,10 @@ describe("S3 directed result feedback", () => {
 		expect(message).not.toContain("attempt `");
 	});
 
-	test("a blocked requirement ends; retry exhaustion gets a directed route-repair round", () => {
-		const base = { turns: 1, maxRounds: 4, aborted: false, overBudget: false, elapsedMs: 0, stalled: 1 }; // the round before was quiet too
-		expect(decideRound({ ...base, gate: gateOf([openRow({ remedy: "blocked" })]), progressSince: { changes: 1, reviews: 1, requests: 1 } })).toEqual({
-			action: "end",
-			reason: "no-progress",
-		});
-		const retry = gateOf([openRow({ remedy: "retry", attempt: "job:A0:A0" })]);
-		expect(decideRound({ ...base, gate: retry })).toMatchObject({ action: "continue" });
-		expect(
-			decideRound({ ...base, gate: retry, progressSince: { changes: 0, reviews: 0, requests: 1, result: retry.resultProgress ?? "" } }),
-		).toEqual({ action: "end", reason: "no-progress" });
-	});
-
 	test("an unmet requirement with an attempt is work, never a review", () => {
 		const gate = gateOf([openRow({ attempt: "job:A0:A0", reason: "시도가 실패로 끝나 필수 결과를 수용하지 않았습니다." })]);
 		expect(gate.resultRemedy).toBe("work");
 		expect(messageOf(gate, "storm-reviewer")).not.toContain("judge the submitted");
-	});
-
-	test("a repeated identical result is no progress even when requests grew; changed evidence is", () => {
-		const base = { turns: 1, maxRounds: 4, aborted: false, overBudget: false, elapsedMs: 0, stalled: 1 }; // the round before was quiet too
-		const gate = gateOf([openRow({ attempt: "job:A1:A1" })]);
-		const current = "r1|unmet|work||";
-		expect(decideRound({ ...base, gate, progressSince: { changes: 0, reviews: 0, requests: 1, result: "r1|unmet|work||v2" } })).toMatchObject({ action: "continue" });
-		expect(decideRound({ ...base, gate, progressSince: { changes: 0, reviews: 0, requests: 9, result: current } })).toEqual({ action: "end", reason: "no-progress" });
-		expect(
-			decideRound({ ...base, gate: gateOf([openRow({ state: "reviewable", attempt: "job:A2:A2" })]), progressSince: { changes: 0, reviews: 0, requests: 1, result: current } }),
-		).toMatchObject({ action: "continue" });
-	});
-
-	test("a contracted result never treats request count alone as progress", () => {
-		const base = { turns: 1, maxRounds: 4, aborted: false, overBudget: false, elapsedMs: 0, stalled: 1 }; // the round before was quiet too
-		const gate = gateOf([openRow()]);
-		const witness = "r1|unmet|work||";
-		expect(decideRound({ ...base, gate, progressSince: { changes: 0, reviews: 0, requests: 0, result: witness } })).toEqual({ action: "end", reason: "no-progress" });
-		expect(decideRound({ ...base, gate, progressSince: { changes: 0, reviews: 0, requests: 4, result: witness } })).toEqual({ action: "end", reason: "no-progress" });
-		// Real activity and a changed requirement still continue.
-		expect(decideRound({ ...base, gate, progressSince: { changes: 1, reviews: 0, requests: 0, result: witness } })).toMatchObject({ action: "continue" });
-		expect(decideRound({ ...base, gate, progressSince: { changes: 0, reviews: 1, requests: 0, result: witness } })).toMatchObject({ action: "continue" });
-	});
-
-	test("a result first seen after a round without a result witness gets its action round", () => {
-		const base = { turns: 3, maxRounds: 5, aborted: false, overBudget: false, elapsedMs: 0 };
-		const gate = gateOf([openRow({ state: "unmet", evidence: "b-result@v1" })]);
-		// Round 3 ended with a plain review cause, so no requirement witness was stored; round 4 must be able to act
-		// on the producer content change that invalidated A instead of stopping on counts alone.
-		expect(decideRound({ ...base, gate, progressSince: { changes: 0, reviews: 0, requests: 2 } })).toMatchObject({ action: "continue", round: 4 });
-	});
-
-	test("a reached round limit is reported before a later blocker", () => {
-		const base = { turns: 4, maxRounds: 4, aborted: false, overBudget: false, elapsedMs: 0 };
-		expect(decideRound({ ...base, gate: gateOf([openRow({ remedy: "blocked" })]) })).toEqual({ action: "end", reason: "round-limit" });
 	});
 
 	test("a submitted row the tree cannot show is blocked, not sent to a reviewer", () => {
@@ -1289,10 +1068,6 @@ describe("S3 directed result feedback", () => {
 		expect(message).toContain("Report the blocker");
 		expect(nextRemedy(openRow({ state: "reviewable", judgeable: false }), true)).toBe("blocked");
 		expect(nextRemedy(openRow({ remedy: "review", judgeable: false }), true)).toBe("blocked");
-		expect(decideRound({ turns: 1, maxRounds: 4, aborted: false, overBudget: false, elapsedMs: 0, gate })).toEqual({
-			action: "end",
-			reason: "no-progress",
-		});
 	});
 
 	test("accepted requirements never bypass a stale final review or a check from another tree", () => {
@@ -1312,7 +1087,6 @@ describe("S3 directed result feedback", () => {
 });
 
 describe("S3 native failure categories", () => {
-	const base = { turns: 2, maxRounds: 4, aborted: false, overBudget: false, elapsedMs: 0, stalled: 1 }; // the round before was quiet too
 	const openRow = (over: Partial<CoverageResult> = {}): CoverageResult => ({ id: "r1", lane: "work", state: "unmet", ...over });
 	const gateOf = (row: CoverageResult): Unverified => {
 		const gate = reviewGate([], TEAM, undefined, { lanes: [], reviewer: true, results: [row] });
@@ -1330,10 +1104,6 @@ describe("S3 native failure categories", () => {
 		expect(message).toContain("job:T4DB0:T4DB0");
 		expect(message).not.toContain("fix or rerun");
 		expect(message).not.toContain("judge the submitted");
-		expect(decideRound({ ...base, gate })).toMatchObject({ action: "continue" });
-		expect(
-			decideRound({ ...base, gate, progressSince: { changes: 0, reviews: 0, requests: 0, result: gate.resultProgress ?? "" } }),
-		).toEqual({ action: "end", reason: "no-progress" });
 	});
 
 	test("a structured config/auth blocker carries its truthful unblock condition", () => {
@@ -1350,10 +1120,9 @@ describe("S3 native failure categories", () => {
 		const message = messageOf(gate);
 		expect(message).toContain("omp task.isolation.enabled");
 		expect(message).not.toContain("fix or rerun");
-		expect(decideRound({ ...base, gate })).toEqual({ action: "end", reason: "no-progress" });
 	});
 
-	test("a missing retained artifact is ordinary work, bounded by repeated-evidence stopping", () => {
+	test("a missing retained artifact is ordinary work, never a guessed provider blocker", () => {
 		const gate = gateOf(
 			openRow({ remedy: "work", kind: "artifact", attempt: "job:T4TRepair0:T4TRepair0", reason: "보존 산출물을 찾을 수 없습니다(patch-artifact-missing)." }),
 		);
@@ -1363,13 +1132,6 @@ describe("S3 native failure categories", () => {
 		expect(message).toContain("job:T4TRepair0:T4TRepair0");
 		expect(message).toContain("patch-artifact-missing");
 		expect(message).not.toContain("stop retrying");
-		// First appearance after a non-result round may act once.
-		expect(decideRound({ ...base, gate, progressSince: { changes: 0, reviews: 0, requests: 3 } })).toMatchObject({ action: "continue" });
-		// The same open row and witness again is a repeated failure, not unlimited retry.
-		expect(decideRound({ ...base, gate, progressSince: { changes: 0, reviews: 0, requests: 3, result: "r1|unmet|work||" } })).toEqual({
-			action: "end",
-			reason: "no-progress",
-		});
 	});
 
 	test("a cancelled attempt or an unavailable schema stays ordinary work, not a guessed provider blocker", () => {
@@ -1380,27 +1142,6 @@ describe("S3 native failure categories", () => {
 			expect(message).not.toContain("stop retrying");
 			expect(message).not.toContain("retry/fallback is exhausted");
 		}
-	});
-});
-
-describe("S3 retry route witness", () => {
-	const openRow = (over: Partial<CoverageResult> = {}): CoverageResult => ({ id: "r1", lane: "b-repair", state: "unmet", ...over });
-	const gateOf = (row: CoverageResult): Unverified => {
-		const gate = reviewGate([], TEAM, undefined, { lanes: [], reviewer: true, results: [row] });
-		if (gate.state !== "unverified") throw new Error("expected an unverified gate");
-		return gate;
-	};
-	const base = { turns: 2, maxRounds: 4, aborted: false, overBudget: false, elapsedMs: 0, stalled: 1 }; // the round before was quiet too
-
-	test("the same exhausted route cannot buy a second allowance; a genuinely different route can", () => {
-		const gate = gateOf(openRow({ remedy: "retry", attempt: "job:T4DB0:T4DB0", evidence: "retry:5774345db23d" }));
-		const same = gate.resultProgress ?? "";
-		expect(decideRound({ ...base, gate, progressSince: { changes: 0, reviews: 0, requests: 1, result: same } })).toEqual({
-			action: "end",
-			reason: "no-progress",
-		});
-		const moved = "r1|unmet|retry||retry:0123456789ab";
-		expect(decideRound({ ...base, gate, progressSince: { changes: 0, reviews: 0, requests: 1, result: moved } })).toMatchObject({ action: "continue" });
 	});
 });
 

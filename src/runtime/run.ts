@@ -9,7 +9,7 @@ import { assertSessionPathSafe, sessionStateDir } from "../session-scope.ts";
 import { docsEnabled } from "../policy/docs.ts";
 import { formatUsd, usableRole } from "../policy/spawn.ts";
 import { LANE_ROLES, ROLE_STAND_INS, roleTitle, workerRange } from "../roles.ts";
-import type { LaneKind, RoleId, RunRecord, StormConfig } from "../types.ts";
+import type { LaneKind, RoleId, RunRecord, RunWaitingState, StormConfig, WaitCause } from "../types.ts";
 import { END_STATUS } from "./rounds.ts";
 
 /** What a lane kind covers beyond its name, where the role alone does not say it. */
@@ -176,11 +176,65 @@ async function readRunJson(sessionDir: string, file: string): Promise<unknown> {
 	return undefined;
 }
 
+/** The causes a stored wait may carry; any other value is not a wait this version wrote. */
+const WAIT_CAUSES: readonly string[] = ["stalled", "blocked", "interrupt", "send-failed", "job-fence", "lease", "config"];
+
+function isTime(value: unknown): value is string {
+	return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+function normalizeWaiting(value: unknown): RunWaitingState | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
+	const v = value as Record<string, unknown>;
+	if (!isTime(v.since) || typeof v.cause !== "string" || !WAIT_CAUSES.includes(v.cause)) return undefined;
+	const round = typeof v.round === "number" && Number.isFinite(v.round) ? Math.max(0, Math.trunc(v.round)) : 0;
+	// A `config` wait names why the plan does not fit the team config; views read it, so a readable short string stays.
+	const reason = typeof v.reason === "string" && v.reason.trim() !== "" ? v.reason : undefined;
+	return {
+		since: v.since,
+		cause: v.cause as WaitCause,
+		round,
+		...(isTime(v.idleSince) ? { idleSince: v.idleSince } : {}),
+		...(reason === undefined ? {} : { reason }),
+	};
+}
+
+function normalizeConfigHistory(value: unknown): NonNullable<RunRecord["configHistory"]> | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const out: { hash: string; until: string }[] = [];
+	for (const item of value) {
+		if (typeof item !== "object" || item === null) return undefined;
+		const entry = item as Record<string, unknown>;
+		if (typeof entry.hash !== "string" || entry.hash === "" || !isTime(entry.until)) return undefined;
+		out.push({ hash: entry.hash, until: entry.until });
+	}
+	return out;
+}
+
+/**
+ * A stored record is normalized, never rejected: an optional field this version cannot use is dropped so an older or
+ * damaged record stays readable and resumable. The six required fields were already checked by `isRunRecord`.
+ */
+export function normalizeRun(run: RunRecord): RunRecord {
+	const out: RunRecord = { ...run };
+	if (out.status !== "running") delete out.waiting;
+	else {
+		const waiting = normalizeWaiting(out.waiting);
+		if (waiting === undefined) delete out.waiting;
+		else out.waiting = waiting;
+	}
+	if (typeof out.pausedMs !== "number" || !Number.isFinite(out.pausedMs) || out.pausedMs < 0) delete out.pausedMs;
+	const history = normalizeConfigHistory(out.configHistory);
+	if (history === undefined) delete out.configHistory;
+	else out.configHistory = history;
+	return out;
+}
+
 export async function readRun(sessionDir: string, runId: string): Promise<RunRecord | undefined> {
 	const file = runFile(sessionDir, runId);
 	if (!file) return undefined;
 	const value = await readRunJson(sessionDir, file);
-	return isRunRecord(value) && value.runId === runId ? value : undefined;
+	return isRunRecord(value) && value.runId === runId ? normalizeRun(value) : undefined;
 }
 
 /** Ids of the run records on disk, oldest first (run ids sort by start time). */
@@ -436,7 +490,6 @@ export function buildHandoff(input: {
 			? "- `isolated: true`: a separate checkout apart from a branch; changes land only as omp applies them. An isolated review must match the integrated tree to verify. Follow up: a new agent reads `agent://<id>`."
 			: "- Share this checkout, reviewer too. Only independent lanes set `isolationReason`; work stays outside. Follow up: `write agent://<id>`; if refused, a new agent reads `agent://<id>`.",
 		`- ${DECIDE_BEFORE_STOP}`,
-		"- Stage `storm brief` from evidence, 0-3 typed next; Storm reports after it settles.",
 	];
 	if (config.jobs?.length) {
 		rules.push(`- Approved project jobs: ${JSON.stringify(config.jobs.map(job => job.name))}. Plan kind run with job and use storm execute instead of spawning a worker.`);
@@ -451,6 +504,10 @@ export function buildHandoff(input: {
 					? `${check} Without one the run ends unverified.`
 					: `${check} Without one Storm sends you back, up to ${input.maxRounds} rounds.`,
 		);
+	}
+	// A quiet turn waits for the user; the last round is the exception, since that turn ends the run.
+	if (input.maxRounds !== 1) {
+		rules.push("- If you stop with nothing changed, the run stays open and waits for the user; say what you need from them.");
 	}
 	if (config.budget) {
 		// Spend is seen after it happens: once the observed total reaches the limit no new worker starts and no work message goes to an idle worker (a quiet
