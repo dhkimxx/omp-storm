@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import * as zod from "@oh-my-pi/omptype/zod";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema/wire";
 import { MAX_LANES, MAX_LANE_DEPENDENCIES, MAX_LANE_FILES, MAX_LANE_NAME, MAX_LANE_RESULTS, MAX_LANE_TEXT, MAX_RESULT_CRITERION, MAX_RESULT_ID } from "../src/plan/validate.ts";
@@ -318,6 +321,27 @@ describe("plan", () => {
 		const ok = await run(g, { action: "plan", plan: { lanes: [{ name: "core", kind: "code", results: [{ id: "x", kind: "change", criterion: "changed", path: "a.ts", check: "test" }] }] } });
 		expect(ok.outcome).toBe("ok");
 		expect(g.plans[0]!.lanes[0]!.results![0]!.check).toBe("test");
+	});
+
+	test("a pathless change over a directory of the target is refused at submission, before the plan applies", async () => {
+		const root = await mkdtemp(join(tmpdir(), "storm-tool-plan-"));
+		try {
+			await mkdir(join(root, "src", "plan"), { recursive: true });
+			const f = fakeHost({ runActive: true });
+			const load = f.host.loadState;
+			f.host.loadState = async () => {
+				const state = await load();
+				return { ...state, repo: { ...state.repo, root } };
+			};
+			const results = [{ id: "x", kind: "change" as const, criterion: "changed" }];
+			const r = await run(f, { action: "plan", plan: { lanes: [{ name: "core", kind: "code", files: ["src/plan"], results }] } });
+			expect(r.outcome).toBe("rejected");
+			expect(r.text).toContain("plan.lanes[0].files[0]: 디렉터리입니다('src/plan')");
+			expect(f.plans).toEqual([]);
+			expect((await run(f, { action: "plan", plan: { lanes: [{ name: "core", kind: "code", files: ["src/plan/validate.ts"], results }] } })).outcome).toBe("ok");
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
 	});
 
 	test("selective isolation persists on its lane and adds one display line only for that exception", async () => {

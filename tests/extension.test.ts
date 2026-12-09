@@ -7712,8 +7712,10 @@ describe("phase 2 through the hooks: the director's path edits", () => {
 			await approveShadows(TEAM);
 			for (const dir of ["free", "held"]) await mkdir(path.join(project.root, dir), { recursive: true });
 			await symlink("free", path.join(project.root, "link"));
-			const lane = (name: string, file: string) => ({ name, kind: "code" as const, role: "implementer", files: [file], goal: `Write ${file}`, results: changeFor(`${name}-change`) });
-			const { omp, main, gate, slow } = await slowRevoke([lane("A", "a.txt"), lane("B", "held")]);
+			// B's scope is a directory; its change names a file inside it, since a change is judged file by file.
+			const lane = (name: string, file: string, resultPath?: string) => ({ name, kind: "code" as const, role: "implementer", files: [file], goal: `Write ${file}`,
+				results: changeFor(`${name}-change`).map(result => (resultPath === undefined ? result : { ...result, path: resultPath })) });
+			const { omp, main, gate, slow } = await slowRevoke([lane("A", "a.txt"), lane("B", "held", "held/f.txt")]);
 			try {
 				const waiting = omp.emit("tool_call", edit("e-1", "link/f.txt"), main);
 				await Bun.sleep(50);

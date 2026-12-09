@@ -45,6 +45,7 @@ import {
 	type ContinuedRun,
 	type StormToolHost,
 } from "./host.ts";
+import { planTargetProblems } from "../plan/targets.ts";
 import { planPreviewLanes, renderPlanView } from "./plan-view.ts";
 
 type Zod = ExtensionAPI["zod"];
@@ -648,6 +649,9 @@ async function submitPlan(host: StormToolHost, raw: PlanRequest | undefined): Pr
 	const validatedHash = cur.state.config.status === "ok" ? cur.state.config.hash : undefined;
 	const check = validatePlan(config, raw, host.now());
 	if (check.errors.length) return rejected(`계획이 올바르지 않습니다. 고쳐서 다시 제출하세요.\n${check.errors.map((e) => `- ${e}`).join("\n")}`);
+	// A change aimed at a directory or a link can never be met: say so now, not after a worker's whole attempt.
+	const targets = await planTargetProblems(cur.state.repo.root, check.plan!);
+	if (targets.length) return rejected(`계획이 올바르지 않습니다. 고쳐서 다시 제출하세요.\n${targets.map((e) => `- ${e}`).join("\n")}`);
 	// A reused lane keeps the identity its evidence is bound to. Refuse before the bounds check or any application:
 	// a status update belongs in progress, and an actual change needs a new lane name.
 	const conflict = host.runtime.replanConflict?.(check.plan!);
