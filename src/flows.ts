@@ -1474,6 +1474,20 @@ async function lastTeamFlow(env: FlowEnv, ui: UiPort, state: ProjectState): Prom
 }
 
 /**
+ * `/storm <request>` in a session with no team: the repository's approved team is carried in, or the suggestion or
+ * setup dialog asks for one, and nothing else opens. True when the session now has an approved team.
+ */
+export async function teamlessFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
+	const state = await loadProjectState(env);
+	if (stopIfStale(env, ui)) return false;
+	if (state.config.status !== "missing") return state.config.status === "ok" && isApproved(state);
+	await lastTeamFlow(env, ui, state);
+	if (stopIfStale(env, ui)) return false;
+	const after = await loadProjectState(env);
+	return after.config.status === "ok" && isApproved(after);
+}
+
+/**
  * One approval dialog for a team approved here before (the carry record's, or the older last-team file's): when it
  * was approved, its models per role, and the scope line its config earns. Models that do not authenticate now are a
  * warning, and 「Storm 추천 팀 보기」 leaves for the recommendation.

@@ -140,6 +140,11 @@ export interface RouteHandlers {
 	/** Starts a run with the approved team; the only handler that sends anything to the session. */
 	run(spec: RunSpec): Promise<RunRequestResult>;
 	menu(): Promise<void>;
+	/**
+	 * A session with no team: carries the repository's approved team in, or asks for one (the suggestion or the setup
+	 * dialog), without opening the hub. True when the session ends up with an approved team the request can run on.
+	 */
+	teamless?(): Promise<boolean>;
 	status(): Promise<void>;
 	models(): Promise<void>;
 	agents(): Promise<void>;
@@ -200,9 +205,13 @@ export async function routeRequest(text: string, deps: RouteDeps): Promise<void>
 		return;
 	}
 	const state = await deps.loadState();
-	// Nothing can run or change without a valid team: the menu sets one up or shows what is wrong. A menu that carried
-	// the repository's team in (`/storm <request>` on a fresh session) leaves a team this request can use, so it goes
-	// on as the user asked instead of ending on the notice.
+	// Nothing can run or change without a valid team. A session with none gets one first (carried in, or asked for)
+	// and the request goes on as the user asked; no hub window opens between. An invalid team goes to the menu, which
+	// shows what is wrong.
+	if (state.config.status === "missing" && deps.handlers.teamless) {
+		if (await deps.handlers.teamless()) return routeRequest(text, deps);
+		return;
+	}
 	if (state.config.status !== "ok") {
 		await deps.handlers.menu();
 		const after = await deps.loadState();

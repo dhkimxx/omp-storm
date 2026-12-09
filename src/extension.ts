@@ -42,6 +42,7 @@ import {
 	autoDelegationFlow,
 	type FlowEnv,
 	hubFlow,
+	teamlessFlow,
 	modelsFlow,
 	resetFlow,
 	resumeFlow,
@@ -6613,6 +6614,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 						handlers: {
 							run: spec => startRun(spec),
 							menu,
+							teamless: () => teamlessFlow(env, ui),
 							status: () => statusFlow(env, ui),
 							models: () => modelsFlow(env, ui),
 							agents: () => agentsFlow(env, ui),

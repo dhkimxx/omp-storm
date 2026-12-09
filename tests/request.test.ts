@@ -181,6 +181,8 @@ function router(
 		change?: ActionReply;
 		/** Run after the menu handler: a menu that brought the repository's team into the session, for instance. */
 		menuAfter?: (host: ReturnType<typeof fakeHost>) => Promise<void>;
+		/** The teamless handler: carries a team in (or asks for one) and says whether the session has one now. */
+		teamless?: (host: ReturnType<typeof fakeHost>) => Promise<boolean>;
 	} = {},
 ) {
 	const f = fakeHost(opts.host ?? {});
@@ -205,6 +207,14 @@ function router(
 			calls.push("menu");
 			await opts.menuAfter?.(f);
 		},
+		...(opts.teamless
+			? {
+					teamless: async () => {
+						calls.push("teamless");
+						return opts.teamless!(f);
+					},
+				}
+			: {}),
 		status: note("status"),
 		models: note("models"),
 		agents: note("agents"),
@@ -384,6 +394,26 @@ describe("route: execution", () => {
 		await r.route("fix the bug");
 		expect(r.calls).toEqual(["menu", "run"]);
 		expect(r.sent).toEqual([{ task: "fix the bug" }]);
+	});
+
+	test("a session with no team gets one without the hub, and the request goes on; without one it ends quietly", async () => {
+		const carried = router({
+			reply: '{"action":"run"}',
+			host: { config: null },
+			teamless: async host => {
+				await host.host.approveAndSave(await host.host.loadState(), base, { shadowedAgents: [] });
+				return true;
+			},
+		});
+		await carried.route("fix the bug");
+		// No menu between: the carried team takes the request straight on.
+		expect(carried.calls).toEqual(["teamless", "run"]);
+		expect(carried.sent).toEqual([{ task: "fix the bug" }]);
+
+		const declined = router({ reply: '{"action":"run"}', host: { config: null }, teamless: async () => false });
+		await declined.route("fix the bug");
+		expect(declined.calls).toEqual(["teamless"]);
+		expect(declined.sent).toEqual([]);
 	});
 });
 

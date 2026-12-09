@@ -32,7 +32,7 @@ import {
 import { lastTeamPath } from "../src/approval/last-team.ts";
 import { configHash } from "../src/config/canonical.ts";
 import { configPath, writeConfig } from "../src/config/store.ts";
-import { approveAndSave, autoDelegationFlow, type FlowEnv, hubFlow, LAST_TEAM, resetFlow } from "../src/flows.ts";
+import { approveAndSave, autoDelegationFlow, type FlowEnv, hubFlow, LAST_TEAM, resetFlow, teamlessFlow } from "../src/flows.ts";
 import { type DecideHost, decideProposal } from "../src/proposals/decide.ts";
 import { APPROVE, CANCEL, renderApproval } from "../src/proposals/present.ts";
 import { isApproved, loadProjectState } from "../src/state.ts";
@@ -882,6 +882,25 @@ describe("a session without a team at /storm", () => {
 		await hubFlow(third, g.ui);
 		expect(g.notes[0]).toContain(CARRIED);
 		expect(g.selects.map(select => select.title)).toEqual(["Storm 메뉴"]);
+	});
+
+	test("`/storm <request>` in a fresh session carries the team in without opening the hub", async () => {
+		await recordTeam(TEAM, { approvedAt: new Date(Date.now() - DAY).toISOString() });
+		const next = session("carry-then-request");
+		const f = scriptedUi([]);
+		expect(await teamlessFlow(next, f.ui)).toBe(true);
+		// No dialog at all: the request that led here runs on the carried team.
+		expect(f.selects).toEqual([]);
+		expect(f.notes[0]).toContain(CARRIED);
+		expect(isApproved(await loadProjectState(next))).toBe(true);
+
+		// A suggestion only (here: not carried) asks once; cancelling leaves no team and the request ends.
+		await recordTeam(TEAM, { carry: false });
+		const other = session("suggest-then-request");
+		const g = scriptedUi([CANCEL]);
+		expect(await teamlessFlow(other, g.ui)).toBe(false);
+		expect(g.selects).toHaveLength(1);
+		expect((await loadProjectState(other)).config.status).toBe("missing");
 	});
 
 	test("a session that carried the team goes on to the hub, whose rows act on the carried team", async () => {
