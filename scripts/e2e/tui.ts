@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * OMP Storm end-to-end check in omp's interactive TUI, on a pty: what only that host has. Setup through Storm's
- * approval, role interviews, a plain request, a run Storm drives back until its changes are reviewed, a native ask
+ * approval, the role editor, a plain request, a run Storm drives back until its changes are reviewed, a native ask
  * that holds and then resumes the same run, Escape pausing the run instead of ending it, shutdown while it waits,
  * and narrow motion-off runs in dark and light. The waiting lifecycle: a clean run's judgment is the status line
  * (no record in the conversation), an incomplete run draws no card either, a number typed after one is ordinary model
@@ -60,18 +60,18 @@ import {
 } from "./harness.ts";
 import { FACT_CLAIM, FACT_FILE, FACT_LINE, seedFact } from "./typed-fixture.ts";
 
-/** Option labels Storm does not export: the one that opens the setup forms, and the one that opens a cut context. */
-const PICK_BY_ROLE = "역할별로 고르기";
-const DIRECT_MODEL = "모델·effort 수정";
-const CONTINUE_EDITING = "계속 수정";
+/** Option labels Storm does not export: the card's model editor, the advanced form, the hub's role editor row and the role list's exit. */
+const CHANGE_MODELS = "모델 바꾸기";
+const ADVANCED = "고급 설정";
+const EDIT_MODELS = "모델·effort 수정";
+const DONE = "완료";
 const FULL_VIEW = "전체 내용 보기";
 /** Key hints of Storm's report overlay, which Enter closes. */
 const OVERLAY_HINT = "PgDn";
 /** The disclosure a first team approval carries, and the setup-time question this change removed. */
 const TURNS_AUTO_ON = "승인하면 이 세션의 자동 위임이 켜집니다";
 const OLD_PROMPT = "자동 위임을 켤까요?";
-/** The head of omp's form panel (answered and total fields) and the label of its last stop. */
-const FORM_HEAD = /Ask · (\d+) of (\d+) answered/g;
+/** The label of omp's form panel's last stop. */
 const FORM_SUBMIT = "Submit";
 /** Exact user text materialized in the seed transcript before every interactive launch. */
 const SESSION_SEED = "Storm TUI fixture transcript.";
@@ -337,11 +337,44 @@ async function stepEffort(tui: Tui, level: string): Promise<void> {
 	await tui.press(KEY.right, painted => pickerLevel(painted) === level, `the picker to show effort ${level}`, 10_000);
 }
 
-/** Native rich menus can put the row description next to the label or below the focused row. */
-async function pickMenuRow(tui: Tui, from: number, title: string, label: string): Promise<number> {
-	let current = await tui.seen(from, text => text.includes(title) ? focused(text) : undefined, `the ${title} menu`, 15_000);
-	for (let move = 0; !current.startsWith(label); move++) {
-		if (move === 20) throw new Error(`${title} did not offer ${label}`);
+/**
+ * The rich menu the host draws now: a label with its description beside it, in its own box. The pty driver cannot read
+ * it as a selector (its hint row is not the selector's), so the screen is read for its title and rows.
+ */
+function richMenu(tui: Tui): { title: string; rows: string[] } | undefined {
+	const viewport = tui.screen().viewport;
+	// The current dialog owns the lowest hint row; a composer under it has none.
+	const hint = viewport.findLastIndex(row => /Enter 선택|⏎ select/u.test(row));
+	if (hint < 0) return undefined;
+	const top = viewport.slice(0, hint).findLastIndex(row => row.startsWith("╭─"));
+	if (top < 0) return undefined;
+	const title = (/^╭─\s*(.*?)\s*─+╮?\s*$/u.exec(viewport[top]!)?.[1] ?? "").trim();
+	const rows = viewport
+		.slice(top + 1, hint)
+		.map(row => row.replace(/[│█]/gu, " ").replace(/\s+/gu, " ").trim())
+		.filter(row => row.length > 0 && !/^[↑↓]/u.test(row))
+		.map(row => (row.startsWith("❯ ") ? row.slice(2) : row));
+	return { title, rows };
+}
+
+/** Waits for the rich menu titled `title`, painted after `from`, and returns its rows (a label with its description). */
+async function richMenuRows(tui: Tui, from: number, title: string): Promise<string[]> {
+	return tui.seen(
+		from,
+		text => {
+			const menu = richMenu(tui);
+			return menu !== undefined && menu.title === title && text.includes(title) ? menu.rows : undefined;
+		},
+		`the ${title} menu`,
+		15_000,
+	);
+}
+
+/** Moves a rich menu's focus down to the row `match` accepts, one repaint per key, then selects it. */
+async function pickMenu(tui: Tui, from: number, title: string, match: (row: string) => boolean, what: string): Promise<number> {
+	let current = await tui.seen(from, text => (text.includes(title) ? focused(text) : undefined), `the ${title} menu`, 15_000);
+	for (let move = 0; !match(current); move++) {
+		if (move === 20) throw new Error(`${title} did not offer ${what}: ${current}`);
 		const previous = current;
 		const mark = await tui.press(KEY.down, text => {
 			const next = focused(text);
@@ -352,9 +385,8 @@ async function pickMenuRow(tui: Tui, from: number, title: string, label: string)
 	return tui.send(KEY.enter);
 }
 
-async function openExplorerPrimary(tui: Tui, from: number): Promise<number> {
-	return pickMenuRow(tui, from, "바꿀 모델 슬롯을 고르세요", "탐색 · 주 모델");
-}
+/** The effort an effort-list row names, or undefined for 「모델 기본값」(an entry with no effort). */
+const effortLabel = (row: string): string | undefined => /^(minimal|low|medium|high|xhigh|max)\b/.exec(row)?.[1];
 
 /** A key typed into the focused field of a form, and the repaint that shows omp took it. */
 interface Edit {
@@ -363,15 +395,11 @@ interface Edit {
 	effect(text: string): boolean;
 }
 
-/** `[answered, total]` of every form head in `text`. */
-const heads = (text: string): Array<[number, number]> => [...text.matchAll(FORM_HEAD)].map(head => [Number(head[1]), Number(head[2])]);
-
-/** Uses omp's native type-ahead while the field is focused. */
-const option = (key: string, label: string): Edit => ({ key, what: `select ${label}`, effect: text => text.includes(`‹ ${label} ›`) });
-/** Empties a text or number field (the cursor starts at its front): the head then counts one answer less. */
-const CLEAR: Edit = { key: KEY.killLine, what: "become empty", effect: text => heads(text).some(([answered, total]) => answered === total - 1) };
-/** Types `value` into an empty field: its row then shows exactly that. */
-const type = (value: string): Edit => ({ key: value, what: `show ${value}`, effect: text => text.split("\n").some(row => row.replace(/[│█\s]/g, "") === value) });
+/**
+ * Replaces a prefilled number: Ctrl-A, then Ctrl-K, empty the line wherever the cursor is, and the new value is typed.
+ * The three keys go in one write; the field's row shows exactly the new value in the repaint.
+ */
+const RETYPE = (value: string): Edit => ({ key: `\x01\x0b${value}`, what: `show ${value}`, effect: text => text.split("\n").some(row => row.replace(/[│█\s]/g, "") === value) });
 
 /**
  * Fills the form that draws `heading` after `from`. Adjacent pages can have the same field count. One Tab per
@@ -520,7 +548,7 @@ async function narrowMotionOff(background: "dark" | "light", columns = LANE_MIN_
 		);
 		if (background === "dark" && columns === LANE_MIN_COLUMNS && rows === 30 && terminal === "local") {
 			const hub = await tui.submit("/storm");
-			const full = await pickMenuRow(tui, hub, "Storm 메뉴", "전체 현황");
+			const full = await pickMenu(tui, hub, "Storm 메뉴", row => row.startsWith("전체 현황"), "전체 현황");
 			check("the narrow hub reaches the dashboard without a second link above the menu", !tui.text(hub).includes("전체 현황은 /storm status"));
 			await tui.shows(OVERLAY_HINT, full);
 			const storage = await tui.press("4", text => text.includes("Storm 세션 데이터") || text.includes("저장 공간"), "the storage tab to show its actual inventory");
@@ -681,19 +709,41 @@ async function main(): Promise<void> {
 			await session(async (tui, files) => {
 				const typed = await tui.submit("/storm");
 				const offered = await tui.selector(typed);
-				check("the first team offers direct model editing before anything is saved", offered.includes(PICK_BY_ROLE) && offered.includes(DIRECT_MODEL) && !existsSync(files.configFile), JSON.stringify(offered));
+				check(
+					"the first team offers its model editor and advanced settings before anything is saved",
+					offered.includes(CHANGE_MODELS) && offered.includes(ADVANCED) && !offered.includes("역할별로 고르기") && !offered.includes(EDIT_MODELS) && !existsSync(files.configFile),
+					JSON.stringify(offered),
+				);
 				if (offered.includes(FULL_VIEW)) check("a clipped proposal withholds approval", !offered.includes(APPROVE));
-				const slots = await tui.pick(offered, DIRECT_MODEL);
-				const opened = await openExplorerPrimary(tui, slots);
-				await tui.shows("Storm 모델 선택", opened, 15_000);
-				const review = tui.send(KEY.enter);
-				await tui.selector(review);
-				check("picking a slot in setup still requires approval", !existsSync(files.configFile));
+				// 모델 바꾸기 opens the role list; the role's menu lists Storm's models, and each model its own effort.
+				let mark = await answer(tui, typed, CHANGE_MODELS);
+				mark = await pickMenu(tui, mark, "바꿀 역할을 고르세요", row => row.startsWith("탐색"), "탐색");
+				mark = await pickMenu(tui, mark, "탐색", row => row.startsWith(CHANGE_MODELS), CHANGE_MODELS);
+				const models = await richMenuRows(tui, mark, "탐색 · 모델을 고르세요");
+				check("the first role lists Storm's recommendation first and omp's picker last", models[0]?.startsWith("★") === true && models.at(-1)?.startsWith("OMP에서") === true, JSON.stringify(models));
+				const edit = models[1];
+				if (edit === undefined) throw new Error(`the recommendation lists no second candidate: ${models.join(", ")}`);
+				const chosen = /[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/.exec(edit)?.[0];
+				if (chosen === undefined) throw new Error(`the model row names no selector: ${edit}`);
+				mark = await pickMenu(tui, mark, "탐색 · 모델을 고르세요", row => row === edit, edit);
+				const efforts = await richMenuRows(tui, mark, `${chosen} · effort를 고르세요`);
+				const alternative = efforts.find(row => effortLabel(row) !== undefined && effortLabel(row) !== effortLabel(efforts[0] ?? "")) ?? efforts[0];
+				if (alternative === undefined) throw new Error(`the chosen model offers no effort: ${JSON.stringify(efforts)}`);
+				mark = await pickMenu(tui, mark, `${chosen} · effort를 고르세요`, row => row === alternative, alternative);
+				mark = await pickMenu(tui, mark, "바꿀 역할을 고르세요", row => row.startsWith(DONE), DONE);
+				await tui.selector(mark);
+				check("editing the recommendation in setup still requires approval", !existsSync(files.configFile));
 				// `answer` opens the full view when the panel is cut, so the disclosure is on screen either way.
-				const approved = await answer(tui, review, APPROVE);
-				check("the edited proposal still discloses that approval turns automatic delegation on", tui.text(review).includes(TURNS_AUTO_ON), tui.text(review).slice(-400));
+				const approved = await answer(tui, mark, APPROVE);
+				check("the edited proposal still discloses that approval turns automatic delegation on", tui.text(mark).includes(TURNS_AUTO_ON), tui.text(mark).slice(-400));
 				// Storm writes the approval and the config, then the personal choice the approval now implies.
 				await suite.eventually("approve saves the config and one approval", () => existsSync(files.configFile) && files.approvals().length === 1, () => `approvals=${files.approvals().length}`);
+				check(
+					"the approved team keeps the chosen model and its effort",
+					parseModelEntry(files.config().roles.explorer?.models[0] ?? "").selector === chosen &&
+						parseModelEntry(files.config().roles.explorer?.models[0] ?? "").effort === effortLabel(alternative),
+					`${files.config().roles.explorer?.models[0]} expected=${chosen}:${effortLabel(alternative)}`,
+				);
 				if (files.storeDir() === undefined) throw new Error("the approval store is missing");
 				const deadline = Date.now() + 15_000;
 				while (Date.now() < deadline && (await readAutoDelegationChoice(files.sessionDir)) !== "on") await Bun.sleep(50);
@@ -733,30 +783,25 @@ async function main(): Promise<void> {
 			const approvals = files.approvals().length;
 			const llm = new LlmCursor(env);
 			await session(async (tui, files) => {
-				let mark = await answer(tui, await tui.submit("/storm setup"), PICK_BY_ROLE);
-				const browse = option("O", "OMP에서 다른 모델 선택");
-				for (const { id, agent } of ROLES) {
-					const explorer = id === "explorer";
-					mark = await submitForm(tui, mark, agent, 4, explorer ? { 0: [browse], 3: [CLEAR, type("3")] } : {});
-					const models = before.roles[id]?.models.slice(0, 2).map(parseModelEntry) ?? [];
-					if (explorer) {
-						await tui.shows("Storm 모델 선택", mark);
-						mark = await submitForm(tui, tui.send("\x1b"), agent, 4);
-						await tui.shows("Storm 모델 선택", mark);
-						await tui.press(OUTSIDE, text => text.includes(OUTSIDE) && pickerLevel(text) === "auto", "the native picker to find the outside model at its default");
-						await stepEffort(tui, "off");
-						await tui.press(KEY.enter, text => text.includes("Off는 Storm effort가 아닙니다"), "Off to be refused without leaving the native picker");
-						await stepEffort(tui, "low");
-						mark = tui.send(KEY.enter);
-					}
-					for (const [index, model] of models.entries()) {
-						if ((explorer && index === 0) || model.effort === undefined) continue;
-						mark = await submitForm(tui, mark, model.selector, 1);
-					}
-				}
-				const settings = await submitForm(tui, mark, "예산", 6);
+				let mark = await answer(tui, await tui.submit("/storm setup"), CHANGE_MODELS);
+				mark = await pickMenu(tui, mark, "바꿀 역할을 고르세요", row => row.startsWith("탐색"), "탐색");
+				mark = await pickMenu(tui, mark, "탐색", row => row.startsWith(CHANGE_MODELS), CHANGE_MODELS);
+				mark = await pickMenu(tui, mark, "탐색 · 모델을 고르세요", row => row.startsWith("OMP에서"), "OMP에서 다른 모델 선택");
+				await tui.shows("Storm 모델 선택", mark);
+				await tui.press(OUTSIDE, text => text.includes(OUTSIDE) && pickerLevel(text) === "auto", "the native picker to find the outside model at its default");
+				await stepEffort(tui, "off");
+				await tui.press(KEY.enter, text => text.includes("Off는 Storm effort가 아닙니다"), "Off to be refused without leaving the native picker");
+				await stepEffort(tui, "low");
+				// omp's pick brought the effort with the model, so the role list comes back and no effort list follows.
+				const picked = tui.send(KEY.enter);
+				await tui.shows("바꿀 역할을 고르세요", picked);
+				check("the native pick's effort asks nothing more", !tui.text(picked).includes("effort를 고르세요"), tui.text(picked).slice(-400));
+				mark = await pickMenu(tui, picked, "바꿀 역할을 고르세요", row => row.startsWith(DONE), DONE);
+				// Worker ranges moved to 고급 설정: one form for every role, then the run settings.
+				mark = await answer(tui, mark, ADVANCED);
+				const settings = await submitForm(tui, mark, "탐색 워커 최대", 2 * ROLES.length + 6, { 1: [RETYPE("3")] });
 				await tui.selector(settings);
-				check("role and effort pages don't save without approval", files.approvals().length === approvals && JSON.stringify(files.config()) === JSON.stringify(before));
+				check("role and advanced pages don't save without approval", files.approvals().length === approvals && JSON.stringify(files.config()) === JSON.stringify(before));
 				await answer(tui, settings, APPROVE);
 				await suite.eventually("the selected model, its effort and worker limit are saved", () => {
 					const role = files.config().roles.explorer;
@@ -786,32 +831,46 @@ async function main(): Promise<void> {
 			const llm = new LlmCursor(env);
 			// Changing the team lives in the hub's 설정 panel.
 			const hub = await tui.submit("/storm");
-			const settings = await pickMenuRow(tui, hub, "Storm 메뉴", "설정");
-			const chooseDirect = await pickMenuRow(tui, settings, "Storm 설정", DIRECT_MODEL);
-			const openSlot = async (from: number, level: string): Promise<void> => {
-				const opened = await openExplorerPrimary(tui, from);
-				const slot = tui.text(from).split("\n").find(line => line.includes("탐색 · 주 모델") && line.includes(OUTSIDE));
-				check("the model slot row carries its model and effective draft effort without a second list", slot !== undefined && slot.includes(level) && !tui.text(from).includes("지금 슬롯"), slot ?? tui.text(from).slice(-400));
-				await tui.seen(
-					opened,
-					text => (text.includes("Storm 모델 선택") && text.includes(OUTSIDE) && pickerLevel(text) === level ? true : undefined),
-					`the same model to be initially selected at ${level}`,
-					15_000,
+			const settings = await pickMenu(tui, hub, "Storm 메뉴", row => row.startsWith("설정"), "설정");
+			const roles = await pickMenu(tui, settings, "Storm 설정", row => row.startsWith(EDIT_MODELS), EDIT_MODELS);
+			const roleRows = await richMenuRows(tui, roles, "바꿀 역할을 고르세요");
+			check(
+				"the role list carries the role's model and effective effort without a second list",
+				roleRows.some(row => row.startsWith("탐색") && row.includes(OUTSIDE) && row.includes("low")),
+				JSON.stringify(roleRows),
+			);
+			// One role's model list, then its effort list: no interview and no slot list.
+			const pickRole = async (from: number): Promise<number> => {
+				const role = await pickMenu(tui, from, "바꿀 역할을 고르세요", row => row.startsWith("탐색"), "탐색");
+				const menu = await richMenuRows(tui, role, "탐색");
+				check(
+					"the role menu names the model and its effective draft effort",
+					menu.some(row => row.startsWith(CHANGE_MODELS) && row.includes(OUTSIDE) && row.includes("low")),
+					JSON.stringify(menu),
 				);
+				return pickMenu(tui, role, "탐색", row => row.startsWith(CHANGE_MODELS), CHANGE_MODELS);
 			};
-			await openSlot(chooseDirect, "low");
-			await stepEffort(tui, "high");
-			const cancelled = tui.send("\x1b");
-			await openSlot(cancelled, "low");
-			check("Escape returns to slot selection without writing the pending effort", files.configBytes() === bytes && files.approvals().length === approvals);
-			await stepEffort(tui, "high");
-			const firstDiff = tui.send(KEY.enter);
-			const continued = await answer(tui, firstDiff, CONTINUE_EDITING);
-			const diff = tui.text(firstDiff);
+			const openEfforts = async (from: number): Promise<{ mark: number; rows: string[] }> => {
+				const mark = await pickMenu(tui, from, "탐색 · 모델을 고르세요", row => row.includes(OUTSIDE), "the model the role runs on");
+				return { mark, rows: await richMenuRows(tui, mark, `fake/${OUTSIDE} · effort를 고르세요`) };
+			};
+			const first = await openEfforts(await pickRole(roles));
+			check(
+				"the effort list opens on the model's own levels with the current effort first",
+				effortLabel(first.rows[0] ?? "") === "low" && first.rows.some(row => effortLabel(row) === "high") && first.rows.at(-1)?.startsWith("모델 기본값") === true,
+				JSON.stringify(first.rows),
+			);
+			const escaped = tui.send("\x1b");
+			await richMenuRows(tui, escaped, "바꿀 역할을 고르세요");
+			check("Escape returns to role selection without writing the pending effort", files.configBytes() === bytes && files.approvals().length === approvals);
+			const second = await openEfforts(await pickRole(escaped));
+			const edited = await pickMenu(tui, second.mark, `fake/${OUTSIDE} · effort를 고르세요`, row => effortLabel(row) === "high", "high effort");
+			const reviewMark = await pickMenu(tui, edited, "바꿀 역할을 고르세요", row => row.startsWith(DONE), DONE);
+			await tui.selector(reviewMark);
+			const diff = tui.text(reviewMark);
 			check("the approval shows the old and new effort even though the model name did not change", diff.includes(`${OUTSIDE}:low`) && diff.includes(`${OUTSIDE}:high`));
-			await openSlot(continued, "high");
-			check("the in-memory draft keeps high while the approved file still has low", files.configBytes() === bytes);
-			await answer(tui, tui.send(KEY.enter), APPROVE);
+			check("the in-memory draft keeps high while the approved file still has low", files.configBytes() === bytes && files.approvals().length === approvals);
+			await answer(tui, reviewMark, APPROVE);
 			await suite.eventually(
 				"the one-slot effort is saved only after approval",
 				() => files.config().roles.explorer?.models[0] === `fake/${OUTSIDE}:high` && files.approvals().length === approvals + 1,
@@ -822,7 +881,7 @@ async function main(): Promise<void> {
 			check("partial editing makes no model call", mains(llm.all()).length === 0);
 			await tui.submit("Hello. No repository task.");
 			const main = await until(() => mains(llm.all())[0], 15_000, "the next main provider request");
-			check("the native picker never changed the main OMP model or effort", main.model === OUTSIDE && main.effort === "low", JSON.stringify(main));
+			check("the role editor never changed the main OMP model or effort", main.model === OUTSIDE && main.effort === "low", JSON.stringify(main));
 		}, `fake/${OUTSIDE}`, ["--thinking", "low"]);
 	}, 180_000);
 
@@ -1037,7 +1096,7 @@ async function main(): Promise<void> {
 			const menu = await tui.submit("/storm");
 			const first = await tui.seen(menu, text => (text.includes("Storm 메뉴") ? focused(text) : undefined), "the hub menu", 15_000);
 			check("the hub offers the stopped run's resume first", hubLabel(first, MENU_RESUME), first);
-			await pickMenuRow(tui, menu, "Storm 메뉴", MENU_RESUME);
+			await pickMenu(tui, menu, "Storm 메뉴", row => row.startsWith(MENU_RESUME), MENU_RESUME);
 			const openedAgain = await until(() => files.runs().find(run => !closedIds.has(run.runId)), 90_000, "the resumed run to open");
 			const resumed = await waitingRun(files, openedAgain.runId, undefined, 90_000);
 			check(

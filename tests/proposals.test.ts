@@ -350,12 +350,13 @@ describe("builders", () => {
 		expect(quota.config.roles.explorer!.models).toEqual(["a/x:max", "b/z:medium"]);
 	});
 
-	test("priority re-picks each role from its recommendation: chosen candidate, then the fallback, at their own efforts", () => {
+	test("priority re-picks each role's primary from its recommendation; a fallback the role had stays at the effort it ran with", () => {
 		const built = buildPriority({ ...base, trials: [] }, "cost", [...recs("2").slice(0, 2), rec("reviewer", [])]);
 		if ("error" in built) throw new Error(built.error);
 		expect(built.config.priority).toBe("cost");
-		expect(built.config.roles.explorer).toEqual({ agent: "storm-explorer", models: ["a/x2:low", "b/z2:medium"] });
-		expect(built.config.roles.implementer!.models).toEqual(["a/i2", "c/j2:medium"]);
+		// The legacy role-level effort was the bare fallback's: it is spelled on the entry now that the role has none.
+		expect(built.config.roles.explorer).toEqual({ agent: "storm-explorer", models: ["a/x2:low", "b/z:low"] });
+		expect(built.config.roles.implementer!.models).toEqual(["a/i2"]);
 		// No candidate: the role keeps its models and its effort.
 		expect(built.config.roles.reviewer).toEqual(base.roles.reviewer!);
 	});

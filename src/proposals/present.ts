@@ -3,7 +3,7 @@
  * Only the exact label "승인" approves; a host that cannot answer (print mode, --no-ui, form-less ACP) gets a cancel.
  */
 import { STORM_MARK } from "../view/appearance.ts";
-import { renderConfigDiff, shadowLines, visible } from "../view/render.ts";
+import { renderConfigDiff, renderTeamSummary, shadowLines, visible } from "../view/render.ts";
 import type { InfoLine, InfoSpan, Proposal, ShadowInfo, StormConfig, UiPort } from "../types.ts";
 
 export const APPROVE = "승인";
@@ -22,6 +22,11 @@ export interface ApprovalView {
 	notesInfo?: readonly InfoLine[];
 	/** The start check for this config (`preflightApprovalText`): after the warnings, before the team. */
 	preflight?: string;
+	/**
+	 * A new team (no `current`) as its summary: every model and effort, each setting that differs from the default and
+	 * one line with every default value, without the notes. Nothing the hash covers is left out of it.
+	 */
+	compact?: boolean;
 }
 
 /**
@@ -81,18 +86,22 @@ export function renderApproval(
 	}
 	// The mark is the heading of what is being approved, so it follows every disclosure and warning above and adds
 	// no row of its own: a small terminal cuts from the end, never from these disclosures.
+	const compact = view.compact === true && current === undefined;
 	const title = summary ? `${STORM_MARK} · ${summary}` : STORM_MARK;
 	annotate([{ text: title, tone: "accent" }]);
 	push(`### ${title}`);
 	push("");
 	const diffInfo: InfoLine[] = [];
-	const diff = renderConfigDiff(current, next, info ? diffInfo : undefined);
-	annotate([{ text: current ? "변경" : "팀 설정", tone: "accent" }]);
-	push(current ? "### 변경" : "### 팀 설정");
+	const diff = compact ? renderTeamSummary(next, info ? diffInfo : undefined) : renderConfigDiff(current, next, info ? diffInfo : undefined);
+	// The brand heading already names the team; the short card spends no row on a second heading.
+	if (!compact) {
+		annotate([{ text: current ? "변경" : "팀 설정", tone: "accent" }]);
+		push(current ? "### 변경" : "### 팀 설정");
+	}
 	const diffLine = line;
 	push(diff);
 	for (const item of diffInfo) info?.push({ ...item, index: diffLine + item.index });
-	if (view.notes) {
+	if (view.notes && !compact) {
 		push("");
 		const notesLine = line;
 		push(view.notes);

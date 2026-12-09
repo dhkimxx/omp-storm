@@ -3,7 +3,7 @@ import { chmodSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { defaultFormData } from "@oh-my-pi/pi-coding-agent/tools/html-form/data";
-import { type HtmlForm, parseHtmlForm, spansText } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
+import { type HtmlForm, parseHtmlForm } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 import { configHash, shortHash } from "../src/config/canonical.ts";
 import { validateConfig } from "../src/config/schema.ts";
 import { configPath, serializeConfig } from "../src/config/store.ts";
@@ -11,17 +11,16 @@ import { prepareAnalysis } from "../src/context.ts";
 import { agentsFlow, approveAndSave, autoDelegationFlow, type FlowEnv, hubFlow, resetFlow, resumeFlow, setupFlow, statusFlow, statusText } from "../src/flows.ts";
 import type { AdjustMenu, AdjustMenuChoice, AdjustOutcome } from "../src/runtime/adjust.ts";
 import { initializeAutoDelegation, readAutoDelegationChoice, writeAutoDelegation } from "../src/approval/auto.ts";
-import { ROLES, roleTitle } from "../src/roles.ts";
 import { writeRun } from "../src/runtime/run.ts";
 import { noteResumePointer, resumeCandidate, resumePointerFile } from "../src/runtime/resume.ts";
 import { RUN_APPEARANCE, STORM_MARK } from "../src/view/appearance.ts";
-import { parseModelEntry } from "../src/selector.ts";
-import { BROWSE, FIELD, NONE } from "../src/setup/form.ts";
+import { FIELD } from "../src/setup/form.ts";
 import { recommendedConfig } from "../src/view/setup.ts";
 import { isApproved, loadProjectState } from "../src/state.ts";
 import type { RunRequestResult } from "../src/tool/host.ts";
 import type { FormData, InfoLine, RunRecord, RunSpec, StormConfig, TrialConfig, UiChoiceRow, UiPort } from "../src/types.ts";
 import { APPROVE, CANCEL } from "../src/proposals/present.ts";
+import { CLEANUP_WHAT, SUMMARY_DEFAULTS } from "../src/view/render.ts";
 import { agentEntry, runRecord } from "./fixtures.ts";
 import { type Answer, git, gitRepo, makeProject, model, pick, type ScriptedUi, scriptedUi, TEAM, type TestProject, withSession } from "./support.ts";
 import { modelStopApproved, modelStopLabel } from "../src/report/model-stop.ts";
@@ -38,11 +37,20 @@ const FIRST = pick(0);
 const SECOND = pick(1);
 const THIRD = pick(2);
 const LAST = pick(-1);
-const PICK_BY_ROLE = "역할별로 고르기";
 const EDIT_MODELS = "모델·effort 수정";
-const KEEP_EDITING = "계속 수정";
-const PRIMARY = "주 모델";
-const FALLBACK = "폴백";
+/** The approval card's two ways to change the draft. */
+const CHANGE_MODELS = "모델 바꾸기";
+const ADVANCED = "고급 설정";
+/** The role list's rows, and the exit that takes the draft back to the card. */
+const ROLE_LIST = ["탐색", "구현", "리뷰", "단순 작업", "설계·자문"];
+const DONE = "완료";
+/** The role menu's model row. */
+const ROLE_MODEL = "모델 바꾸기";
+/** A first setup's short card: no form surface, then with one. */
+const CARD = [APPROVE, CHANGE_MODELS, CANCEL];
+const CARD_FORMS = [APPROVE, CHANGE_MODELS, ADVANCED, CANCEL];
+/** Picks the option whose label contains `part`: model rows carry names and marks around the selector. */
+const labelWith = (part: string): Answer => options => options.find(option => option.includes(part));
 /** The old toggle labels are still the explicit-switch contract; the first approval default is separate. */
 const AUTO = { enable: "자동 위임 켜기", disable: "자동 위임 끄기" } as const;
 /** The hub's action label; its state is the row's description, never part of the action. */
@@ -123,39 +131,6 @@ function withForms(f: ScriptedUi, answer: (form: HtmlForm) => FormData | undefin
 }
 
 const hasField = (form: HtmlForm, name: string) => form.fields.some(field => field.name === name);
-const legend = (form: HtmlForm) => form.sections.map(section => spansText(section.title)).filter(Boolean).join(" ");
-
-function choice(form: HtmlForm, name: string) {
-	const field = form.fields.find(field => field.name === name);
-	if (field?.kind !== "choice") throw new Error(`missing choice field: ${name}`);
-	return field;
-}
-
-/** Identify a page without depending on the number of effort pages that came before it. */
-function page(form: HtmlForm): string {
-	if (hasField(form, FIELD.rounds)) return "settings";
-	if (hasField(form, FIELD.effort)) {
-		const title = legend(form);
-		const model = CATALOG.find(row => title.includes(`${row.provider}/${row.id}`));
-		const slot = title.includes(PRIMARY) ? PRIMARY : title.includes(FALLBACK) ? FALLBACK : undefined;
-		if (model && slot) return `${slot} ${model.provider}/${model.id}`;
-	}
-	const roles = ROLES.filter(role => hasField(form, FIELD.primary(role.id)));
-	if (roles.length === 1) return roles[0]!.id;
-	throw new Error(`unrecognized interview page: ${legend(form)}`);
-}
-
-function defaultPages(team: StormConfig): string[] {
-	return [...ROLES.flatMap(({ id }) => {
-		const entries = team.roles[id]?.models.slice(0, 2) ?? [];
-		return [id, ...entries.flatMap((entry, index) => {
-			const { selector } = parseModelEntry(entry);
-			const row = CATALOG.find(row => `${row.provider}/${row.id}` === selector);
-			return row?.thinking.efforts.length ? [`${index === 0 ? PRIMARY : FALLBACK} ${selector}`] : [];
-		})];
-	}), "settings"];
-}
-
 const load = () => loadProjectState(env);
 const approve = async (config: StormConfig) => approveAndSave(await load(), config, { shadowedAgents: [] });
 /** The saved choice as the rest of Storm reads it, from this profile's store for this repository. */
@@ -182,7 +157,7 @@ describe("/storm without an approved team", () => {
 		const f = scriptedUi([CANCEL]);
 		expect(await hubFlow(env, f.ui)).toBe(false);
 		expect(f.selects).toHaveLength(1);
-		expect(f.selects[0]?.options).toEqual([APPROVE, CANCEL]);
+		expect(f.selects[0]?.options).toEqual(CARD);
 		const state = await load();
 		expect(state.config.status).toBe("missing");
 		expect(await state.store.list()).toEqual([]);
@@ -201,7 +176,7 @@ describe("/storm without an approved team", () => {
 
 		const g = scriptedUi([FIRST, APPROVE]);
 		await hubFlow(env, g.ui);
-		expect(g.selects[1]?.options).toEqual([APPROVE, CANCEL]);
+		expect(g.selects[1]?.options).toEqual(CARD);
 		expect(g.selects).toHaveLength(2);
 		const state = await load();
 		expect(state.config.status === "ok" && state.config.config).toEqual(await recommended());
@@ -335,63 +310,151 @@ describe("/storm without an approved team", () => {
 	});
 });
 
-describe("model slot edit", () => {
-	test("one approved-team slot changes alone, without opening a form", async () => {
+describe("team editor", () => {
+	test("설정 → 모델·effort 수정 opens the role list at once; one role's model and then its effort change alone", async () => {
 		await approve(TEAM);
 		const forms: string[] = [];
-		const calls: Array<{ title: string; current?: { selector: string; effort?: string } }> = [];
-		const f = scriptedUi([SETTINGS, EDIT_MODELS, "구현 · 주 모델", APPROVE]);
+		const f = scriptedUi([SETTINGS, EDIT_MODELS, "구현", ROLE_MODEL, labelWith("beta-mid"), FIRST, DONE, APPROVE]);
 		f.ui.form = async (html) => {
 			forms.push(html);
 			return undefined;
 		};
-		f.ui.pickModel = async (title, current) => {
-			calls.push({ title, ...(current ? { current } : {}) });
-			return { model: model("c/j"), effort: "high" };
-		};
 		await hubFlow(env, f.ui);
 		expect(forms).toEqual([]);
-		expect(calls).toEqual([{ title: "구현 · 주 모델", current: { selector: "a/i" } }]);
-		// The direct edit lives in 설정, never on the hub's first panel.
+		// The edit lives in 설정, never on the hub's first panel, and needs no native picker.
 		expect(f.selects[0]?.options).not.toContain(EDIT_MODELS);
-		expect(f.selects[1]?.options).toEqual([EDIT_MODELS, MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
-		expect(f.selects[2]?.options).toEqual(["탐색 · 주 모델", "탐색 · 폴백", "구현 · 주 모델", "리뷰 · 주 모델", CANCEL]);
-		expect(f.selects[3]?.options).toEqual([APPROVE, KEEP_EDITING, CANCEL]);
-		// The diff names only the changed slot; no other role or policy row appears.
-		expect(f.selects[3]?.markdown).toContain("구현 모델");
-		expect(f.selects[3]?.markdown).toContain("a/i → c/j:high");
-		expect(f.selects[3]?.markdown).not.toContain("탐색 모델");
+		expect(f.selects[1]?.options).toEqual([EDIT_MODELS, ADVANCED, MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
+		expect(f.selects[2]?.options).toEqual([...ROLE_LIST, DONE]);
+		// The required role cannot be switched off; a role with one model offers to add a fallback.
+		expect(f.selects[3]?.options).toEqual([ROLE_MODEL, "폴백 추가", "뒤로"]);
+		// Without a native picker the list holds Storm's candidates and the model in use, nothing else.
+		expect(f.selects[4]?.options.some(option => option.includes("OMP"))).toBe(false);
+		// The effort comes right after the model: only that model's levels, the suggested one first, then its default.
+		expect(f.selects[5]?.options).toHaveLength(4);
+		expect(f.selects[5]?.options.at(-1)).toBe("모델 기본값");
+		const effort = f.selects[5]!.options[0]!;
+		// The approved team is compared against: only the changed role, as a diff (this host draws forms).
+		expect(f.selects[7]?.options).toEqual([APPROVE, CHANGE_MODELS, ADVANCED, CANCEL]);
+		expect(f.selects[7]?.markdown).toContain(`a/i → pb/beta-mid:${effort}`);
+		expect(f.selects[7]?.markdown).not.toContain("탐색 모델");
 		const state = await load();
 		expect(state.config.status === "ok" && state.config.config).toEqual({
 			...TEAM,
-			roles: { ...TEAM.roles, implementer: { agent: "storm-implementer", models: ["c/j:high"], workers: { min: 1, max: 3 } } },
+			roles: { ...TEAM.roles, implementer: { agent: "storm-implementer", models: [`pb/beta-mid:${effort}`], workers: { min: 1, max: 3 } } },
 		});
 		expect(isApproved(state)).toBe(true);
 	});
 
-	test("every configured fallback is a slot, numbered only when the role has several", async () => {
-		const multi: StormConfig = {
-			...TEAM,
-			roles: {
-				...TEAM.roles,
-				explorer: { agent: "storm-explorer", models: ["a/x", "b/z", "c/k"], effort: "low" },
-			},
-		};
-		await approve(multi);
-		const f = scriptedUi([SETTINGS, EDIT_MODELS, "탐색 · 폴백 2", APPROVE]);
-		f.ui.pickModel = async (title, current) => {
-			expect(title).toBe("탐색 · 폴백 2");
-			expect(current).toEqual({ selector: "c/k", effort: "low" });
-			return { model: model("d/m"), effort: "high" };
-		};
+	test("a fallback is added only on request, from the same list without the primary, and then its effort", async () => {
+		await approve(TEAM);
+		const f = scriptedUi([SETTINGS, EDIT_MODELS, "구현", "폴백 추가", labelWith("beta-mid"), labelWith("medium"), "구현", "뒤로", DONE, APPROVE]);
 		await hubFlow(env, f.ui);
-		expect(f.selects[2]?.options).toEqual([
-			"탐색 · 주 모델", "탐색 · 폴백 1", "탐색 · 폴백 2", "구현 · 주 모델", "리뷰 · 주 모델", CANCEL,
-		]);
+		// The primary is not offered as its own fallback.
+		expect(f.selects[4]?.options.some(option => option.includes("a/i"))).toBe(false);
+		// Once there is a fallback the role offers to change or drop it.
+		expect(f.selects[7]?.options).toEqual([ROLE_MODEL, "폴백 바꾸기", "폴백 빼기", "뒤로"]);
 		const state = await load();
-		const saved = state.config.status === "ok" ? state.config.config : undefined;
-		// The other fallbacks keep their order and the role-level effort; only the picked slot gets a suffix.
-		expect(saved?.roles.explorer).toEqual({ agent: "storm-explorer", models: ["a/x", "b/z", "d/m:high"], effort: "low" });
+		expect(state.config.status === "ok" && state.config.config.roles.implementer?.models).toEqual(["a/i", "pb/beta-mid:medium"]);
+		expect(isApproved(state)).toBe(true);
+	});
+
+	test("dropping a fallback keeps the primary at the effort it ran with", async () => {
+		await approve(TEAM);
+		const f = scriptedUi([SETTINGS, EDIT_MODELS, "탐색", "폴백 빼기", DONE, APPROVE]);
+		await hubFlow(env, f.ui);
+		const saved = (await load()).config;
+		// The legacy role-level effort is spelled on the entry it applied to.
+		expect(saved.status === "ok" && saved.config.roles.explorer).toEqual({ agent: "storm-explorer", models: ["a/x:low"] });
+		expect(saved.status === "ok" && saved.config.roles.reviewer).toEqual(TEAM.roles.reviewer!);
+	});
+
+	test("changing one model of a legacy role spells the role's effort on the model left untouched", async () => {
+		await approve(TEAM);
+		const f = scriptedUi([SETTINGS, EDIT_MODELS, "탐색", ROLE_MODEL, labelWith("beta-mid"), labelWith("high"), DONE, APPROVE]);
+		await hubFlow(env, f.ui);
+		const saved = (await load()).config;
+		expect(saved.status === "ok" && saved.config.roles.explorer).toEqual({ agent: "storm-explorer", models: ["pb/beta-mid:high", "b/z:low"] });
+	});
+
+	test("an optional role can be switched off and back on; switching it on asks its model", async () => {
+		await approve(TEAM);
+		const off = scriptedUi([SETTINGS, EDIT_MODELS, "리뷰", "이 역할 사용 안 함", DONE, APPROVE]);
+		await hubFlow(env, off.ui);
+		expect(off.selects[3]?.options).toEqual([ROLE_MODEL, "폴백 추가", "이 역할 사용 안 함", "뒤로"]);
+		let saved = (await load()).config;
+		expect(saved.status === "ok" && saved.config.roles.reviewer).toBeUndefined();
+		expect(saved.status === "ok" && saved.config.disabledRoles).toEqual(["reviewer"]);
+
+		const on = scriptedUi([SETTINGS, EDIT_MODELS, "리뷰", "이 역할 다시 사용", labelWith("alpha-big"), FIRST, DONE, APPROVE]);
+		await hubFlow(env, on.ui);
+		expect(on.selects[3]?.options).toEqual(["이 역할 다시 사용", "뒤로"]);
+		saved = (await load()).config;
+		expect(saved.status === "ok" && saved.config.disabledRoles).toBeUndefined();
+		expect(saved.status === "ok" && saved.config.roles.reviewer?.models[0]).toStartWith("pa/alpha-big");
+	});
+
+	test("a native pick with an effort asks nothing more; one left on Auto asks the effort next", async () => {
+		await approve(TEAM);
+		const decided = scriptedUi([SETTINGS, EDIT_MODELS, "구현", ROLE_MODEL, labelWith("OMP"), DONE, APPROVE]);
+		decided.ui.pickModel = async () => ({ model: model("c/j", { efforts: ["low", "high"] }), effort: "high" });
+		await hubFlow(env, decided.ui);
+		expect(decided.selects[4]?.options.at(-1)).toBe("OMP에서 다른 모델 선택");
+		// Model list, then straight back to the role list.
+		expect(decided.selects[5]?.options).toEqual([...ROLE_LIST, DONE]);
+		let saved = (await load()).config;
+		expect(saved.status === "ok" && saved.config.roles.implementer?.models).toEqual(["c/j:high"]);
+
+		const auto = scriptedUi([SETTINGS, EDIT_MODELS, "구현", ROLE_MODEL, labelWith("OMP"), "low", DONE, APPROVE]);
+		auto.ui.pickModel = async () => ({ model: model("c/k", { efforts: ["low", "high"] }) });
+		await hubFlow(env, auto.ui);
+		expect(auto.selects[5]?.options).toEqual(expect.arrayContaining(["low", "high", "모델 기본값"]));
+		saved = (await load()).config;
+		expect(saved.status === "ok" && saved.config.roles.implementer?.models).toEqual(["c/k:low"]);
+	});
+
+	test("a native pick that repeats the primary as the fallback, or does not fit, is explained and changes nothing", async () => {
+		await approve(TEAM);
+		const same = scriptedUi([SETTINGS, EDIT_MODELS, "탐색", "폴백 바꾸기", labelWith("OMP"), DONE]);
+		same.ui.pickModel = async () => ({ model: model("a/x"), effort: "low" });
+		await hubFlow(env, same.ui);
+		expect(same.notices.some(n => n.level === "warning" && n.text.includes("주 모델과 다른"))).toBe(true);
+
+		const unfit = scriptedUi([SETTINGS, EDIT_MODELS, "구현", ROLE_MODEL, labelWith("OMP"), DONE]);
+		unfit.ui.pickModel = async () => ({ model: model("c/j", { supportsTools: false }), effort: "low" });
+		await hubFlow(env, unfit.ui);
+		expect(unfit.notices.some(n => n.level === "warning" && n.text.includes("도구 호출"))).toBe(true);
+		const state = await load();
+		expect(state.config.status === "ok" && state.config.config).toEqual(TEAM);
+	});
+
+	test("leaving the role list with nothing changed asks no approval and writes nothing", async () => {
+		await approve(TEAM);
+		for (const leave of [DONE, undefined]) {
+			const f = scriptedUi([SETTINGS, EDIT_MODELS, leave]);
+			await hubFlow(env, f.ui);
+			expect(f.selects).toHaveLength(3);
+			expect(f.notes.at(-1)).toBe("모델·effort를 바꾸지 않았습니다.");
+		}
+		const state = await load();
+		expect(state.config.status === "ok" && state.config.config).toEqual(TEAM);
+		expect(await state.store.list()).toHaveLength(1);
+	});
+
+	test("설정 → 고급 설정 changes the approved team's settings alone, through the approval card", async () => {
+		await approve(TEAM);
+		const f = scriptedUi([SETTINGS, ADVANCED, APPROVE]);
+		withForms(f, form => (hasField(form, FIELD.rounds) ? { [FIELD.rounds]: 4 } : {}));
+		await hubFlow(env, f.ui);
+		expect(f.selects[1]?.options).toEqual([EDIT_MODELS, ADVANCED, MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
+		expect(f.selects[2]?.markdown).toContain("추가 라운드");
+		const state = await load();
+		expect(state.config.status === "ok" && state.config.config).toEqual({ ...TEAM, rounds: 4 });
+		expect(isApproved(state)).toBe(true);
+
+		// Without a form surface there is no such row.
+		const plain = scriptedUi([SETTINGS, CLOSE]);
+		await hubFlow(env, plain.ui);
+		expect(plain.selects[1]?.options).not.toContain(ADVANCED);
 	});
 
 	test("I3: the menu item for a stopped worker opens on the slot that already holds its model, and says what happens next", async () => {
@@ -421,188 +484,28 @@ describe("model slot edit", () => {
 		expect(again.selects[0]?.options).not.toContain(label);
 	});
 
-	test("reverting a staged slot to the approved value keeps the draft honest", async () => {
-		await approve(TEAM);
-		const f = scriptedUi([SETTINGS, EDIT_MODELS, "구현 · 주 모델", KEEP_EDITING, "구현 · 주 모델", "리뷰 · 주 모델", APPROVE]);
-		const picks = [model("c/j"), model("a/i"), model("d/k")];
-		const titles: string[] = [];
-		f.ui.pickModel = async (title) => {
-			titles.push(title);
-			return { model: picks.shift()! };
-		};
-		await hubFlow(env, f.ui);
-		expect(titles).toEqual(["구현 · 주 모델", "구현 · 주 모델", "리뷰 · 주 모델"]);
-		// The final proposal is the reverted implementer plus the reviewer edit, never the earlier c/j.
-		expect(f.selects[6]?.markdown).not.toContain("c/j");
-		const state = await load();
-		const saved = state.config.status === "ok" ? state.config.config : undefined;
-		expect(saved?.roles.implementer?.models).toEqual(["a/i"]);
-		expect(saved?.roles.reviewer?.models).toEqual(["d/k"]);
-	});
-
-	test("the same model keeps its place and only the effort changes", async () => {
-		await approve(TEAM);
-		const f = scriptedUi([SETTINGS, EDIT_MODELS, "구현 · 주 모델", APPROVE]);
-		f.ui.pickModel = async () => ({ model: model("a/i"), effort: "high" });
-		await hubFlow(env, f.ui);
-		expect(f.selects[3]?.markdown).toContain("a/i → a/i:high");
-		const state = await load();
-		const saved = state.config.status === "ok" ? state.config.config : undefined;
-		expect(saved?.roles.implementer?.models).toEqual(["a/i:high"]);
-		expect(saved?.roles.explorer).toEqual(TEAM.roles.explorer!);
-		expect(saved?.roles.reviewer).toEqual(TEAM.roles.reviewer!);
-	});
-
-	test("cancelling the picker returns to the slot list, and leaving either dialog writes nothing", async () => {
-		await approve(TEAM);
-		const before = await fileText();
-		const beforeRecords = await (await load()).store.list();
-		const cancelled = scriptedUi([SETTINGS, EDIT_MODELS, "구현 · 주 모델", CANCEL]);
-		cancelled.ui.pickModel = async () => undefined;
-		await hubFlow(env, cancelled.ui);
-		// Hub, 설정, slot list, and the slot list after the picker was cancelled; no approval was asked.
-		expect(cancelled.selects).toHaveLength(4);
-		expect(cancelled.selects[3]?.options).toEqual(cancelled.selects[2]?.options);
-		expect(await fileText()).toBe(before);
-		expect(await (await load()).store.list()).toHaveLength(beforeRecords.length);
-
-		const review = scriptedUi([SETTINGS, EDIT_MODELS, "구현 · 주 모델", CANCEL]);
-		review.ui.pickModel = async () => ({ model: model("c/j") });
-		await hubFlow(env, review.ui);
-		expect(review.selects[3]?.options).toEqual([APPROVE, KEEP_EDITING, CANCEL]);
-		expect(await fileText()).toBe(before);
-		expect(await (await load()).store.list()).toHaveLength(beforeRecords.length);
-	});
-
-	test("continuing the review keeps the draft and allows another slot edit", async () => {
-		await approve(TEAM);
-		const f = scriptedUi([SETTINGS, EDIT_MODELS, "구현 · 주 모델", KEEP_EDITING, "탐색 · 폴백", APPROVE]);
-		const picks = [model("c/j"), model("d/k")];
-		f.ui.pickModel = async () => ({ model: picks.shift()! });
-		await hubFlow(env, f.ui);
-		expect(f.selects.map((select) => select.options)).toEqual([
-			expect.arrayContaining([SETTINGS]),
-			expect.arrayContaining([EDIT_MODELS]),
-			["탐색 · 주 모델", "탐색 · 폴백", "구현 · 주 모델", "리뷰 · 주 모델", CANCEL],
-			[APPROVE, KEEP_EDITING, CANCEL],
-			["탐색 · 주 모델", "탐색 · 폴백", "구현 · 주 모델", "리뷰 · 주 모델", CANCEL],
-			[APPROVE, KEEP_EDITING, CANCEL],
-		]);
-		// The final diff carries both edits made through the same draft.
-		expect(f.selects[5]?.markdown).toContain("c/j");
-		expect(f.selects[5]?.markdown).toContain("d/k");
-		const state = await load();
-		const saved = state.config.status === "ok" ? state.config.config : undefined;
-		expect(saved?.roles.implementer?.models).toEqual(["c/j"]);
-		expect(saved?.roles.explorer?.models).toEqual(["a/x:low", "d/k"]);
-		expect(saved?.roles.explorer?.effort).toBeUndefined();
-	});
-
-	test("a model already in another slot of the role is rejected with an explanation and no save", async () => {
-		await approve(TEAM);
-		const before = await fileText();
-		const f = scriptedUi([SETTINGS, EDIT_MODELS, "탐색 · 주 모델", CANCEL]);
-		f.ui.pickModel = async () => ({ model: model("b/z") });
-		await hubFlow(env, f.ui);
-		// Back at the slot list after the rejection; no approval dialog.
-		expect(f.selects).toHaveLength(4);
-		expect(f.notices.some((notice) => notice.level === "warning" && notice.text.includes("이미"))).toBe(true);
-		expect(await fileText()).toBe(before);
-	});
-
-	test("an unavailable or non-tool model and an unsupported effort are explained, not substituted", async () => {
-		await approve(TEAM);
-		const before = await fileText();
-		for (const picked of [
-			{ model: model("d/k", { available: false }) },
-			{ model: model("d/k", { supportsTools: false }) },
-			{ model: model("d/k", { efforts: ["low"] }), effort: "high" as const },
-		]) {
-			const f = scriptedUi([SETTINGS, EDIT_MODELS, "구현 · 주 모델", CANCEL]);
-			f.ui.pickModel = async () => picked;
-			await hubFlow(env, f.ui);
-			expect(f.notices.some((notice) => notice.level === "warning")).toBe(true);
-			// The rejection keeps the slot list open and no approval dialog is offered.
-			expect(f.selects).toHaveLength(4);
-			expect(await fileText()).toBe(before);
-		}
-	});
-
-	test("editing one slot preserves a legacy role-level effort for the untouched fallback", async () => {
-		await approve(TEAM);
-		const f = scriptedUi([SETTINGS, EDIT_MODELS, "탐색 · 주 모델", APPROVE]);
-		f.ui.pickModel = async () => ({ model: model("c/j"), effort: "high" });
-		await hubFlow(env, f.ui);
-		const state = await load();
-		const saved = state.config.status === "ok" ? state.config.config : undefined;
-		// The explicit pick carries its own effort; the untouched fallback keeps inheriting the role-level effort.
-		expect(saved?.roles.explorer).toEqual({ agent: "storm-explorer", models: ["c/j:high", "b/z"], effort: "low" });
-		// The role that was not edited keeps its legacy setting byte-for-byte.
-		expect(saved?.roles.reviewer).toEqual(TEAM.roles.reviewer!);
-	});
-
-	test("the first recommendation's direct edit keeps the disclosure and the ordinary final approval", async () => {
-		const proposed = await recommended();
-		const f = scriptedUi([EDIT_MODELS, "구현 · 주 모델", APPROVE]);
-		f.ui.pickModel = async () => ({ model: model("pz/native", { efforts: ["minimal"] }), effort: "minimal" });
-		await setupFlow(env, f.ui);
-		expect(f.selects[0]?.options).toEqual([APPROVE, EDIT_MODELS, CANCEL]);
-		expect(f.selects[2]?.options).toEqual([APPROVE, KEEP_EDITING, CANCEL]);
-		expect(f.selects[2]?.markdown?.startsWith(AUTO_DISCLOSURE)).toBe(true);
-		const state = await load();
-		const saved = state.config.status === "ok" ? state.config.config : undefined;
-		expect(saved?.roles.implementer?.models[0]).toBe("pz/native:minimal");
-		expect(saved?.roles.implementer?.models.slice(1)).toEqual(proposed.roles.implementer?.models.slice(1));
-		expect(isApproved(state)).toBe(true);
-		expect(await autoChoice()).toBe("on");
-	});
-
-	test("an unchanged recommendation still exposes the direct edit", async () => {
-		const team = await recommended();
-		await approve(team);
-		const f = scriptedUi([EDIT_MODELS, "구현 · 주 모델", APPROVE]);
-		f.ui.pickModel = async () => ({ model: model("pz/native") });
-		await setupFlow(env, f.ui);
-		expect(f.selects[0]?.options).toEqual([EDIT_MODELS, "닫기"]);
-		expect(f.selects[2]?.options).toEqual([APPROVE, KEEP_EDITING, CANCEL]);
-		expect(f.selects[2]?.markdown).not.toContain(AUTO_DISCLOSURE);
-		const state = await load();
-		const saved = state.config.status === "ok" ? state.config.config : undefined;
-		expect(saved?.roles.implementer?.models[0]).toBe("pz/native");
-		expect(saved?.roles.explorer).toEqual(team.roles.explorer!);
-		expect(await autoChoice()).toBe("unset");
-	});
-
-	test("without a native picker neither the hub, its 설정 nor the recommendation offers the edit", async () => {
-		await approve(TEAM);
-		const hub = scriptedUi([SETTINGS, CLOSE]);
-		await hubFlow(env, hub.ui);
-		expect(hub.selects[0]?.options).not.toContain(EDIT_MODELS);
-		expect(hub.selects[1]?.options).toEqual([MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
-
-		const setup = scriptedUi([CANCEL]);
-		await setupFlow(env, setup.ui);
-		expect(setup.selects.every((select) => !select.options.includes(EDIT_MODELS))).toBe(true);
-	});
 });
 
 describe("setup", () => {
-	test("first setup, approved: the recommended team is saved and automatic delegation is on by default", async () => {
+	test("first setup, approved: one short card with every model, the defaults on one line, and automatic delegation on", async () => {
 		const expected = await recommended();
 		expect(validateConfig(expected).errors).toEqual([]);
+		// No fallback is recommended: one model per role.
+		for (const role of Object.values(expected.roles)) expect(role.models).toHaveLength(1);
 		const f = scriptedUi([APPROVE]);
 		await setupFlow(env, f.ui);
-		// No separate consent screen: one approval dialog, with the disclosure before the ordinary content.
 		expect(f.selects).toHaveLength(1);
-		for (const role of Object.values(expected.roles)) expect(f.selects[0]?.markdown).toContain(role.models.join(", "));
-		expect(f.selects[0]?.markdown?.startsWith(AUTO_DISCLOSURE)).toBe(true);
-		// One brand heading, after the first-approval disclosure, replaces the summary row rather than pushing it down.
-		expect(f.selects[0]?.markdown?.split(STORM_MARK)).toHaveLength(2);
-		expect(f.selects[0]!.markdown!.indexOf(STORM_MARK)).toBeGreaterThan(f.selects[0]!.markdown!.indexOf(AUTO_DISCLOSURE));
-		// What the director does in its own hands is said as it is: it reads and searches, edits once a run is open, and hands commands to the team.
-		for (const part of ["이 OMP 세션에만", "읽고 검색하는 일을 직접", "실행이 열린 뒤에는", "명령을 돌리는 작업은 팀에", "일반 대화", "/storm auto"]) {
-			expect(f.selects[0]?.markdown).toContain(part);
-		}
+		expect(f.selects[0]?.options).toEqual(CARD);
+		const markdown = f.selects[0]!.markdown!;
+		for (const role of Object.values(expected.roles)) expect(markdown).toContain(role.models.join(", "));
+		// Every default-valued setting is on one line with its value; the recommendation notes wait for 전체 설정 보기.
+		const defaults = markdown.split("\n").find(line => line.startsWith(`- ${SUMMARY_DEFAULTS}`))!;
+		for (const part of ["공유 작업 트리", "문서 정합 켬", "다른 에이전트는 구현 모델", "워커(탐색 1~4", "라운드 제한 없음"]) expect(defaults).toContain(part);
+		expect(markdown).not.toContain("추천 근거");
+		expect(markdown.startsWith(AUTO_DISCLOSURE)).toBe(true);
+		expect(markdown.split(STORM_MARK)).toHaveLength(2);
+		expect(markdown.indexOf(STORM_MARK)).toBeGreaterThan(markdown.indexOf(AUTO_DISCLOSURE));
+		for (const part of ["큰 수정과 명령은 팀에", "읽기와 일반 대화", "/storm auto"]) expect(markdown).toContain(part);
 		const state = await load();
 		expect(state.config.status === "ok" && state.config.config).toEqual(expected);
 		expect(isApproved(state)).toBe(true);
@@ -616,25 +519,22 @@ describe("setup", () => {
 		expect(await autoChoice()).toBe("unset");
 	});
 
-	test("picking role by role is offered only where forms can be drawn", async () => {
+	test("고급 설정 is offered only where forms can be drawn, and opens nothing until chosen", async () => {
 		const without = scriptedUi([CANCEL]);
 		await setupFlow(env, without.ui);
-		expect(without.selects[0]?.options).toEqual([APPROVE, CANCEL]);
-		expect(without.selects[0]?.markdown).toContain("/storm <");
+		expect(without.selects[0]?.options).toEqual(CARD);
 
 		const withForm = scriptedUi([CANCEL]);
 		const forms = withForms(withForm);
 		await setupFlow(env, withForm.ui);
-		expect(withForm.selects[0]?.options).toHaveLength(3);
-		expect([withForm.selects[0]?.options.at(0), withForm.selects[0]?.options.at(-1)]).toEqual([APPROVE, CANCEL]);
-		expect(withForm.selects[0]?.markdown).not.toContain("/storm <");
+		expect(withForm.selects[0]?.options).toEqual(CARD_FORMS);
 		expect(forms).toEqual([]);
 	});
 
-	test("re-setup keeps the docs, cleanup, budget and worker choices in the proposed team", async () => {
+	test("re-setup keeps the docs, cleanup, budget, worker choices and an existing fallback in the proposed team", async () => {
 		const current: StormConfig = {
 			...TEAM,
-			roles: { ...TEAM.roles, implementer: { agent: "storm-implementer", models: ["a/i"], workers: { min: 2, max: 7 } } },
+			roles: { ...TEAM.roles, implementer: { agent: "storm-implementer", models: ["a/i", "zz/fb:low"], workers: { min: 2, max: 7 } } },
 			docs: false,
 			cleanup: true,
 			rounds: 2,
@@ -649,10 +549,10 @@ describe("setup", () => {
 		expect(saved).toMatchObject({ docs: false, cleanup: true, rounds: 2, budget: current.budget!, disabledRoles: ["architect"] });
 		expect(saved?.roles.implementer?.workers).toEqual({ min: 2, max: 7 });
 		expect(saved?.roles.architect).toBeUndefined();
-		// The models are the recommendation's, from this catalog.
+		// The primary is the recommendation's, from this catalog; the fallback the role had stays behind it.
 		expect(saved?.roles.implementer?.models[0]).toStartWith("p");
+		expect(saved?.roles.implementer?.models.slice(1)).toEqual(["zz/fb:low"]);
 		expect(isApproved(state)).toBe(true);
-		// An approval already existed, so this is not a first approval: no disclosure and no choice.
 		expect(f.selects.some(s => s.markdown?.includes(AUTO_DISCLOSURE))).toBe(false);
 		expect(await autoChoice()).toBe("unset");
 	});
@@ -662,180 +562,70 @@ describe("setup", () => {
 		await setupFlow(env, first.ui);
 		const markdown = first.selects[0]!.markdown!;
 		expect(markdown.startsWith(AUTO_DISCLOSURE)).toBe(true);
-		const lead = markdown.split("\n").find(line => line.includes("실행이 끝나면 정리"))!;
-		expect(lead).toBeDefined();
-		expect(lead).not.toMatch(/^(#|\*\*|- |$)/);
+		// Cleanup deletes records: its own row says what it deletes.
+		const lead = markdown.split("\n").find(line => line.includes(CLEANUP_WHAT))!;
+		expect(lead).toStartWith("- 실행이 끝나면 정리: 켬");
 
 		await approve({ ...TEAM, cleanup: true });
 		const again = scriptedUi([CANCEL]);
 		await setupFlow(env, again.ui);
 		expect(again.selects[0]?.markdown).not.toContain(lead);
 
-		// Switched off before: a re-setup keeps it off, so there is nothing to tell.
 		await approve(TEAM);
 		const off = scriptedUi([CANCEL]);
 		await setupFlow(env, off.ui);
 		expect(off.selects[0]?.markdown).not.toContain(lead);
 	});
 
-	test("a recommendation equal to the approved team asks for no approval, and still opens the forms when asked", async () => {
+	test("a recommendation equal to the approved team asks for no approval, and 고급 설정 can still change it", async () => {
 		const team = await recommended();
 		await approve(team);
-		const plain = scriptedUi();
+		const plain = scriptedUi([CLOSE]);
 		await setupFlow(env, plain.ui);
-		expect(plain.selects).toEqual([]);
+		expect(plain.selects.map(select => select.options)).toEqual([[CHANGE_MODELS, CLOSE]]);
 
-		const f = scriptedUi([PICK_BY_ROLE, APPROVE]);
-		const forms = withForms(f, form => hasField(form, FIELD.rounds) ? { [FIELD.rounds]: 7 } : {});
+		const f = scriptedUi([ADVANCED, APPROVE]);
+		const forms = withForms(f, form => (hasField(form, FIELD.rounds) ? { [FIELD.rounds]: 7 } : {}));
 		await setupFlow(env, f.ui);
-		expect(forms.map(page)).toEqual(defaultPages(team));
-		expect(f.selects[0]?.options).not.toContain(APPROVE);
-		expect(f.selects[1]?.options).toEqual([APPROVE, CANCEL]);
+		expect(forms).toHaveLength(1);
+		expect(f.selects[0]?.options).toEqual([CHANGE_MODELS, ADVANCED, CLOSE]);
+		// Compared against the approved team: a diff, no first-approval disclosure.
+		expect(f.selects[1]?.options).toEqual([APPROVE, CHANGE_MODELS, ADVANCED, CANCEL]);
 		expect(f.selects[1]?.markdown).not.toContain(AUTO_DISCLOSURE);
 		const state = await load();
 		expect(state.config.status === "ok" && state.config.config).toEqual({ ...team, rounds: 7 });
 		expect(await autoChoice()).toBe("unset");
 	});
 
-	test("picking role by role groups the controls and then asks about settings and approval", async () => {
-		const base = await recommended();
-		const f = scriptedUi([PICK_BY_ROLE, APPROVE]);
-		const forms = withForms(f, form => {
-			if (hasField(form, FIELD.primary("reviewer"))) return { [FIELD.primary("reviewer")]: NONE };
-			if (hasField(form, FIELD.fallback("implementer"))) return { [FIELD.fallback("implementer")]: NONE };
-			if (hasField(form, FIELD.rounds)) return { [FIELD.budget]: 3, [FIELD.cleanup]: "off" };
-			return {};
-		});
+	test("모델 바꾸기 from the first card comes back to the same short card, still the first approval", async () => {
+		const f = scriptedUi([CHANGE_MODELS, "구현", ROLE_MODEL, labelWith("beta-mid"), FIRST, DONE, APPROVE]);
 		await setupFlow(env, f.ui);
-		const picked = structuredClone(base);
-		picked.roles.implementer!.models.length = 1;
-		delete picked.roles.reviewer;
-		expect(forms.map(page)).toEqual(defaultPages(picked));
-		for (const { id } of ROLES) {
-			const role = forms.find(form => hasField(form, FIELD.primary(id)))!;
-			expect(role.fields.map(field => field.name).sort()).toEqual(
-				[FIELD.primary(id), FIELD.fallback(id), FIELD.workersMin(id), FIELD.workersMax(id)].sort(),
-			);
-			for (const name of [FIELD.primary(id), FIELD.fallback(id)]) {
-				expect(choice(role, name).options.some(option => option.value === BROWSE)).toBe(false);
-			}
-		}
-		expect(f.selects.map(s => s.options)).toEqual([[APPROVE, PICK_BY_ROLE, CANCEL], [APPROVE, CANCEL]]);
-		expect(f.selects[1]?.markdown?.startsWith(AUTO_DISCLOSURE)).toBe(true);
-		// The role-by-role first approval turns automatic delegation on after the team is saved.
+		expect(f.selects[0]?.options).toEqual(CARD);
+		expect(f.selects.at(-1)?.options).toEqual(CARD);
+		expect(f.selects.at(-1)?.markdown?.startsWith(AUTO_DISCLOSURE)).toBe(true);
+		expect(f.selects.at(-1)?.markdown).toContain("pb/beta-mid");
+		const state = await load();
+		expect(state.config.status === "ok" && state.config.config.roles.implementer?.models[0]).toStartWith("pb/beta-mid");
 		expect(await autoChoice()).toBe("on");
-		const state = await load();
-		const saved = state.config.status === "ok" ? state.config.config : undefined;
-		expect(isApproved(state)).toBe(true);
-		expect(saved?.disabledRoles).toEqual(["reviewer"]);
-		expect(saved?.roles.reviewer).toBeUndefined();
-		expect(saved?.roles.implementer?.models).toEqual([base.roles.implementer!.models[0]!]);
-		expect(saved?.budget).toEqual({ perRunUsd: 3, onExceed: "block-spawns" });
-		expect(saved?.cleanup).toBeUndefined();
-		expect(saved?.roles.explorer).toEqual(base.roles.explorer!);
 	});
 
-	test("a native pick supplies model and effort together, with no second effort page", async () => {
-		const primary = model("pd/outside-primary", { efforts: ["minimal", "low"], contextWindow: 64_000 });
-		const fallback = model("pe/outside-fallback", { efforts: ["high", "xhigh"], contextWindow: 64_000 });
-		const catalog = [...CATALOG, ...[primary, fallback].map(m => ({
-			...row(m.provider, m.id, 1, 50, m.efforts),
-			contextWindow: m.contextWindow,
-		}))];
-		const withOutsideModels = { ...env, registry: { getAll: () => catalog, getAvailable: () => catalog } };
-		const f = scriptedUi([PICK_BY_ROLE, async () => {
-			await expectEmptySetup();
-			return APPROVE;
-		}]);
-		const roleId = "explorer";
-		const title = roleTitle(roleId);
-		const steps: string[] = [];
-		f.ui.pickModel = async (slotTitle, current) => {
-			steps.push(`picker ${slotTitle}`);
-			expect(current).toBeUndefined();
-			return slotTitle.endsWith(FALLBACK) ? { model: fallback, effort: "xhigh" } : { model: primary, effort: "minimal" };
-		};
-		withForms(f, form => {
-			if (hasField(form, FIELD.primary(roleId))) {
-				steps.push(roleId);
-				for (const name of [FIELD.primary(roleId), FIELD.fallback(roleId)]) {
-					const options = choice(form, name).options;
-					expect(options.some(option => option.value === BROWSE && spansText(option.label) === "OMP에서 다른 모델 선택")).toBe(true);
-					expect(options.map(option => option.value)).not.toContain(primary.selector);
-					expect(options.map(option => option.value)).not.toContain(fallback.selector);
-				}
-				return {
-					[FIELD.primary(roleId)]: BROWSE,
-					[FIELD.fallback(roleId)]: BROWSE,
-					[FIELD.workersMin(roleId)]: 2,
-					[FIELD.workersMax(roleId)]: 3,
-				};
-			}
-			steps.push(page(form));
-			return {};
-		});
-		await setupFlow(withOutsideModels, f.ui);
-		const expected = defaultPages(await recommended());
-		const nextRole = expected.indexOf("implementer");
-		expect(steps).toEqual([
-			roleId,
-			`picker ${title} · ${PRIMARY}`,
-			`picker ${title} · ${FALLBACK}`,
-			...expected.slice(nextRole),
-		]);
-		expect(f.selects.map(s => s.options)).toEqual([[APPROVE, EDIT_MODELS, PICK_BY_ROLE, CANCEL], [APPROVE, CANCEL]]);
-		expect(f.selects[1]?.markdown?.startsWith(AUTO_DISCLOSURE)).toBe(true);
-		const state = await load();
-		expect(state.config.status === "ok" && state.config.config.roles[roleId]).toMatchObject({
-			models: [`${primary.selector}:minimal`, `${fallback.selector}:xhigh`],
-			workers: { min: 2, max: 3 },
-		});
-		expect(isApproved(state)).toBe(true);
-	});
-
-	test("Esc from the model picker returns to the same role without saving anything", async () => {
-		const f = scriptedUi([PICK_BY_ROLE]);
-		let picks = 0;
-		f.ui.pickModel = async () => {
-			picks++;
-			await expectEmptySetup();
-			return undefined;
-		};
-		const basePages = defaultPages(await recommended());
-		let visits = 0;
-		const forms = withForms(f, form => {
-			if (!hasField(form, FIELD.primary("implementer"))) return {};
-			if (++visits > 1) return undefined;
-			return { [FIELD.primary("implementer")]: BROWSE };
-		});
+	test("Esc in the editor keeps the change for the card; 취소 there saves nothing", async () => {
+		const f = scriptedUi([CHANGE_MODELS, "구현", ROLE_MODEL, labelWith("beta-mid"), FIRST, undefined, CANCEL]);
 		await setupFlow(env, f.ui);
-		expect(forms.map(page)).toEqual([...basePages.slice(0, basePages.indexOf("implementer")), "implementer", "implementer"]);
-		expect(picks).toBe(1);
-		expect(f.selects).toHaveLength(1);
+		expect(f.selects.at(-1)?.markdown).toContain("pb/beta-mid");
 		await expectEmptySetup();
+		expect(await autoChoice()).toBe("unset");
 	});
 
-	test("only invalid settings reopen with the errors; cancelling a page or approval saves nothing", async () => {
-		const f = scriptedUi([PICK_BY_ROLE, CANCEL]);
-		let attempts = 0;
-		const forms = withForms(f, form => hasField(form, FIELD.rounds) ? { [FIELD.rounds]: ++attempts === 1 ? 99 : 3 } : {});
+	test("invalid advanced settings reopen with the errors; a valid answer comes back to the card", async () => {
+		const f = scriptedUi([ADVANCED, APPROVE]);
+		let calls = 0;
+		const forms = withForms(f, () => (++calls === 1 ? { [FIELD.rounds]: 11 } : { [FIELD.rounds]: 3 }));
 		await setupFlow(env, f.ui);
-		const expected = defaultPages(await recommended());
-		expect(forms.map(page)).toEqual([...expected, "settings"]);
-		const reopened = forms.at(-1)!;
-		expect(reopened.sections.some(s => s.blocks.some(b => b.kind === "list"))).toBe(true);
-		expect(defaultFormData(reopened)[FIELD.rounds]).toBe(99);
-		expect(f.selects.at(-1)?.options).toEqual([APPROVE, CANCEL]);
-		await expectEmptySetup();
-
-		for (const toCancel of ["explorer", expected.find(p => p.startsWith(PRIMARY) || p.startsWith(FALLBACK))!, "settings"]) {
-			const g = scriptedUi([PICK_BY_ROLE]);
-			const pages = withForms(g, form => page(form) === toCancel ? undefined : {});
-			await setupFlow(env, g.ui);
-			expect(pages.map(page)).toEqual(expected.slice(0, expected.indexOf(toCancel) + 1));
-			expect(g.selects).toHaveLength(1);
-			await expectEmptySetup();
-		}
+		expect(forms).toHaveLength(2);
+		expect(forms[1]!.sections[0]!.blocks.some(block => block.kind === "list")).toBe(true);
+		const state = await load();
+		expect(state.config.status === "ok" && state.config.config.rounds).toBe(3);
 	});
 
 	test("no usable model: nothing is asked and nothing is saved", async () => {
@@ -901,29 +691,34 @@ describe("automatic delegation", () => {
 		expect(isApproved(await load())).toBe(false);
 	});
 
-	test("the role interview's final approval is a first approval", async () => {
-		const f = scriptedUi([PICK_BY_ROLE, APPROVE]);
+	test("an approval after 고급 설정 is still the first approval", async () => {
+		const f = scriptedUi([ADVANCED, APPROVE]);
 		const forms = withForms(f);
 		await setupFlow(env, f.ui);
-		expect(forms.length).toBeGreaterThan(1);
-		expect(f.selects.map(s => s.options)).toEqual([[APPROVE, PICK_BY_ROLE, CANCEL], [APPROVE, CANCEL]]);
+		expect(forms).toHaveLength(1);
+		expect(f.selects.map(s => s.options)).toEqual([CARD_FORMS, CARD_FORMS]);
 		expect(f.selects[1]?.markdown?.startsWith(AUTO_DISCLOSURE)).toBe(true);
 		expect(await autoChoice()).toBe("on");
 	});
 
-	test("no recommended team can be built, so the fresh interview's final approval still defaults on", async () => {
-		// No candidate clears the roles' context floor, so there is no recommended team to approve: only the interview.
+	test("no recommended team can be built, so the editor fills the team and its approval still defaults on", async () => {
+		// No candidate clears the roles' context floor, so there is no recommended team: the editor fills the required role.
 		const small = { ...row("pz", "tiny", 0.1, 30), contextWindow: 64_000 };
 		const tiny = { ...env, registry: { getAll: () => [small], getAvailable: () => [small] } };
-		const g = scriptedUi([PICK_BY_ROLE, APPROVE]);
-		withForms(g);
-		g.ui.pickModel = async () => ({ model: model("pz/tiny", { contextWindow: 64_000 }) });
+		const g = scriptedUi([CHANGE_MODELS, "구현", "모델 고르기", labelWith("OMP"), DONE, APPROVE]);
+		g.ui.pickModel = async () => ({ model: model("pz/tiny", { contextWindow: 64_000 }), effort: "low" });
 		await setupFlow(tiny, g.ui);
-		expect(g.selects[0]?.options).toEqual([PICK_BY_ROLE, CANCEL]);
-		expect(g.selects[1]?.options).toEqual([APPROVE, CANCEL]);
-		expect(g.selects[1]?.markdown?.startsWith(AUTO_DISCLOSURE)).toBe(true);
+		expect(g.selects[0]?.options).toEqual([CHANGE_MODELS, CANCEL]);
+		// A role Storm had no candidate for asks for its first model.
+		expect(g.selects[2]?.options).toEqual(["모델 고르기", "뒤로"]);
+		expect(g.selects.at(-1)?.options).toEqual(CARD);
+		expect(g.selects.at(-1)?.markdown?.startsWith(AUTO_DISCLOSURE)).toBe(true);
 		expect(await autoChoice()).toBe("on");
-		expect(isApproved(await load())).toBe(true);
+		const state = await load();
+		expect(isApproved(state)).toBe(true);
+		expect(state.config.status === "ok" && state.config.config.roles.implementer?.models).toEqual(["pz/tiny:low"]);
+		// The recommendation would have let other agents borrow the implementer's models; the filled team does too.
+		expect(state.config.status === "ok" && state.config.config.fallbackRole).toBe("implementer");
 	});
 
 	test("an activation write failure keeps the approved team and says auto is not confirmed", async () => {
@@ -1353,14 +1148,14 @@ describe("/storm menu", () => {
 		// No resume pointer: the hub does not claim a resumable run.
 		expect(f.selects[0]?.markdown?.split("\n")[0]).toStartWith(STORM_MARK);
 		expect(f.selects[0]?.markdown).not.toContain("이어가기 가능");
-		expect(f.selects[1]?.options).toEqual([MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
+		expect(f.selects[1]?.options).toEqual([EDIT_MODELS, MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
 
 		await approve({ ...TEAM, rounds: 2 });
 		const g = rowsUi([SETTINGS, CLOSE]);
 		await hubFlow(env, g.ui);
 		expect(g.selects[0]?.options).toEqual([STATUS_ROW, AUTO_ROW, SETTINGS, CLOSE]);
 		expect(g.rows[0]?.find(row => row.label === SETTINGS)?.description).toBe("모델 · 팀 · 되돌리기 · 초기화");
-		expect(g.selects[1]?.options).toEqual([MODEL_CHECK, SETUP_ROW, ROLLBACK, RESET_ROW, CLOSE]);
+		expect(g.selects[1]?.options).toEqual([EDIT_MODELS, MODEL_CHECK, SETUP_ROW, ROLLBACK, RESET_ROW, CLOSE]);
 		// The worker finder joins the menu while the session has subagents.
 		const h = rowsUi([FIND_WORKER]);
 		await hubFlow({ ...env, agents: () => [agentEntry()] }, h.ui);
@@ -1400,7 +1195,7 @@ describe("/storm menu", () => {
 		const f = scriptedUi([SETTINGS, CLOSE]);
 		await hubFlow(env, f.ui);
 		// 설정 without the way back.
-		expect(f.selects[1]?.options).toEqual([MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
+		expect(f.selects[1]?.options).toEqual([EDIT_MODELS, MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
 	});
 
 	test("a file changed while the rollback dialogs are open is not overwritten", async () => {
@@ -1991,7 +1786,7 @@ describe("0.33.0: the hub by present state, and the status's result adjustment",
 		expect(labels(f.rows[0])).toEqual([STATUS_ROW, FIND_WORKER, AUTO_ROW, SETTINGS, CLOSE]);
 		expect(described(f.rows[0], FIND_WORKER)).toBe("레인·별칭 ↔ /hub 이름");
 		expect(described(f.rows[0], SETTINGS)).toBe("모델 · 팀");
-		expect(labels(f.rows[1])).toEqual([MODEL_CHECK, SETUP_ROW, CLOSE]);
+		expect(labels(f.rows[1])).toEqual([EDIT_MODELS, MODEL_CHECK, SETUP_ROW, CLOSE]);
 		expect(started).toEqual([]);
 
 		// A host without omp's hub is not told to look there; the row opens the worker report.

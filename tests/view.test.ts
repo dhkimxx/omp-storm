@@ -33,14 +33,14 @@ const trial: TrialConfig = {
 };
 
 describe("recommendedConfig", () => {
-	test("first setup: chosen candidate plus the recommendation's fallback at their own efforts, defaults, cleanup on", () => {
+	test("first setup: the chosen candidate alone at its own effort, no fallback, defaults, cleanup on", () => {
 		const config = recommendedConfig(recs(), "balanced");
 		expect(config).toEqual({
 			version: 1,
 			priority: "balanced",
 			roles: {
-				explorer: { agent: "storm-explorer", models: ["a/x:low", "b/z:medium"], workers: DEFAULT_WORKERS.explorer },
-				implementer: { agent: "storm-implementer", models: ["a/i", "c/j:medium"], workers: DEFAULT_WORKERS.implementer },
+				explorer: { agent: "storm-explorer", models: ["a/x:low"], workers: DEFAULT_WORKERS.explorer },
+				implementer: { agent: "storm-implementer", models: ["a/i"], workers: DEFAULT_WORKERS.implementer },
 				reviewer: { agent: "storm-reviewer", models: ["b/r:high"], workers: DEFAULT_WORKERS.reviewer },
 			},
 			isolation: "shared",
@@ -55,10 +55,12 @@ describe("recommendedConfig", () => {
 		expect(config).not.toHaveProperty("parallelism");
 	});
 
-	test("the fallback is the recommendation's, also when it lies beyond the listed candidates", () => {
-		const config = recommendedConfig([rec("implementer", [cand("a/i"), cand("a/k")], cand("q/far", { effort: "xhigh" }))], "quality");
-		expect(config.roles.implementer!.models).toEqual(["a/i:medium", "q/far:xhigh"]);
-		expect(recommendedConfig([rec("implementer", [cand("a/i")])], "quality").roles.implementer!.models).toEqual(["a/i:medium"]);
+	test("a fallback is never added; a role that already had fallbacks keeps them behind the new primary", () => {
+		const recommended = [rec("implementer", [cand("a/i"), cand("a/k")], cand("q/far", { effort: "xhigh" }))];
+		expect(recommendedConfig(recommended, "quality").roles.implementer!.models).toEqual(["a/i:medium"]);
+		const current: StormConfig = { ...TEAM, roles: { ...TEAM.roles, implementer: { agent: "storm-implementer", models: ["old/i", "z/fb:low", "a/i:high"], workers: 2 } } };
+		// The user's fallback stays; one that would repeat the new primary goes.
+		expect(recommendedConfig(recommended, "quality", current).roles.implementer!.models).toEqual(["a/i:medium", "z/fb:low"]);
 	});
 
 	test("re-setup keeps what the user chose: switches, budget, worker ranges, disabled roles, run settings, trials", () => {
@@ -80,8 +82,8 @@ describe("recommendedConfig", () => {
 			version: 1,
 			priority: "cost",
 			roles: {
-				explorer: { agent: "storm-explorer", models: ["a/x2:low", "b/z2:medium"], workers: { min: 1, max: 7 } },
-				implementer: { agent: "storm-implementer", models: ["a/i2", "c/j2:medium"], workers: { min: 3, max: 3 } },
+				explorer: { agent: "storm-explorer", models: ["a/x2:low"], workers: { min: 1, max: 7 } },
+				implementer: { agent: "storm-implementer", models: ["a/i2"], workers: { min: 3, max: 3 } },
 			},
 			isolation: "isolated",
 			budget: { perRunUsd: 5, warnAtUsd: 4, onExceed: "stop" },

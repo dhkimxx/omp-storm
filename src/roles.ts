@@ -109,6 +109,12 @@ export const DEFAULT_WORKERS: Readonly<Record<RoleId, WorkerRange>> = {
 	architect: { min: 1, max: 1 },
 };
 
+/**
+ * The settings a first setup starts from and a short card folds into its defaults line: the one place both read.
+ * Workers default per role ({@link DEFAULT_WORKERS}); rounds default to no limit (an absent field).
+ */
+export const SETUP_DEFAULTS = { priority: "balanced", isolation: "shared", fallbackRole: "implementer" } as const;
+
 /** Highest `workers.max` a config may set. */
 export const MAX_WORKERS = 16;
 
