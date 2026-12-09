@@ -65,7 +65,7 @@ export async function decideProposal(
 	host: DecideHost,
 	state: ProjectState,
 	proposal: Proposal,
-	opts: { warnings?: readonly string[]; context?: string; preflight?: string; notes?: string; notesInfo?: readonly InfoLine[]; extraOptions?: readonly string[] } = {},
+	opts: { warnings?: readonly string[]; context?: string; preflight?: string; notes?: string; notesInfo?: readonly InfoLine[]; extraOptions?: readonly string[]; compact?: boolean } = {},
 ): Promise<Decision> {
 	// A definition nobody can attest is one no approval can cover: offering "승인" would write a record that never holds.
 	const unattested = unattestedRefusal(state.shadows);
@@ -87,6 +87,7 @@ export async function decideProposal(
 		...(opts.notes ? { notes: opts.notes } : {}),
 		...(opts.notesInfo ? { notesInfo: opts.notesInfo } : {}),
 		...(opts.extraOptions ? { extraOptions: opts.extraOptions } : {}),
+		...(opts.compact ? { compact: true } : {}),
 	});
 	if (answer === "cancelled") return { outcome: "cancelled" };
 	if (answer !== "approved") return { outcome: "extra", extra: answer.extra };

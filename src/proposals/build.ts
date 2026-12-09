@@ -100,7 +100,7 @@ export function buildPriority(current: StormConfig, priority: Priority, recs: Ro
 	const kept: string[] = [];
 	for (const [id, role] of Object.entries(next.roles)) {
 		const rec = recs.find((r) => r.role.id === id);
-		const models = rec && recommendedModels(rec);
+		const models = rec && recommendedModels(rec, role);
 		if (!models) {
 			kept.push(roleTitle(id));
 			continue;

@@ -3,7 +3,7 @@ import { unknownFields } from "../config/schema.ts";
 import { formatUsd } from "../policy/spawn.ts";
 import { agentRows, agentStatusSpans, renderAgentRows } from "../report/agents.ts";
 import { PREFLIGHT_HANDS_OFF, preflightItemLines, preflightSummary } from "../report/preflight-text.ts";
-import { ROLE_AGENT_PREFIX, roleTitle, STORM_VERSION, workerRange } from "../roles.ts";
+import { DEFAULT_WORKERS, ROLE_AGENT_PREFIX, ROLES, roleTitle, STORM_VERSION, workerRange } from "../roles.ts";
 import { CHECKOUT_CLEANUP_NOTE, CHECKOUT_PLACEMENT_NOTE, CHECKOUT_SNAPSHOT_NOTE, PLANLESS_PLACEMENT_NOTE, RETAINED_SOURCE_NOTE } from "../runtime/contract-text.ts";
 import { CAPTURE_UNKNOWN_LABEL, WORKER_STOP_LABEL, closeoutBrief } from "../runtime/closeout.ts";
 import { activeMs, goalTotals } from "../runtime/goal.ts";
@@ -326,6 +326,69 @@ export function renderConfigDiff(prev: StormConfig | undefined, next: StormConfi
 		if (info && row.info) info.push({ index, spans: row.info });
 	}
 	return out.join("\n");
+}
+
+/** The head of the one line that carries every setting a first-setup summary folded because it holds the default. */
+export const SUMMARY_DEFAULTS = "그 밖의 설정(기본값)";
+
+/**
+ * Whether a first-setup row only restates a default, so the summary may fold it. Models, efforts, agent definitions,
+ * required checks, jobs, the budget, disabled roles and trials are never folded; cleanup is shown while it is on,
+ * because it deletes records.
+ */
+function foldsAsDefault(field: string, config: StormConfig): boolean {
+	if (field === "우선순위") return config.priority === "balanced";
+	if (field === "추가 라운드") return config.rounds === undefined;
+	if (field === "격리") return config.isolation === "shared";
+	if (field === "실행 중 다른 에이전트") return config.fallbackRole === "implementer";
+	if (field === "문서 정합") return config.docs !== false;
+	if (field === "실행이 끝나면 정리") return config.cleanup !== true;
+	const role = ROLES.find((spec) => field === `${roleTitle(spec.id)} 워커`);
+	if (role === undefined) return false;
+	const range = workerRange(role.id, config.roles[role.id]);
+	const standard = DEFAULT_WORKERS[role.id];
+	return range.min === standard.min && range.max === standard.max;
+}
+
+/**
+ * A new team in a few lines: every role's models and efforts and each setting that differs from the default on its
+ * own line, then every default-valued setting with its value on one line. Nothing the config hash covers is left
+ * out, so the summary can stand beside the approval selector on its own; it is only shorter.
+ */
+export function renderTeamSummary(next: StormConfig, info?: InfoLine[]): string {
+	const rows = diffRows(undefined, next, info !== undefined);
+	const out: string[] = [];
+	const folded = new Set<string>();
+	for (const row of rows) {
+		if (foldsAsDefault(row.field, next)) {
+			folded.add(row.field);
+			continue;
+		}
+		const index = out.length;
+		out.push(row.text);
+		if (info && row.info) info.push({ index, spans: row.info });
+	}
+	if (folded.size) {
+		const index = out.length;
+		const text = `- ${SUMMARY_DEFAULTS}: ${foldedText(folded, next).join(" · ")}`;
+		out.push(text);
+		info?.push({ index, spans: [{ text, tone: "muted" }] });
+	}
+	return out.join("\n");
+}
+
+/** The folded settings in a few words each, every value spelled; the worker ranges in the order of the model lines. */
+function foldedText(fields: ReadonlySet<string>, config: StormConfig): string[] {
+	const parts: string[] = [];
+	if (fields.has("우선순위")) parts.push(`우선순위 ${priorityLabel(config.priority)}`);
+	const workers = ROLES.filter((spec) => fields.has(`${roleTitle(spec.id)} 워커`)).map((spec) => workerText(spec.id, config.roles[spec.id]));
+	if (workers.length) parts.push(`역할별 워커 ${workers.join("·")}`);
+	if (fields.has("추가 라운드")) parts.push("라운드 제한 없음");
+	if (fields.has("격리")) parts.push(ISOLATION[config.isolation]);
+	if (fields.has("실행 중 다른 에이전트")) parts.push("다른 에이전트는 구현 모델");
+	if (fields.has("문서 정합")) parts.push("문서 정합 켬");
+	if (fields.has("실행이 끝나면 정리")) parts.push("정리 끔");
+	return parts;
 }
 
 /** Names of what differs between two configs ("구현 모델", "예산", ...), in diff order without repeats. */

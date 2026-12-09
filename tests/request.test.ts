@@ -489,8 +489,8 @@ describe("changes: priority and workers", () => {
 			...base,
 			priority: "quality",
 			roles: {
-				explorer: { agent: "storm-explorer", models: ["a/x2:low", "b/z2:medium"] },
-				implementer: { agent: "storm-implementer", models: ["a/i2", "c/j2:medium"], workers: { min: 1, max: 3 } },
+				explorer: { agent: "storm-explorer", models: ["a/x2:low", "b/z:low"] },
+				implementer: { agent: "storm-implementer", models: ["a/i2"], workers: { min: 1, max: 3 } },
 				reviewer: { agent: "storm-reviewer", models: ["b/r2:high"] },
 			},
 		});

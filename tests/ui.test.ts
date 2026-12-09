@@ -3,18 +3,13 @@ import { mkdir, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext, ExtensionUiFactory } from "@oh-my-pi/pi-coding-agent";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { defaultFormData } from "@oh-my-pi/pi-coding-agent/tools/html-form/data";
-import { type HtmlForm, parseHtmlForm } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { readAutoDelegation } from "../src/approval/auto.ts";
 import { configHash } from "../src/config/canonical.ts";
 import { configPath, serializeConfig } from "../src/config/store.ts";
 import { approveAndSave, type FlowEnv, hubFlow, resetFlow, setupFlow } from "../src/flows.ts";
 import { APPROVE } from "../src/proposals/present.ts";
-import { ROLES } from "../src/roles.ts";
 import { STORM_MARK } from "../src/view/appearance.ts";
-import { FIELD } from "../src/setup/form.ts";
 import { loadProjectState } from "../src/state.ts";
 import { FULL_VIEW } from "../src/ui/common.ts";
 import { offeredRowLabels } from "../src/ui/rows-select.ts";
@@ -28,7 +23,6 @@ import { runRecord } from "./fixtures.ts";
 import { makeProject, TEAM, type TestProject } from "./support.ts";
 import { mountOverlay, mountWidget, type OverlayView, type TuiView } from "./tui-host.ts";
 
-const PICK_BY_ROLE = "역할별로 고르기";
 
 interface FormAnswer {
 	data: Record<string, string | number | string[]>;
@@ -1085,51 +1079,15 @@ describe("accepting on a small terminal", () => {
 		expect(host.selects[0]?.options).not.toContain(APPROVE);
 	});
 
-	test("the whole role interview on 24 rows: approval only after the full view", async () => {
-		const forms: HtmlForm[] = [];
-		const formDialog = async (html: string): Promise<FormAnswer> => {
-			const form = parseHtmlForm(html);
-			forms.push(form);
-			const data = defaultFormData(form);
-			if (Object.hasOwn(data, FIELD.rounds)) data[FIELD.rounds] = 4;
-			return { data };
-		};
-		const refused = fakeHost({
-			mode: "tui",
-			hasUI: true,
-			rows: 24,
-			answers: [PICK_BY_ROLE, options => (options.includes(APPROVE) ? APPROVE : undefined)],
-			formDialog,
-		});
-		await setupFlow(env, createUiPort(refused.pi, refused.ctx));
-		expect(refused.selects).toHaveLength(2);
-		expect(refused.selects[1]?.options).not.toContain(APPROVE);
-		expect((await loadProjectState(env)).config.status).toBe("missing");
-
-		forms.length = 0;
-		const host = fakeHost({
-			mode: "tui",
-			hasUI: true,
-			rows: 24,
-			answers: [PICK_BY_ROLE, options => options[0], APPROVE],
-			formDialog,
-		});
-		await setupFlow(env, createUiPort(host.pi, host.ctx));
-		const names = forms.map(form => form.fields.map(field => field.name));
-		expect(names.flatMap(fields => fields.filter(name => ROLES.some(role => name === FIELD.primary(role.id))))).toEqual(
-			ROLES.map(role => FIELD.primary(role.id)),
-		);
-		expect(names.some(fields => fields.includes(FIELD.effort))).toBe(true);
-		expect(names.at(-1)).toContain(FIELD.rounds);
-		const state = await loadProjectState(env);
-		const saved = state.config.status === "ok" ? state.config.config : undefined;
-		expect(Object.keys(saved?.roles ?? {})).toHaveLength(5);
-		expect(saved?.cleanup).toBe(true);
-		expect(saved?.rounds).toBe(4);
-		expect(host.overlays).toBe(1);
-		expect(host.selects).toHaveLength(3);
-		expect(host.selects.at(-1)?.options).toContain(APPROVE);
-		expect(await readAutoDelegation(state.sessionDir)).toBe(true);
+	test("on 40 rows the whole first card fits: 승인 leads and nothing is held back", async () => {
+		const dialog = await setupDialog();
+		// Disclosures, the shadow warning, the start check, every model and the defaults line are all in this one card.
+		expect(dialog.context.markdown).toContain("그 밖의 설정(기본값)");
+		const host = fakeHost({ mode: "tui", hasUI: true, rows: 40, answers: [APPROVE] });
+		expect(await createUiPort(host.pi, host.ctx).select(dialog.title, dialog.options, dialog.context)).toBe(APPROVE);
+		expect(host.selects).toHaveLength(1);
+		expect(host.selects[0]?.options[0]).toBe(APPROVE);
+		expect(host.overlays).toBe(0);
 	});
 
 	test("every dialog that approves, restores or deletes names the options that do", async () => {

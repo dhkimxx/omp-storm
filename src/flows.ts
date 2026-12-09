@@ -33,7 +33,8 @@ import { preflightApprovalText } from "./report/preflight-text.ts";
 import { clearLastTeam, lastTeamPath, loadLastTeam, saveLastTeam } from "./approval/last-team.ts";
 import { unapprovedShadows } from "./approval/shadow.ts";
 import { teamSelectors } from "./policy/model-check.ts";
-import { roleTitle } from "./roles.ts";
+import { josa } from "./josa.ts";
+import { ROLES, roleTitle } from "./roles.ts";
 import { type AdjustMenu, type AdjustMenuChoice, type AdjustOutcome, safeLabel, sameAdjustChoice } from "./runtime/adjust.ts";
 import { closeoutHandoff } from "./runtime/closeout.ts";
 import { acquireSessionLease } from "./runtime/lease.ts";
@@ -46,12 +47,13 @@ import { readRunIndex } from "./runtime/run-index.ts";
 import { readQuotaMarks } from "./runtime/state-files.ts";
 import { trialViews } from "./runtime/views.ts";
 import { assertSessionStoreSafe, sessionStateDir, sessionStoreDir } from "./session-scope.ts";
-import { BROWSE, commonSettingsForm, effortForm, FIELD, type FormRetry, interviewRoles, pickedEntry, readRoleChoices, recommendationNotes, type RoleAnswers, roleForm, type SetupFormInput, setupConfig, subagentShares } from "./setup/form.ts";
+import { advancedSettingsForm, type FormRetry, readAdvancedSettings, recommendationNotes } from "./setup/form.ts";
+import { effortRows, entryFor, fallbackWarnings, modelRows, OMP_PICKER, roleActionRows, roleRows, suggestedEffort, type TeamSlot, withModel, withoutFallback, withoutRole, withRole } from "./setup/team-draft.ts";
 import { applySlotPick, entryForPick, modelSlotRows, slotCurrent } from "./setup/model-draft.ts";
 import { type ModelEntry, parseModelEntry } from "./selector.ts";
 import { isApproved, loadProjectState, type ProjectEnv, type ProjectState } from "./state.ts";
 import type { RunRequestResult } from "./tool/host.ts";
-import type { AgentEntry, AnalysisContext, ApprovalScope, ConfigLoad, ExplicitSettings, FormData, InfoLine, LiveRunRecord, ModelInfo, Proposal, ProposalKind, RoleId, RollbackOption, RunRecord, RunSpec, StatusView, StormConfig, TrialView, UiChoiceRow, UiContext, UiPort } from "./types.ts";
+import type { AgentEntry, ApprovalScope, ConfigLoad, Effort, ExplicitSettings, InfoLine, LiveRunRecord, ModelInfo, Proposal, ProposalKind, RoleId, RoleRecommendation, RollbackOption, RunRecord, RunSpec, StatusView, StormConfig, TrialView, UiChoiceRow, UiContext, UiPort } from "./types.ts";
 
 export interface FlowEnv extends ProjectEnv {
 	ompBin: string;
@@ -111,7 +113,7 @@ export interface FlowEnv extends ProjectEnv {
 }
 
 type OkState = ProjectState & { config: Extract<ConfigLoad, { status: "ok" }> };
-type DecideOptions = { warnings?: readonly string[]; context?: string; notes?: string; notesInfo?: readonly InfoLine[]; extraOptions?: readonly string[] };
+type DecideOptions = { warnings?: readonly string[]; context?: string; notes?: string; notesInfo?: readonly InfoLine[]; extraOptions?: readonly string[]; compact?: boolean };
 
 const STALE_ACTION = "대화가 바뀌어 이전 세션의 작업을 적용하지 않았습니다. 새 대화에서 다시 시도하세요.";
 
@@ -222,7 +224,6 @@ function ownerMoved(before: ProjectState, now: ProjectState): boolean {
 /** Said when the session, target, config or shadowing definitions changed while a dialog was open: neither is overwritten. */
 const MOVED = "창이 열려 있는 사이 세션·작업 대상·팀 설정이나 가림 정의가 바뀌어 저장하지 않았습니다. /storm 으로 다시 확인하세요.";
 
-const PICK_BY_ROLE = "역할별로 고르기";
 /** The direct one-slot edit: a native model pick becomes a real diff through the ordinary approval dialog. */
 const EDIT_MODELS = "모델·effort 수정";
 /** Offered on every direct-edit approval; the draft (including earlier edits in the same dialog) stays. */
@@ -237,8 +238,6 @@ function notifySetup(ui: UiPort, decision: Exclude<Decision, { outcome: "extra" 
 	else ui.notify("팀을 설정하지 않았습니다. 바뀐 것이 없습니다.");
 }
 
-const INVALID_FORM = "폼의 값이 계속 올바르지 않아 팀을 설정하지 않았습니다. 바뀐 것이 없습니다.";
-
 /** The explicit switch labels: the first approval initializes the choice, these change it later. */
 const AUTO = { enable: "자동 위임 켜기", disable: "자동 위임 끄기" } as const;
 
@@ -246,13 +245,8 @@ const AUTO = { enable: "자동 위임 켜기", disable: "자동 위임 끄기" }
 type AutoChoice = "on" | "off" | "unset" | "invalid";
 
 /** Shown first in the approval that carries the first local approval's default. */
-const AUTO_DISCLOSURE = [
-	"승인하면 이 세션의 자동 위임이 켜집니다",
-	"",
-	"- 승인한 팀이 이 작업 대상의 작업을 맡습니다. 메인 세션은 읽고 검색하는 일을 직접 하고, 실행이 열린 뒤에는 한 줄 수정 같은 파일 편집도 직접 합니다(쓰는 워커와는 순서가 정해집니다). 큰 수정이나 명령을 돌리는 작업은 팀에 넘깁니다.",
-	"- 일반 대화는 지금처럼 메인 세션에서 이어집니다. 역할별 워커 수, 실행 한도, OMP의 승인 절차는 바뀌지 않습니다.",
-	"- 이 OMP 세션에만 적용됩니다. 다른 세션이나 다른 작업 트리에는 적용되지 않으며, 끄려면 `/storm auto`를 실행하세요.",
-].join("\n");
+const AUTO_DISCLOSURE =
+	"승인하면 이 세션의 자동 위임이 켜집니다: 큰 수정과 명령은 팀에 넘기고, 읽기와 일반 대화는 메인 세션이 그대로 합니다. 자세한 내용과 끄기는 `/storm auto`.";
 
 /** `on`/`off` are saved choices; `unset` has no file; `invalid` is an unreadable file, never turned into a yes here. */
 async function savedAutoChoice(state: ProjectState): Promise<AutoChoice> {
@@ -341,121 +335,154 @@ function autoDelegationMarkdown(state: { enabled: boolean; approved: boolean; in
 	].join("\n");
 }
 
-/** The role form, then an effort page per chosen model, repeated before common settings and approval. */
-async function pickByRole(
-	env: FlowEnv,
-	ui: UiPort,
-	form: NonNullable<UiPort["form"]>,
-	state: ProjectState,
-	ctx: AnalysisContext,
-	input: SetupFormInput,
-	firstApproval: boolean,
-): Promise<boolean> {
-	if (stopIfStale(env, ui)) return false;
-	const pickModel = ui.pickModel?.bind(ui);
-	const browse = pickModel !== undefined;
-	const roles = interviewRoles(input, browse);
-	const selected: RoleAnswers = {};
-	const cancelled = (): boolean => {
-		notifySetup(ui, { outcome: "cancelled" });
-		return false;
-	};
-	const chooseEffort = async (id: RoleId, slot: "주 모델" | "폴백", selector: string, model?: ModelInfo) => {
-		const page = effortForm(input, id, slot, selector, model);
-		let effort: FormData[string] | undefined;
-		if (page) {
-			const answers = await form(page);
-			if (!answers) return undefined;
-			effort = answers[FIELD.effort];
-		}
-		return pickedEntry(input, id, selector, effort, model);
-	};
-	/** A native pick is already a model and effort: no second effort page. Cancelling is not an invalid answer. */
-	const native = async (title: string, id: RoleId, index: number): Promise<ModelEntry | "cancel" | "invalid"> => {
-		const picked = await pickModel?.(title, slotCurrent(input.current?.roles[id], index));
-		if (!picked) return "cancel";
-		const made = entryForPick(picked, title);
+/** The approval card's way into the role editor. */
+const CHANGE_MODELS = "모델 바꾸기";
+/** The approval card's way to the worker ranges and run settings. */
+const ADVANCED = "고급 설정";
+/** The role list's exit row. */
+const DONE_ROW = "done";
+
+/** What the team editor offers besides the draft: Storm's candidates per role and the catalog that names efforts. */
+interface EditorTools {
+	recs: readonly RoleRecommendation[];
+	catalog: readonly ModelInfo[];
+}
+
+/**
+ * One model for a role slot, then that model's effort at once: Storm's candidates (★ the recommendation) and, where
+ * the host has it, omp's own picker. Only efforts the model supports are offered. Undefined when the user backed out.
+ */
+async function chooseModel(env: FlowEnv, ui: UiPort, draft: StormConfig, id: RoleId, slot: TeamSlot, tools: EditorTools): Promise<ModelEntry | undefined> {
+	const title = `${roleTitle(id)} · ${slot === "primary" ? "모델" : "폴백"}`;
+	const rows = modelRows(tools.recs, draft, id, slot, tools.catalog, ui.pickModel !== undefined);
+	if (!rows.length) {
+		ui.notify(`${roleTitle(id)}: 고를 수 있는 모델이 없습니다. omp에서 Provider에 로그인했는지 확인하세요.`, "warning");
+		return undefined;
+	}
+	const value = await selectChoiceRow(ui, `${title}${josa(title, "을/를")} 고르세요`, rows);
+	if (stopIfStale(env, ui) || value === undefined) return undefined;
+	let selector = value;
+	let efforts: readonly Effort[] = tools.catalog.find((model) => model.selector === value)?.efforts ?? [];
+	if (value === OMP_PICKER) {
+		const pick = await ui.pickModel?.(title, slotCurrent(draft.roles[id], slot === "primary" ? 0 : 1));
+		if (stopIfStale(env, ui) || !pick) return undefined;
+		const made = entryForPick(pick, title);
 		if ("error" in made) {
 			ui.notify(made.error, "warning");
-			return "invalid";
+			return undefined;
 		}
-		return made.entry;
-	};
-	for (const [index, id] of roles.entries()) {
-		const title = roleTitle(id);
-		let retry: FormRetry | undefined;
-		let invalid = 0;
-		while (true) {
-			const answers = await form(roleForm(input, id, browse, index + 1, roles.length, retry));
-			if (!answers) return cancelled();
-			if (stopIfStale(env, ui)) return false;
-			const choices = readRoleChoices(input, id, browse, answers);
-			if ("errors" in choices) {
-				if (++invalid >= FORM_TRIES) {
-					ui.notify(INVALID_FORM, "warning");
-					return false;
-				}
-				retry = { answers, errors: choices.errors };
-				continue;
-			}
-			if ("disabled" in choices) {
-				selected[id] = choices;
-				break;
-			}
-			retry = { answers, errors: [] };
-			let primary: ModelEntry;
-			if (choices.primary === BROWSE) {
-				const picked = await native(`${title} · 주 모델`, id, 0);
-				if (stopIfStale(env, ui)) return false;
-				if (picked === "cancel" || picked === "invalid") continue;
-				primary = picked;
-			} else {
-				const entry = await chooseEffort(id, "주 모델", choices.primary);
-				if (stopIfStale(env, ui)) return false;
-				if (!entry) return cancelled();
-				primary = entry;
-			}
-			let fallback: ModelEntry | undefined;
-			if (choices.fallback !== undefined) {
-				let entry: ModelEntry | undefined;
-				if (choices.fallback === BROWSE) {
-					const picked = await native(`${title} · 폴백`, id, 1);
-					if (stopIfStale(env, ui)) return false;
-					if (picked === "cancel" || picked === "invalid") continue;
-					entry = picked;
-				} else if (choices.fallback !== primary.selector) {
-					entry = await chooseEffort(id, "폴백", choices.fallback);
-					if (stopIfStale(env, ui)) return false;
-					if (!entry) return cancelled();
-				}
-				// The form says the same model in both slots means no fallback.
-				if (entry && entry.selector !== primary.selector) fallback = entry;
-			}
-			selected[id] = { primary, ...(fallback ? { fallback } : {}), workers: choices.workers };
-			break;
+		// omp's sheet picks the model and its effort together; only a pick left on Auto asks for the effort next.
+		if (pick.effort !== undefined) return made.entry;
+		selector = pick.model.selector;
+		efforts = pick.model.efforts;
+	}
+	if (!efforts.length) return { selector };
+	const suggested = suggestedEffort(tools.recs, draft, id, selector, efforts);
+	const effort = await selectChoiceRow(ui, `${visible(selector)} · effort를 고르세요`, effortRows(efforts, suggested));
+	if (stopIfStale(env, ui) || effort === undefined) return undefined;
+	return entryFor(selector, effort, efforts);
+}
+
+/** One role's menu: its model, its fallback (added only on request), or switching an optional role off or on. */
+async function editRole(env: FlowEnv, ui: UiPort, draft: StormConfig, id: RoleId, tools: EditorTools): Promise<StormConfig | undefined> {
+	const action = await selectChoiceRow(ui, roleTitle(id), roleActionRows(draft, id));
+	if (stopIfStale(env, ui) || action === undefined || action === "back") return undefined;
+	if (action === "drop-fallback") return withoutFallback(draft, id);
+	if (action === "disable") return withoutRole(draft, id);
+	const slot: TeamSlot = action === "add-fallback" || action === "fallback" ? "fallback" : "primary";
+	const entry = await chooseModel(env, ui, draft, id, slot, tools);
+	if (!entry) return undefined;
+	if (action === "enable") return withRole(draft, id, entry);
+	const made = withModel(draft, id, slot, entry);
+	if ("error" in made) {
+		ui.notify(made.error, "warning");
+		return undefined;
+	}
+	return made.config;
+}
+
+/** The role list until 「완료」: returns the edited draft, or undefined when nothing changed. Nothing is saved here. */
+async function editRoles(env: FlowEnv, ui: UiPort, base: StormConfig, tools: EditorTools): Promise<StormConfig | undefined> {
+	let draft = base;
+	let changed = false;
+	for (;;) {
+		const choice = await selectChoiceRow(ui, "바꿀 역할을 고르세요", [...roleRows(draft), { value: DONE_ROW, label: "완료" }]);
+		if (stopIfStale(env, ui)) return undefined;
+		const id = ROLES.find((role) => role.id === choice)?.id;
+		if (id === undefined) return changed ? draft : undefined;
+		const next = await editRole(env, ui, draft, id, tools);
+		if (next) {
+			draft = next;
+			changed = true;
 		}
 	}
+}
+
+/** 「고급 설정」: worker ranges and run settings in one form; undefined when cancelled or never valid. */
+async function editAdvanced(env: FlowEnv, ui: UiPort, form: NonNullable<UiPort["form"]>, draft: StormConfig): Promise<StormConfig | undefined> {
 	let retry: FormRetry | undefined;
 	for (let attempt = 0; attempt < FORM_TRIES; attempt++) {
-		const answers = await form(commonSettingsForm(input, retry));
-		if (!answers) return cancelled();
-		if (stopIfStale(env, ui)) return false;
-		const built = setupConfig(input, selected, answers);
-		if ("errors" in built) {
-			retry = { answers, errors: built.errors };
+		const answers = await form(advancedSettingsForm(draft, retry));
+		if (stopIfStale(env, ui) || !answers) return undefined;
+		const read = readAdvancedSettings(draft, answers);
+		if ("errors" in read) {
+			retry = { answers, errors: read.errors };
 			continue;
 		}
-		const decision = await decideOwned(env, ui, state, { kind: "setup", summary: "역할별로 고른 팀", config: built.config }, {
-			warnings: [...ctx.detection(env.activeTools).warnings, ...ctx.analysis.warnings, ...built.warnings, ...modelWarnings(built.config, ctx)],
-			context: [...(firstApproval ? [AUTO_DISCLOSURE] : []), targetScopeLine(state.repo.root)].join("\n\n"),
+		return read.config;
+	}
+	ui.notify("고급 설정의 값이 계속 올바르지 않아 바꾸지 않았습니다.", "warning");
+	return undefined;
+}
+
+interface DraftApproval {
+	state: ProjectState;
+	kind: ProposalKind;
+	summary: string;
+	context: string;
+	warnings: (config: StormConfig) => readonly string[];
+	tools: EditorTools;
+	notes?: string;
+	notesInfo?: InfoLine[];
+}
+
+/**
+ * The approval card for a draft, with its two ways to change it (모델 바꾸기, 고급 설정), until the user approves or
+ * leaves. Every change comes back to the same card; only its exact 「승인」 writes. True once approved.
+ */
+async function approveDraft(env: FlowEnv, ui: UiPort, base: StormConfig, opts: DraftApproval): Promise<boolean> {
+	const form = ui.form?.bind(ui);
+	const changes = [CHANGE_MODELS, ...(form ? [ADVANCED] : [])];
+	let draft = base;
+	for (;;) {
+		const decision = await decideOwned(env, ui, opts.state, { kind: opts.kind, summary: opts.summary, config: draft }, {
+			warnings: opts.warnings(draft),
+			context: opts.context,
+			...(opts.notes ? { notes: opts.notes } : {}),
+			...(opts.notesInfo ? { notesInfo: opts.notesInfo } : {}),
+			compact: true,
+			extraOptions: changes,
 		});
 		if (!decision) return false;
-		// No extra option was offered.
-		if (decision.outcome !== "extra") notifySetup(ui, decision);
-		return decision.outcome === "approved";
+		let choice: string | undefined;
+		if (decision.outcome === "extra") choice = decision.extra;
+		else if (decision.outcome === "unchanged") {
+			// The draft is the approved team: nothing to approve, but it can still be changed from here.
+			choice = await ui.select("지금 승인된 팀과 같습니다", [...changes, MENU.close], {
+				title: `${STORM_MARK} · 팀 제안`,
+				markdown: `- ${visible(teamSummaryLine(draft))}`,
+			});
+			if (stopIfStale(env, ui)) return false;
+		} else {
+			notifySetup(ui, decision);
+			return decision.outcome === "approved";
+		}
+		const edited =
+			choice === CHANGE_MODELS ? await editRoles(env, ui, draft, opts.tools) : choice === ADVANCED && form ? await editAdvanced(env, ui, form, draft) : "leave";
+		if (edited === "leave") return false;
+		if (stopIfStale(env, ui)) return false;
+		if (edited) draft = edited;
 	}
-	ui.notify(INVALID_FORM, "warning");
-	return false;
 }
 
 interface SlotEditOptions {
@@ -544,10 +571,10 @@ async function editModelSlots(env: FlowEnv, ui: UiPort, base: StormConfig, opts:
 }
 
 /**
- * Setup and re-setup, without the model: Storm computes the recommended team (what the user chose before carries
- * over) and shows it in the approval dialog. "승인" saves it; where the host draws forms, "역할별로 고르기" opens the
- * interview instead. The first approval for this target in this session turns automatic delegation on after the team is saved.
- * Nothing reaches the main session.
+ * Setup and re-setup, without the model: Storm computes the recommended team (one model per role; a fallback the user
+ * had stays) and shows it as a short card. 「승인」 saves it; 「모델 바꾸기」 opens the role editor (a model, then its
+ * effort), 「고급 설정」 the worker ranges and run settings, and both come back to the card. The first approval for
+ * this target in this session turns automatic delegation on after the team is saved. Nothing reaches the main session.
  */
 export async function setupFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 	const state = await loadProjectState(env);
@@ -564,99 +591,47 @@ export async function setupFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 	const current = state.config.status === "ok" ? state.config.config : undefined;
 	const priority = current ? teamPriority(current) : "balanced";
 	const recs = ctx.recommend(priority);
-	const proposed = recommendedConfig(recs, priority, current);
-	const form = ui.form?.bind(ui);
-	/** The native picker makes the one-slot edit possible without a form. */
-	const canPick = ui.pickModel !== undefined;
-	const input: SetupFormInput = {
-		recs,
-		proposed,
-		...(current ? { current } : {}),
-		models: ctx.available,
-		usage: subagentShares(ctx.analysis),
-	};
+	let proposed = recommendedConfig(recs, priority, current);
+	const tools: EditorTools = { recs, catalog: ctx.available };
 	const checked = validateConfig(proposed);
 	if (!checked.config) {
-		if (form && ui.pickModel && ctx.available.some((model) => model.available && model.supportsTools)) {
-			const choice = await ui.select("Storm 추천 팀을 만들 수 없습니다", [PICK_BY_ROLE, CANCEL], {
-				title: `${STORM_MARK} · 팀 제안`,
-				markdown: checked.errors.map((error) => `- ${error}`).join("\n"),
-			});
-			if (stopIfStale(env, ui)) return;
-			if (choice === PICK_BY_ROLE && (await pickByRole(env, ui, form, state, ctx, input, firstApproval))) {
-				await activateAutoAfterApproval(env, state, ui, firstApproval);
-			} else if (choice !== PICK_BY_ROLE) notifySetup(ui, { outcome: "cancelled" });
-		} else {
+		if (!ctx.available.some((model) => model.available && model.supportsTools)) {
 			ui.notify(`지금 쓸 수 있는 모델로는 팀을 추천할 수 없습니다(${checked.errors.join("; ")}). omp에서 Provider에 로그인한 뒤 다시 /storm 을 실행하세요.`, "warning");
+			return;
 		}
-		return;
+		// Storm could not fill every role from the models on hand; the editor can, one role at a time.
+		const choice = await ui.select("Storm 추천 팀을 만들 수 없습니다", [CHANGE_MODELS, CANCEL], {
+			title: `${STORM_MARK} · 팀 제안`,
+			markdown: checked.errors.map((error) => `- ${error}`).join("\n"),
+		});
+		if (stopIfStale(env, ui)) return;
+		const edited = choice === CHANGE_MODELS ? await editRoles(env, ui, proposed, tools) : undefined;
+		if (stopIfStale(env, ui)) return;
+		if (!edited) {
+			notifySetup(ui, { outcome: "cancelled" });
+			return;
+		}
+		proposed = edited;
 	}
 	// What "승인" switches on beyond the models comes first after the auto-delegation disclosure: a small terminal cuts the panel from the end.
 	const cleanupNotice =
 		proposed.cleanup === true && current?.cleanup !== true
-			? `「실행이 끝나면 정리」가 켜집니다: 실행이 끝날 때마다 최근 3개를 뺀 Storm 실행의 끝난 서브에이전트 omp 기록을 지웁니다. 끄려면 ${form ? `「${PICK_BY_ROLE}」에서` : "승인한 뒤 `/storm <요청>` 으로"} 끄세요.`
+			? `「실행이 끝나면 정리」가 켜집니다: 실행이 끝날 때마다 최근 3개를 뺀 Storm 실행의 끝난 서브에이전트 omp 기록을 지웁니다(끄기: 「${ui.form ? ADVANCED : "승인한 뒤 /storm <요청>"}」).`
 			: "";
 	const context = [
 		firstApproval ? AUTO_DISCLOSURE : "",
 		targetScopeLine(state.repo.root),
 		cleanupNotice,
 		state.config.status === "invalid" ? "이 세션의 팀 설정에 오류가 있어 새로 만듭니다." : "",
-		form
-			? ""
-			: canPick
-				? `이 환경에서는 역할별로 고르는 폼을 그릴 수 없습니다. 「${EDIT_MODELS}」 항목으로 모델만 바꿀 수 있습니다.`
-				: "이 환경에서는 역할별로 고르는 폼을 그릴 수 없습니다. 승인한 뒤 `/storm <요청>` 으로 바꾸세요.",
 	]
 		.filter(Boolean)
-		.join("\n\n");
+		// One sentence each, on consecutive lines: the short card has to fit beside the selector.
+		.join("\n");
 	const notesInfo: InfoLine[] = [];
 	const notes = recommendationNotes(recs, proposed, notesInfo);
 	const summary = current ? "Storm 추천 팀으로 다시 설정" : "Storm 추천 팀";
-	const warnings = (config: StormConfig) => [...ctx.detection(env.activeTools).warnings, ...ctx.analysis.warnings, ...modelWarnings(config, ctx)];
-	const extras = [...(canPick ? [EDIT_MODELS] : []), ...(form ? [PICK_BY_ROLE] : [])];
-	const decision = await decideOwned(env, ui, state, { kind: "setup", summary, config: proposed }, {
-		warnings: warnings(proposed),
-		context,
-		notes,
-		notesInfo,
-		...(extras.length ? { extraOptions: extras } : {}),
-	});
-	if (!decision) return;
-	/** Both direct-edit routes approve through the ordinary dialog; only the exact approval turns auto on. */
-	const edit = async (): Promise<void> => {
-		if (await editModelSlots(env, ui, proposed, { state, summary, context, warnings })) {
-			await activateAutoAfterApproval(env, state, ui, firstApproval);
-		}
-	};
-	if (decision.outcome === "unchanged") {
-		// The recommendation is the approved team, so there is nothing to approve; direct edit and role by role stay open.
-		if (!form && !canPick) {
-			notifySetup(ui, decision);
-			return;
-		}
-		const options = [...(canPick ? [EDIT_MODELS] : []), ...(form ? [PICK_BY_ROLE] : []), MENU.close];
-		const choice = await ui.select("Storm 추천 팀이 지금 승인된 팀과 같습니다", options, {
-			title: `${STORM_MARK} · 팀 제안`,
-			markdown: notes,
-			info: notesInfo,
-		});
-		if (stopIfStale(env, ui)) return;
-		if (choice === EDIT_MODELS) await edit();
-		else if (choice === PICK_BY_ROLE && form && (await pickByRole(env, ui, form, state, ctx, input, firstApproval))) {
-			await activateAutoAfterApproval(env, state, ui, firstApproval);
-		}
-		return;
-	}
-	if (decision.outcome !== "extra") {
-		notifySetup(ui, decision);
-		if (decision.outcome === "approved") await activateAutoAfterApproval(env, state, ui, firstApproval);
-		return;
-	}
-	if (decision.extra === EDIT_MODELS) {
-		await edit();
-		return;
-	}
-	if (decision.extra === PICK_BY_ROLE && form && (await pickByRole(env, ui, form, state, ctx, input, firstApproval))) {
+	const warnings = (config: StormConfig) => [...ctx.detection(env.activeTools).warnings, ...ctx.analysis.warnings, ...modelWarnings(config, ctx), ...fallbackWarnings(config)];
+	if (await approveDraft(env, ui, proposed, { state, kind: "setup", summary, context, warnings, tools, notes, notesInfo })) {
 		await activateAutoAfterApproval(env, state, ui, firstApproval);
 	}
 }
@@ -1390,7 +1365,7 @@ export async function hubFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
  */
 async function settingsFlow(env: FlowEnv, ui: UiPort, state: OkState, rollbacks: readonly RollbackOption[]): Promise<boolean> {
 	const rows: UiChoiceRow[] = [];
-	if (ui.pickModel) rows.push({ value: HUB.editModels, label: EDIT_MODELS });
+	rows.push({ value: HUB.editModels, label: EDIT_MODELS });
 	rows.push({ value: HUB.models, label: MENU.models });
 	rows.push({ value: HUB.setup, label: MENU.setup });
 	if (rollbacks.length) rows.push({ value: HUB.rollback, label: MENU.rollback });
@@ -1402,13 +1377,30 @@ async function settingsFlow(env: FlowEnv, ui: UiPort, state: OkState, rollbacks:
 		markdown: [`- ${visible(teamSummaryLine(state.config.config))}`, `- ${scope}`].join("\n"),
 	});
 	if (stopIfStale(env, ui)) return false;
-	// The approved team as it is, never a recommendation: this change only replaces the picked slot.
-	if (choice === HUB.editModels) await editModelSlots(env, ui, state.config.config, { state, summary: EDIT_MODELS, context: scope });
+	// The approved team as it is, never a recommendation: the editor changes only what the user picks.
+	if (choice === HUB.editModels) await editApprovedTeam(env, ui, state, scope);
 	else if (choice === HUB.models) await modelsFlow(env, ui);
 	else if (choice === HUB.setup) await setupFlow(env, ui);
 	else if (choice === HUB.rollback) await rollbackFlow(env, ui, state, rollbacks);
 	else if (choice === HUB.reset) return resetFlow(env, ui);
 	return false;
+}
+
+/** 설정 → 「모델·effort 수정」: the approved team in the role editor and the approval card, with Storm's candidates. */
+async function editApprovedTeam(env: FlowEnv, ui: UiPort, state: OkState, scope: string): Promise<void> {
+	const ctx = await prepareAnalysis(env, ui);
+	if (stopIfStale(env, ui)) return;
+	const config = state.config.config;
+	const tools: EditorTools = { recs: ctx.recommend(teamPriority(config)), catalog: ctx.available };
+	// Straight into the role list: the approved team needs no approval until something in it changed.
+	const edited = await editRoles(env, ui, config, tools);
+	if (stopIfStale(env, ui)) return;
+	if (!edited) {
+		ui.notify("모델·effort를 바꾸지 않았습니다.");
+		return;
+	}
+	const warnings = (draft: StormConfig) => [...modelWarnings(draft, ctx), ...fallbackWarnings(draft)];
+	await approveDraft(env, ui, edited, { state, kind: "reselect", summary: EDIT_MODELS, context: scope, warnings, tools });
 }
 
 /**
