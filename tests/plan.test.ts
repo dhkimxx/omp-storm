@@ -282,6 +282,16 @@ describe("validatePlan", () => {
 		expect(one({ files: files(MAX_LANE_FILES + 1) }).errors.some((error) => error.includes("files"))).toBe(true);
 		// A file path had no bound before this change and gains none: only the total plan size limits one.
 		expect(one({ files: ["x".repeat(MAX_RESULT_PATH + 1)] }).errors).toEqual([]);
+		// Each entry is an exact work-tree path, held to a result path's rules now rather than failing the first spawn.
+		const refused = (file: string) => one({ files: ["ok/a.ts", file] }).errors;
+		expect(refused("notes/run/**")).toEqual([expect.stringMatching(/^plan\.lanes\[0\]\.files\[1\]: glob/)]);
+		expect(refused("src/*.ts")[0]).toContain("정확한 상대 경로");
+		expect(refused("a?.ts")[0]).toContain("glob");
+		for (const unsafe of ["/abs/a.ts", "~/a.ts", "src/", "./a.ts", "src/../a.ts", ".git/config", "src/.omp/x", "a\\b.ts", " a.ts"]) {
+			expect(refused(unsafe)).toHaveLength(1);
+		}
+		expect(refused(".git/config")[0]).toContain("쓰기 범위로 지정할 수 없습니다");
+		expect(one({ files: [".local-ops/notes/run.md", "src/plan"] }).errors).toEqual([]);
 		expect(one({}, `  ${"n".repeat(MAX_LANE_TEXT)}  `).plan!.note).toHaveLength(MAX_LANE_TEXT);
 		expect(one({}, "x".repeat(MAX_LANE_TEXT + 1)).errors.some((error) => error.includes("note"))).toBe(true);
 	});

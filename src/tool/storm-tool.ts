@@ -120,7 +120,7 @@ function stormParams(z: Zod): StormToolSchema {
 							kind: z.enum(LANE_KINDS).describe("explore|code|run|review|design"),
 							role: z.enum(ROLE_IDS).optional().describe("lane role"),
 							job: z.string().max(MAX_CHECK_NAME_LENGTH).optional().describe("approved job name"),
-							files: z.array(z.string()).max(MAX_LANE_FILES).optional().describe("Files the lane may change"),
+							files: z.array(z.string()).max(MAX_LANE_FILES).optional().describe("Exact work-tree-relative paths of the files the lane may change, one per entry; no globs (* ?)"),
 							goal: z.string().max(MAX_LANE_TEXT).optional().describe("what the lane delivers"),
 							isolationReason: z
 								.string()

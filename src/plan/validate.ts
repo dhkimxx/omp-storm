@@ -188,13 +188,13 @@ function resultContains(value: unknown, path: string, errors: string[]): string 
  * Storm's own `.git`/`.omp` segments are protected. The value is returned unchanged, never normalized: two spellings
  * never silently become the same requirement.
  */
-function resultPath(value: unknown, path: string, errors: string[]): string | undefined {
+function resultPath(value: unknown, path: string, errors: string[], what = "결과로", max = MAX_RESULT_PATH): string | undefined {
 	if (typeof value !== "string") {
 		errors.push(`${path}: 문자열이어야 합니다`);
 		return undefined;
 	}
-	if (value.length > MAX_RESULT_PATH) {
-		errors.push(`${path}: ${MAX_RESULT_PATH}자 이하여야 합니다`);
+	if (value.length > max) {
+		errors.push(`${path}: ${max}자 이하여야 합니다`);
 		return undefined;
 	}
 	if (!value || value.trim() !== value) {
@@ -215,10 +215,28 @@ function resultPath(value: unknown, path: string, errors: string[]): string | un
 		return undefined;
 	}
 	if (segments.some((segment) => segment === ".git" || segment === ".omp")) {
-		errors.push(`${path}: .git 또는 .omp 내부 경로는 결과로 지정할 수 없습니다`);
+		errors.push(`${path}: .git 또는 .omp 내부 경로는 ${what} 지정할 수 없습니다`);
 		return undefined;
 	}
 	return value;
+}
+
+/**
+ * A lane's `files` are its write scope and the files a pathless change is judged by, so each is held to a result path's
+ * rules here, where the director can still fix it, instead of failing the lane's first spawn. A glob names no file: the
+ * write scope compares exact paths, and a pathless change fingerprints each listed file.
+ */
+function laneFiles(files: readonly string[], path: string, errors: string[]): boolean {
+	for (const [index, file] of files.entries()) {
+		const at = `${path}.files[${index}]`;
+		if (/[*?]/.test(file)) {
+			errors.push(`${at}: glob(* ?)은 쓸 수 없습니다. 레인이 바꿀 파일의 작업 트리 기준 정확한 상대 경로를 하나씩 나열하세요`);
+			return false;
+		}
+		// A file path has no length bound of its own: only the plan's total size limits one.
+		if (resultPath(file, at, errors, "쓰기 범위로", Number.POSITIVE_INFINITY) === undefined) return false;
+	}
+	return true;
 }
 
 /** A result's check names one check already in the config that `validatePlan` was given; never a command line. */
@@ -497,6 +515,7 @@ export function validatePlan(config: StormConfig, input: unknown, now: number): 
 				errors.push(`${path}.files: 파일 ${MAX_LANE_FILES}개 이하여야 합니다`);
 				return;
 			}
+			if (!laneFiles(list, path, errors)) return;
 		}
 		const job = l.job;
 		if (job !== undefined && (kind !== "run" || typeof job !== "string" || !config.jobs?.some(candidate => candidate.name === job))) {
