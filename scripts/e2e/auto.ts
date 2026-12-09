@@ -71,9 +71,11 @@ const OLD_PROMPT = "자동 위임을 켤까요?";
 const CHOICE_FILE = "auto-delegation.json";
 
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
-/** RPC UI capable hosts can additionally offer the role interview in the same approval. */
+/** What the short card offers: approval, the role model editor, cancel, and the advanced form where the host draws one. */
+const CHANGE_MODELS = "모델 바꾸기";
+const ADVANCED = "고급 설정";
 const setupOptions = (options: readonly string[] | undefined): boolean =>
-	same(options, [APPROVE, CANCEL]) || same(options, [APPROVE, "역할별로 고르기", CANCEL]);
+	same(options, [APPROVE, CHANGE_MODELS, CANCEL]) || same(options, [APPROVE, CHANGE_MODELS, ADVANCED, CANCEL]);
 const reports = (frames: readonly Frame[]): string[] => frames.filter(frame => customMessage(frame) === "storm-report").map(frame => JSON.stringify(frame));
 
 async function session<T>(answer: Answer, exercise: (rpc: Rpc, files: StormFiles) => Promise<T>, options: { fresh?: boolean } = {}): Promise<T> {
