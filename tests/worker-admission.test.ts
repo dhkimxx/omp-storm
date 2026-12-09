@@ -109,7 +109,7 @@ const resolve = (over: {
  * at its cap without going through the cap check. They are records, not fixtures of the reading side: the housekeeping
  * under test reads them from disk like any other writer's.
  */
-const fillRecords = async (count: number, options: { prefix?: string; expired?: boolean } = {}): Promise<void> => {
+const fillRecords = async (count: number, options: { prefix?: string; expired?: boolean; build?: string } = {}): Promise<void> => {
 	const dir = join(agentDir, "storm", "admissions");
 	await mkdir(dir, { recursive: true });
 	const now = Date.now();
@@ -119,7 +119,7 @@ const fillRecords = async (count: number, options: { prefix?: string; expired?: 
 		const key = workerAdmissionKey(artifacts, parentId, filler);
 		const record = {
 			schema: "storm.worker-admission/v2",
-			build: buildId(),
+			build: options.build ?? buildId(),
 			key,
 			runId: `${prefix}-run`,
 			sessionId: "main-session",
@@ -717,6 +717,58 @@ describe("worker admission records", () => {
 		await expect(admit({ childId: "Over" })).rejects.toThrow(/보관 중인 자식 권한 기록이 너무 많습니다/);
 		expect(await recordCount()).toBe(MAX_ADMISSION_RECORDS);
 		expect((await readWorkerAdmission({ agentDir, artifactRoot: artifacts, parentId, childId: "Over" })).kind).toBe("missing");
+	});
+
+	test("another build's records hold their place until they expire, then give it back at the cap", async () => {
+		const dir = join(agentDir, "storm", "admissions");
+		const names = async (): Promise<string[]> => (await readdir(dir)).filter(name => /^[0-9a-f]{64}\.json$/.test(name));
+		const recordOf = (prefix: string, index = 0) => join(dir, `${workerAdmissionKey(artifacts, parentId, `${prefix}-${index}`)}.json`);
+		// Every update leaves the previous build's records behind; once expired they grant nothing in any build.
+		await fillRecords(MAX_ADMISSION_RECORDS - 1, { prefix: "older", build: "older-build", expired: true });
+		await fillRecords(1, { prefix: "sharing", build: "older-build" });
+		await admit({ childId: "AtCap" });
+		// The one scan at the cap frees every expired one, not just the place this writer needs.
+		expect(await names()).toHaveLength(2);
+		expect(await lstat(recordOf("older")).catch(() => undefined)).toBeUndefined();
+		// An unexpired one may still be another build's live authority: it is kept, read as nothing, and counted.
+		expect((await lstat(recordOf("sharing"))).isFile()).toBe(true);
+		expect((await readWorkerAdmission({ agentDir, artifactRoot: artifacts, parentId, childId: "sharing-0" })).kind).toBe("invalid");
+		for (const name of await names()) await rm(join(dir, name));
+		await fillRecords(MAX_ADMISSION_RECORDS, { prefix: "sharing", build: "older-build" });
+		await expect(admit({ childId: "Over" })).rejects.toThrow(/보관 중인 자식 권한 기록이 너무 많습니다/);
+		expect(await names()).toHaveLength(MAX_ADMISSION_RECORDS);
+	});
+
+	test("another build's markers are cleared once their writer is gone and they are over, never while it may write", async () => {
+		const runs = join(agentDir, "storm", "admissions", "runs");
+		await admit();
+		const [own] = (await readdir(runs)).filter(name => name.endsWith(".json"));
+		const marker = JSON.parse(await readFile(join(runs, own!), "utf8")) as Record<string, unknown>;
+		const day = 24 * 3_600_000;
+		const old = new Date(Date.now() - 2 * day);
+		/** Another session's slot, as another build left it. */
+		const leave = async (name: string, over: Record<string, unknown>, aged = true): Promise<string> => {
+			const file = join(runs, `${name.repeat(64)}.json`);
+			await writeFile(file, JSON.stringify({ ...marker, key: name.repeat(64), runId: `run-${name}`, build: "older-build", ...over }));
+			if (aged) await utimes(file, old, old);
+			return file;
+		};
+		const gone = await leave("a", { host: DEAD_PROCESS, revokedAt: Date.now() - 2 * day });
+		const expired = await leave("b", { host: DEAD_PROCESS, expiresAt: Date.now() - 1 });
+		const legacy = await leave("c", { host: undefined, revokedAt: Math.round(performance.timeOrigin) - 60_000 });
+		const live = await leave("d", { host: processKey(), revokedAt: Date.now() - 2 * day });
+		const recent = await leave("e", { host: DEAD_PROCESS, revokedAt: Date.now() }, false);
+		const open = await leave("f", { host: DEAD_PROCESS });
+		// The next marker write is what sweeps the store.
+		await revokeWorkerAdmissions(agentDir, { runId });
+		await admit({ runId: "run-next", childId: "Next" });
+		const exists = async (file: string): Promise<boolean> => (await lstat(file).catch(() => undefined)) !== undefined;
+		expect(await exists(gone)).toBe(false);
+		expect(await exists(expired)).toBe(false);
+		expect(await exists(legacy)).toBe(false);
+		expect(await exists(live)).toBe(true);
+		expect(await exists(recent)).toBe(true);
+		expect(await exists(open)).toBe(true);
 	});
 
 	test("two writers that both see one free place cannot both cross the cap", async () => {

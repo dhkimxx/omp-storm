@@ -1003,6 +1003,29 @@ async function removeObsoleteRecordIf(dir: string, file: string, expectedMtimeMs
 }
 
 /**
+ * Another build's record whose own lifetime is over: no build grants anything from an expired record, so it is
+ * housekeeping's to remove. Read leniently, with only the fields every release since v2 has written, because an older
+ * build's record need not pass this build's full shape check.
+ */
+function foreignExpired(value: unknown, now: number): boolean {
+	return isRecord(value) && value.schema === WORKER_ADMISSION_SCHEMA && typeof value.build === "string" && value.build !== buildId() &&
+		typeof value.expiresAt === "number" && Number.isFinite(value.expiresAt) && value.expiresAt < now;
+}
+
+/** Removes one expired record of another build under its lock, only while it is still the file the scan read. */
+async function removeForeignRecordIf(dir: string, file: string, expectedMtimeMs: number, now: number): Promise<boolean> {
+	const key = path.basename(file, ".json");
+	return withRecordLock(dir, key, async () => {
+		const info = await lstat(file).catch(() => undefined);
+		if (info === undefined || !info.isFile() || info.mtimeMs !== expectedMtimeMs) return false;
+		const read = await readRecordFile(file);
+		if (read.kind !== "value" || !foreignExpired(read.value, now)) return false;
+		await rm(file, { force: true });
+		return true;
+	});
+}
+
+/**
  * Removes one run marker under the marker's lock, only while it is still the same marker the scan read (build, key, run
  * and creation time) and `due` says so of the current one. A marker removed bare could delete the live marker its own
  * session rewrote in that instant (RF6o case 5).
@@ -1064,8 +1087,14 @@ async function prune(dir: string, now: number, admittedNames?: readonly string[]
 				}
 				continue;
 			}
-			// A record of another build, or one this build cannot read, is never removed; it still occupies a place in
-			// the store, so it holds against the cap and this writer fails closed if the store cannot make room.
+			// A record of another build is never read or changed as this build's. Once it has expired it grants nothing in
+			// any build, so it gives its place back: without that, every update would leave its records holding the cap
+			// for good, and the store would end by refusing every spawn. Until then it holds against the cap, as does a
+			// record this build cannot read, and this writer fails closed if the store cannot make room.
+			if (foreignExpired(value, now)) {
+				if (await removeForeignRecordIf(dir, file, info.mtimeMs, now)) remaining--;
+				continue;
+			}
 			if (value === undefined || !isAdmission(value) || value.build !== buildId()) continue;
 			const record = value;
 			const closed = record.revokedAt !== undefined || record.endedAt !== undefined;
@@ -1399,8 +1428,16 @@ async function pruneRunMarkers(dir: string, now: number): Promise<void> {
 			if (now - info.mtimeMs > ACTIVE_TTL_MS) await removeObsoleteRecordIf(root, file, info.mtimeMs, OBSOLETE_RUN_SCHEMAS);
 			continue;
 		}
-		// Another build's marker, or one this build cannot read: never removed, never counted.
-		if (value === undefined || !isRunMarker(value) || value.build !== buildId()) continue;
+		// Another build's marker is never counted. It is removed only once the process image that wrote it is gone and
+		// it is closed past a day or expired, the same lifetimes this build's markers get; one this build cannot read
+		// is never removed.
+		if (value !== undefined && isRunMarker(value) && value.build !== buildId()) {
+			const foreign = value;
+			const due = (marker: WorkerRunMarker): boolean => (marker.revokedAt !== undefined && now - info.mtimeMs > CLOSED_TTL_MS) || marker.expiresAt < now;
+			if (due(foreign) && (await markerWriterGone(foreign, now))) await removeMarkerIf(root, file, foreign, due);
+			continue;
+		}
+		if (value === undefined || !isRunMarker(value)) continue;
 		const marker = value;
 		const closed = marker.revokedAt !== undefined;
 		if ((closed && now - info.mtimeMs > CLOSED_TTL_MS) || marker.expiresAt < now) {
