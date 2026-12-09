@@ -642,7 +642,7 @@ export async function setupFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 				notifySetup(ui, { outcome: "cancelled" });
 				return;
 			}
-			proposed = firstFill(edited);
+			proposed = current ? edited : firstFill(edited);
 			const errors = validateConfig(proposed).errors;
 			if (!errors.length) break;
 			ui.notify(`팀이 아직 완성되지 않았습니다: ${errors.join("; ")}`, "warning");
@@ -1445,7 +1445,8 @@ async function editApprovedSettings(env: FlowEnv, ui: UiPort, form: NonNullable<
 	const config = state.config.config;
 	const edited = await editAdvanced(env, ui, form, config);
 	if (stopIfStale(env, ui)) return;
-	if (!edited) {
+	// Nothing changed is nothing to approve: no analysis, no second dialog.
+	if (!edited || configHash(edited) === configHash(config)) {
 		ui.notify("고급 설정을 바꾸지 않았습니다.");
 		return;
 	}

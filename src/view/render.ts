@@ -372,6 +372,10 @@ export function renderTeamSummary(next: StormConfig, info?: InfoLine[]): string 
 		out.push(row.field === "실행이 끝나면 정리" ? `${row.text} ${CLEANUP_WHAT}` : row.text);
 		if (info && row.info) info.push({ index, spans: row.info });
 	}
+	// A role Storm had no candidate for is not in the team: it borrows the nearest role's models at run time.
+	for (const spec of ROLES) {
+		if (next.roles[spec.id] === undefined && !next.disabledRoles?.includes(spec.id)) out.push(`- ${spec.title} 모델: 없음(가까운 역할의 모델을 씁니다)`);
+	}
 	if (folded.size) {
 		const index = out.length;
 		const text = `- ${SUMMARY_DEFAULTS}: ${foldedText(folded, next).join(" · ")}`;
