@@ -10273,6 +10273,7 @@ const BLOCK_LABEL: Record<SpawnBlockCode, string> = {
 	// Legacy: removed 0.28.0 spawn prediction; kept only so a record an earlier tree wrote still has a label.
 	"pooled-thread": "풀 스레드 배치",
 	budget: "예산 초과",
+	"admission-store": "실행 권한 저장 실패",
 	internal: "내부 오류",
 };
 

@@ -19,6 +19,7 @@ import { serialized, writeJsonAtomic } from "./fsutil.ts";
 import { withJosa } from "./josa.ts";
 import { canonicalScope, normalizeScopePath, type LanePolicy } from "./policy/capability.ts";
 import { isSpendClose, type SpendClose, type SpendCloseRead } from "./policy/spend-close.ts";
+import { processKey } from "./runtime/janitor.ts";
 import { readRun } from "./runtime/run.ts";
 import { assertSessionStoreSafe } from "./session-scope.ts";
 import { EFFORTS, type WorkerStopReason } from "./types.ts";
@@ -1125,7 +1126,15 @@ interface WorkerRunMarker {
 	createdAt: number;
 	expiresAt: number;
 	revokedAt?: number;
+	/**
+	 * `processKey()` of the omp process image that wrote the marker, so whether its writer is gone is read from the
+	 * marker itself, not from a run record that a reset, retention or a wiped store may have removed. Markers written
+	 * before 0.36.2 have none.
+	 */
+	host?: string;
 }
+
+const PROCESS_KEY = /^([1-9]\d{0,15}):([1-9]\d{0,15})$/;
 
 function runMarkerKey(artifactRoot: string, parentId: string): string {
 	return sha256Hex(`run\u0000${artifactRoot}\u0000${parentId}`);
@@ -1147,6 +1156,7 @@ function isRunMarker(value: unknown): value is WorkerRunMarker {
 	if (typeof value.createdAt !== "number" || !Number.isFinite(value.createdAt)) return false;
 	if (typeof value.expiresAt !== "number" || !Number.isFinite(value.expiresAt)) return false;
 	if (value.revokedAt !== undefined && (typeof value.revokedAt !== "number" || !Number.isFinite(value.revokedAt))) return false;
+	if (value.host !== undefined && (typeof value.host !== "string" || !PROCESS_KEY.test(value.host))) return false;
 	return true;
 }
 
@@ -1164,10 +1174,13 @@ interface WorkerRunMarkerFacts {
 	now: number;
 }
 
-/** A new run can take the same marker slot after an update, but cannot reopen its predecessor's authority. */
-function isClosedPredecessor(previous: WorkerRunMarker, next: WorkerRunMarker): boolean {
-	return previous.revokedAt !== undefined &&
-		previous.runId !== next.runId &&
+/**
+ * The same marker slot (tree, parent, director, session and store) held by an earlier run. A new run can take it after
+ * an update, but never reopens its predecessor's authority: no admission of another build is ever read, and the same
+ * run id is never taken over.
+ */
+function isPredecessor(previous: WorkerRunMarker, next: WorkerRunMarker): boolean {
+	return previous.runId !== next.runId &&
 		previous.key === next.key &&
 		previous.artifactRoot === next.artifactRoot &&
 		previous.parentId === next.parentId &&
@@ -1178,17 +1191,13 @@ function isClosedPredecessor(previous: WorkerRunMarker, next: WorkerRunMarker): 
 		previous.targetRoot === next.targetRoot;
 }
 
-/** Revocation runs before every possibly in-flight child publication is joined. The old host must be gone too. */
-async function predecessorHostExited(marker: WorkerRunMarker): Promise<boolean> {
-	const run = await readRun(marker.sessionDir, marker.runId).catch(() => undefined);
-	if (run === undefined || run.status === "running" || typeof run.endedAt !== "string" ||
-		typeof run.artifactsDir !== "string" || typeof run.process !== "string") return false;
-	const identity = /^([1-9]\d*):([1-9]\d*)$/.exec(run.process);
+/** Whether the process image a `processKey()` names is gone: dead, or this pid re-executed in place with a new start. */
+function processImageGone(key: string): boolean {
+	const identity = PROCESS_KEY.exec(key);
 	if (identity === null) return false;
 	const pid = Number(identity[1]);
 	const started = Number(identity[2]);
-	if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(started) ||
-		(await canonicalWorkerArtifactRoot(run.artifactsDir)) !== marker.artifactRoot) return false;
+	if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(started)) return false;
 	// OMP can restart by replacing the process in place. The pid stays, but its start time does not.
 	if (pid === process.pid) return started !== Math.round(performance.timeOrigin);
 	try {
@@ -1197,6 +1206,46 @@ async function predecessorHostExited(marker: WorkerRunMarker): Promise<boolean> 
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "ESRCH";
 	}
+}
+
+/**
+ * Whether the process image that wrote another build's marker can no longer publish under it. Revocation runs before
+ * every possibly in-flight child publication is joined, so a close alone is not enough: the writer must be gone too.
+ *
+ * A marker that names its writer decides alone. Nothing else is needed because omp lets one live process own a session
+ * (its session lease) and the slot is that session's artifact root: a writer that is neither this process image nor a
+ * live pid cannot be working in it. A marker from before `host` falls back to its run record's process. When that record
+ * no longer exists, the marker's own close decides: a run closed, or a marker expired, before this process image
+ * started was left by an earlier image, which no longer owns this session.
+ */
+async function markerWriterGone(marker: WorkerRunMarker, now: number): Promise<boolean> {
+	if (marker.host !== undefined) return processImageGone(marker.host);
+	const run = await readRun(marker.sessionDir, marker.runId).catch(() => undefined);
+	if (run === undefined) {
+		const started = Math.round(performance.timeOrigin);
+		return (marker.revokedAt !== undefined && marker.revokedAt < started) || (marker.expiresAt <= now && marker.createdAt < started);
+	}
+	if (run.status === "running" || typeof run.endedAt !== "string" || typeof run.artifactsDir !== "string" || typeof run.process !== "string") return false;
+	if ((await canonicalWorkerArtifactRoot(run.artifactsDir)) !== marker.artifactRoot) return false;
+	return processImageGone(run.process);
+}
+
+/** Why another build's marker was kept, in words that say what holds it and what releases it. */
+function foreignMarkerProblem(marker: WorkerRunMarker, next: WorkerRunMarker, file: string): string {
+	if (marker.runId === next.runId) {
+		return "다른 빌드의 Storm이 연 같은 실행의 표시라 이어받지 않았습니다. /storm stop으로 이 실행을 끝낸 뒤 새 요청으로 다시 시작하세요";
+	}
+	if (!isPredecessor(marker, next)) {
+		return `다른 빌드의 Storm이 다른 세션이나 대상으로 쓴 관리 실행 표시라 덮어쓰지 않았습니다. 그 실행을 연 omp가 모두 종료됐다면 표시 파일(${file})을 치운 뒤 다시 시도하세요`;
+	}
+	const pid = marker.host === undefined ? undefined : PROCESS_KEY.exec(marker.host)?.[1];
+	if (pid !== undefined && Number(pid) === process.pid) {
+		return "다른 빌드의 Storm이 이 omp 프로세스 안에서 같은 세션의 관리 실행 표시를 쓰고 있어 덮어쓰지 않았습니다. omp를 다시 시작한 뒤 이어서 진행하세요";
+	}
+	if (pid !== undefined) {
+		return `다른 빌드의 Storm을 실행 중인 omp 프로세스(pid ${pid})가 이 세션의 관리 실행 표시를 쓰고 있어 덮어쓰지 않았습니다. 그 omp를 종료한 뒤 다시 시도하세요`;
+	}
+	return `다른 빌드의 Storm이 쓴 관리 실행 표시가 있고 그 실행이 끝났는지 확인하지 못해 덮어쓰지 않았습니다. 그 실행을 연 omp가 모두 종료됐다면 표시 파일(${file})을 치운 뒤 다시 시도하세요`;
 }
 
 /** The marker proves a managed run exists even when a particular child never received a record. */
@@ -1219,11 +1268,12 @@ async function writeWorkerRunMarker(input: WorkerRunMarkerFacts, previous: Worke
 		directorId: input.directorId,
 		createdAt: input.now,
 		expiresAt: input.now + ACTIVE_TTL_MS,
+		host: processKey(),
 	};
 	const file = path.join(dir, `${marker.key}.json`);
-	// The run record is read outside the short marker lock. Only this exact predecessor can use the proof.
-	const replace = previous !== undefined && previous.build !== marker.build && isClosedPredecessor(previous, marker) &&
-		(await predecessorHostExited(previous)) ? previous : undefined;
+	// The writer proof may read a run record, outside the short marker lock. Only this exact predecessor can use it.
+	const replace = previous !== undefined && previous.build !== marker.build && isPredecessor(previous, marker) &&
+		(await markerWriterGone(previous, input.now)) ? previous : undefined;
 	// The content is complete before the lock: the section only re-reads the marker and renames.
 	const temp = path.join(dir, `.${marker.key}.${randomUUID()}.tmp`);
 	await writeJsonAtomic(temp, marker);
@@ -1231,7 +1281,7 @@ async function writeWorkerRunMarker(input: WorkerRunMarkerFacts, previous: Worke
 	try {
 		await withRecordLock(dir, marker.key, async () => {
 			const existing = await readRecordFile(file);
-			// A revoked marker is replaceable only after its old host exited. Neither age nor revocation alone is
+			// Another build's marker is replaceable only after its writer is gone. Neither age nor revocation alone is
 			// proof that no old writer can still publish. No child admission is carried across builds.
 			if (existing.kind === "invalid") throw new Error(`기존 관리 실행 표시를 읽을 수 없어 덮어쓰지 않았습니다: ${existing.reason}`);
 			if (existing.kind === "value") {
@@ -1243,9 +1293,10 @@ async function writeWorkerRunMarker(input: WorkerRunMarkerFacts, previous: Worke
 						value.runId !== replace.runId ||
 						value.createdAt !== replace.createdAt ||
 						value.revokedAt !== replace.revokedAt ||
-						!isClosedPredecessor(value, marker)
+						value.host !== replace.host ||
+						!isPredecessor(value, marker)
 					)) {
-						throw new Error("다른 빌드의 Storm이 쓴 관리 실행 표시가 있어 덮어쓰지 않았습니다");
+						throw new Error(foreignMarkerProblem(value, marker, file));
 					}
 					// The close is not carried here: it lives in its own run-keyed receipt, which no admission rewrites. A
 					// marker that still names this run is simply rewritten with its current facts.
@@ -1371,22 +1422,27 @@ async function pruneRunMarkers(dir: string, now: number): Promise<void> {
 
 /**
  * Proves a managed run for this exact artifact root and parent. A missing marker is unrelated native work; a marker
- * that exists (active or revoked) makes an unrecorded child fail closed instead of becoming unmanaged.
+ * that exists (active or revoked) makes an unrecorded child fail closed instead of becoming unmanaged. Another build's
+ * marker whose writer is gone is a run that is over (`ended`): a run of this build in the same slot would have replaced
+ * it before admitting any child.
  */
 async function readWorkerRunMarker(
 	agentDir: string,
 	artifactRoot: string,
 	parentId: string,
-): Promise<{ kind: "missing" } | { kind: "invalid"; reason: string } | { kind: "record"; marker: WorkerRunMarker }> {
+	now: number,
+): Promise<{ kind: "missing" } | { kind: "ended" } | { kind: "invalid"; reason: string } | { kind: "record"; marker: WorkerRunMarker }> {
 	const root = runsDir(admissionsDir(agentDir));
 	const key = runMarkerKey(artifactRoot, parentId);
 	const read = await readRecordFile(path.join(root, `${key}.json`));
 	if (read.kind === "missing") return { kind: "missing" };
 	if (read.kind === "invalid") return read;
 	if (!isRunMarker(read.value)) return { kind: "invalid", reason: "관리 실행 표시의 형식이 올바르지 않습니다" };
-	if (read.value.build !== buildId()) return { kind: "invalid", reason: "다른 빌드의 Storm이 쓴 관리 실행 표시입니다" };
 	if (read.value.key !== key || read.value.artifactRoot !== artifactRoot || read.value.parentId !== parentId) {
 		return { kind: "invalid", reason: "관리 실행 표시의 신원이 일치하지 않습니다" };
+	}
+	if (read.value.build !== buildId()) {
+		return (await markerWriterGone(read.value, now)) ? { kind: "ended" } : { kind: "invalid", reason: "다른 빌드의 Storm이 쓴 관리 실행 표시입니다" };
 	}
 	return { kind: "record", marker: read.value };
 }
@@ -2068,9 +2124,9 @@ export async function resolveWorkerAdmission(input: {
 				? { kind: "denied", reason: "관리 실행 중인 트리의 부모를 특정하지 못한 자식이라 쓰기 권한을 주지 않았습니다" }
 				: { kind: "unmanaged" };
 		}
-		const marker = await readWorkerRunMarker(input.agentDir, artifactRoot, input.parentId);
+		const marker = await readWorkerRunMarker(input.agentDir, artifactRoot, input.parentId, now);
 		if (marker.kind === "invalid") return { kind: "denied", reason: marker.reason };
-		if (marker.kind === "record" && marker.marker.revokedAt === undefined && marker.marker.expiresAt > (input.now ?? Date.now())) {
+		if (marker.kind === "record" && marker.marker.revokedAt === undefined && marker.marker.expiresAt > now) {
 			return { kind: "denied", reason: "관리 실행의 승인된 레인에 속하지 않은 자식이라 쓰기 권한을 주지 않았습니다" };
 		}
 		// A revoked/expired marker means the managed run is over: ordinary native work in the same tree is untouched.
@@ -2212,7 +2268,7 @@ export async function readChildBinding(input: { agentDir: string; artifactRoot: 
 	if (input.parentId === undefined) {
 		return (await hasActiveWorkerRun(input.agentDir, artifactRoot, now)) ? { kind: "unknown", reason: "관리 실행 중인 트리의 부모를 특정하지 못한 자식입니다" } : { kind: "unmanaged" };
 	}
-	const marker = await readWorkerRunMarker(input.agentDir, artifactRoot, input.parentId);
+	const marker = await readWorkerRunMarker(input.agentDir, artifactRoot, input.parentId, now);
 	if (marker.kind === "invalid") return { kind: "unknown", reason: marker.reason };
 	if (marker.kind === "record" && marker.marker.revokedAt === undefined && marker.marker.expiresAt > now) {
 		return { kind: "unknown", reason: "관리 실행의 자식인데 그 워커의 승인 기록이 없습니다" };

@@ -1403,9 +1403,10 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	/** Profile dir for the persisted worker admission bridge; a host failure is a closed failure, not a fallback. */
 	const workerAdmissionAgentDir = (): string => pi.pi.getAgentDir();
 	/**
-	 * Writes a run's marker once, at its start, so no spawn pays for the first write. Best effort: a store that cannot
-	 * take it is not a reason to fail the start; the first admission writes it again and refuses the spawn closed with
-	 * the real cause if the store still cannot hold it.
+	 * Writes a run's marker once, at its start, so no spawn pays for the first write. A store that cannot take it is not
+	 * a reason to fail the start, but it is said now: every spawn of the run would be refused for the same cause, and the
+	 * user can release it before the director plans around refusals. The first admission writes it again and refuses the
+	 * spawn closed with the real cause if the store still cannot hold it.
 	 */
 	const markRunStarted = (ctx: ExtensionContext, runId: string | undefined): void => {
 		if (runId === undefined) return;
@@ -1420,7 +1421,15 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			sessionDir: run.sessionDir,
 			repoId: run.repoId,
 			targetRoot: run.root,
-		}).catch(() => undefined);
+		}).catch((error: unknown) => {
+			const cause = error instanceof Error && error.message !== "" ? error.message : "프로필 경로와 권한을 확인하세요";
+			try {
+				// The write settles after the start returned: the session may have moved on, and a stale context may refuse.
+				if (ctx.hasUI) ctx.ui.notify(`Storm이 이 실행의 워커 권한 표시를 프로필에 쓰지 못해, 이대로면 워커 스폰이 [storm:admission-store]로 거절됩니다: ${cause}`, "warning");
+			} catch {
+				// The first spawn still refuses with the same cause.
+			}
+		});
 	};
 	const revokeWorkerAdmissionsFor = async (match: { runId?: string; sessionId?: string }): Promise<void> => {
 		try {
@@ -2616,6 +2625,12 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			if (getLedgerRun(run.runId) === run) noteRunSpawn(run.runId, refusalRecord(blockedSpawn(event, block, now)));
 			return { block: true, reason: blockText(block) };
 		};
+		// The profile could not hold the child's authority: its own code, so the director reads a store to repair (the
+		// cause says which, and what releases it), not a Storm fault to investigate.
+		const admissionStoreBlock = (error: unknown, run: LedgerRun, now: number): SpawnDecision => {
+			const cause = error instanceof Error && error.message !== "" ? `: ${error.message}` : ". 프로필 경로와 권한을 확인하세요.";
+			return ledgerBlock(`자식 실행 권한을 프로필에 저장하지 못해 스폰을 허용하지 않았습니다${cause}`, run, now, "admission-store");
+		};
 		// A controller run whose ledger disappeared is a scope we cannot admit into.
 		if (ctx.agent.kind === "main" && runs.runId() !== undefined && captured === undefined) return closed();
 		// A spawn's own trial accounting. It runs before the decision section ends, so the next decision reads the
@@ -2983,8 +2998,12 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 					slot = reserved.value;
 					const beforeWrite = recheck();
 					if (beforeWrite !== undefined) return ledgerBlock(beforeWrite, current, Date.now());
-					worker = await persistChildAdmission({ ctx, run: current, artifacts, childId: spawnKey, authority, approved,
-						...(lane === undefined ? {} : { lane }), ...(prepared.hold === undefined ? {} : { hold: prepared.hold }) });
+					try {
+						worker = await persistChildAdmission({ ctx, run: current, artifacts, childId: spawnKey, authority, approved,
+							...(lane === undefined ? {} : { lane }), ...(prepared.hold === undefined ? {} : { hold: prepared.hold }) });
+					} catch (error) {
+						return admissionStoreBlock(error, current, Date.now());
+					}
 					const startedAt = Date.now();
 					if (lane !== undefined) {
 						const baseline = await attempts.admitSpawn({ runId: key.runId, parentId: ctx.agent.id, spawnKey, lane, artifactMode: "isolated",
@@ -3039,8 +3058,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 					approved,
 				});
 			} catch (error) {
-				const cause = error instanceof Error && error.message !== "" ? `: ${error.message}` : ". 프로필 경로와 권한을 확인하세요.";
-				return ledgerBlock(`자식 실행 권한을 프로필에 저장하지 못해 스폰을 허용하지 않았습니다${cause}`, current, Date.now());
+				return admissionStoreBlock(error, current, Date.now());
 			}
 			// The lane's required results need their pre-write state before the child starts. This runs after every
 			// existing refusal and the ledger binding, so a failed baseline is the only new block here.

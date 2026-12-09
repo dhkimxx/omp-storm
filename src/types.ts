@@ -621,6 +621,8 @@ export type SpawnBlockCode =
 	/** Legacy: the removed 0.28.0 spawn prediction wrote this code. Never produced now; kept so old records still display. */
 	| "pooled-thread"
 	| "budget"
+	/** The profile could not hold the child's write authority (an unwritable store, or a run marker another build still holds). */
+	| "admission-store"
 	| "internal";
 
 /** Why Storm refused a director's tool call during a run. */

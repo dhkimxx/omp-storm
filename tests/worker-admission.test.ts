@@ -585,27 +585,86 @@ describe("worker admission records", () => {
 		const runs = join(dir, "runs");
 		const [markerName] = (await readdir(runs)).filter(name => name.endsWith(".json"));
 		const markerFile = join(runs, markerName!);
-		const previous = { ...JSON.parse(await readFile(markerFile, "utf8")), build: "another-build" };
+		const written = JSON.parse(await readFile(markerFile, "utf8")) as Record<string, unknown>;
+		// The marker names the process image that wrote it.
+		expect(written.host).toBe(processKey());
+		const previous = { ...written, build: "another-build" };
 		const oldAdmissionFile = join(dir, `${first.key}.json`);
 		const oldAdmission = JSON.stringify({ ...JSON.parse(await readFile(oldAdmissionFile, "utf8")), build: previous.build });
 		await writeFile(oldAdmissionFile, oldAdmission);
 
+		// Revocation must not let the new build race an older writer still in this process, whatever a run record says.
 		await writeFile(markerFile, JSON.stringify(previous));
-		const history = runRecord({ runId, status: "stopped", endedAt: new Date().toISOString(), artifactsDir: artifacts, process: processKey() });
-		await writeRun(sessionDir, history);
-		// Revocation must not let the new build race an older writer still in this process.
-		await expect(admit({ runId: "run-next", childId: "Next" })).rejects.toThrow(/다른 빌드/);
-		await writeRun(sessionDir, { ...history, process: DEAD_PROCESS });
-		await expect(admit({ childId: "Reopen" })).rejects.toThrow(/다른 빌드/);
-		await writeFile(markerFile, JSON.stringify({ ...previous, sessionId: "another-session" }));
-		await expect(admit({ runId: "run-next", childId: "Next" })).rejects.toThrow(/다른 빌드/);
+		await writeRun(sessionDir, runRecord({ runId, status: "stopped", endedAt: new Date().toISOString(), artifactsDir: artifacts, process: DEAD_PROCESS }));
+		await expect(admit({ runId: "run-next", childId: "Next" })).rejects.toThrow(/다른 빌드.*omp를 다시 시작/);
+		// A gone writer still never hands its own run, or another session's slot, to this build.
+		const gone = { ...previous, host: DEAD_PROCESS };
+		await writeFile(markerFile, JSON.stringify(gone));
+		await expect(admit({ childId: "Reopen" })).rejects.toThrow(/다른 빌드.*같은 실행/);
+		await writeFile(markerFile, JSON.stringify({ ...gone, sessionId: "another-session" }));
+		await expect(admit({ runId: "run-next", childId: "Next" })).rejects.toThrow(/다른 빌드.*다른 세션/);
 
-		await writeFile(markerFile, JSON.stringify(previous));
+		await writeFile(markerFile, JSON.stringify(gone));
 		await admit({ runId: "run-next", childId: "Next" });
+		expect(JSON.parse(await readFile(markerFile, "utf8"))).toMatchObject({ runId: "run-next", build: buildId(), host: processKey() });
 		expect(await resolve({ childId: "Next" })).toMatchObject({ kind: "authorized", record: { runId: "run-next", build: buildId() } });
 		await expect(admit({ runId: "run-next" })).rejects.toThrow(/다른 빌드의 Storm이 쓴 자식 권한 기록/);
 		expect(await resolve()).toMatchObject({ kind: "denied" });
 		expect(await readFile(oldAdmissionFile, "utf8")).toBe(oldAdmission);
+	});
+
+	describe("another build's marker in this run's slot", () => {
+		const started = Math.round(performance.timeOrigin);
+		/** The slot's marker as another build left it: this run's slot, an earlier run, no `host` unless given. */
+		const leave = async (over: Record<string, unknown>): Promise<string> => {
+			const runs = join(agentDir, "storm", "admissions", "runs");
+			for (const entry of await readdir(runs).catch(() => [] as string[])) if (entry.endsWith(".json")) await rm(join(runs, entry));
+			await admit({ runId: "run-old", childId: "Old" });
+			const [name] = (await readdir(runs)).filter(entry => entry.endsWith(".json"));
+			const file = join(runs, name!);
+			const { host: _host, ...legacy } = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+			await writeFile(file, JSON.stringify({ ...legacy, build: "another-build", ...over }));
+			return file;
+		};
+
+		test("a run closed before this process started is replaced even when its run record is gone", async () => {
+			// An older release wrote no host, and a reset, retention or a wiped store removed the record that named it.
+			const file = await leave({ revokedAt: started - 60_000, createdAt: started - 120_000 });
+			expect(await readdir(join(sessionDir, "state", "runs")).catch(() => [] as string[])).toEqual([]);
+			// Native work in the slot is not held by a run that is over.
+			expect(await resolve({ childId: "Native", childSessionId: "native-session" })).toEqual({ kind: "unmanaged" });
+			expect(await readChildBinding({ agentDir, artifactRoot: artifacts, parentId, childId: "Native" })).toEqual({ kind: "unmanaged" });
+			await admit({ runId: "run-new", childId: "New" });
+			expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({ runId: "run-new", build: buildId(), host: processKey() });
+			expect(await resolve({ childId: "New" })).toMatchObject({ kind: "authorized", record: { runId: "run-new" } });
+		});
+
+		test("without a record or a host, an open or newer marker still blocks, and names the file that holds it", async () => {
+			const file = await leave({ createdAt: started - 120_000 });
+			await expect(admit({ runId: "run-new", childId: "New" })).rejects.toThrow(new RegExp(`끝났는지 확인하지 못해.*${file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+			expect(await resolve({ childId: "Native", childSessionId: "native-session" })).toMatchObject({ kind: "denied" });
+			// Closed after this process started: possibly by a writer that is still finishing.
+			await leave({ revokedAt: Date.now() });
+			await expect(admit({ runId: "run-new", childId: "New" })).rejects.toThrow(/다른 빌드/);
+			// An expired open marker from before this process started was left by an image that no longer owns the session.
+			await leave({ createdAt: started - 120_000, expiresAt: started - 60_000 });
+			await admit({ runId: "run-new", childId: "New" });
+		});
+
+		test("a marker whose writer died or was re-executed is replaced, closed or not; a live writer keeps it", async () => {
+			// The writer crashed: it never closed the run, and it can no longer publish under it.
+			const file = await leave({ host: DEAD_PROCESS });
+			expect(await resolve({ childId: "Native", childSessionId: "native-session" })).toEqual({ kind: "unmanaged" });
+			await admit({ runId: "run-new", childId: "New" });
+			expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({ runId: "run-new", build: buildId() });
+			// omp replaced its image in place: the pid stayed, the start did not.
+			await leave({ host: `${process.pid}:${started - 5_000}` });
+			await admit({ runId: "run-new", childId: "New" });
+			// Another live process, here the test runner's parent, still holds it: the refusal names the process to end.
+			await leave({ host: `${process.ppid}:${started - 5_000}`, revokedAt: started - 60_000 });
+			await expect(admit({ runId: "run-new", childId: "New" })).rejects.toThrow(new RegExp(`pid ${process.ppid}.*종료한 뒤`));
+			expect(await resolve({ childId: "Native", childSessionId: "native-session" })).toMatchObject({ kind: "denied" });
+		});
 	});
 
 	test("RF4-9: an approved snapshot the store cannot hold is refused before anything is written", async () => {

@@ -4982,14 +4982,13 @@ describe("the director continues an interrupted run through the hooks", () => {
 		await omp.emit("session_shutdown", {}, main);
 	});
 
-	test("after a Storm update the same session continues and starts a new worker", async () => {
-		await approve(TEAM);
-		await enableAuto();
-		const run = await cutOff({
-			endReason: "interrupted",
-			artifactsDir: project.root,
-			process: `${process.pid}:${Math.round(performance.timeOrigin) - 1_000}`,
-		});
+	/**
+	 * Leaves the session as an earlier release did: a run interrupted by a restart that re-executed omp in place, whose
+	 * closed marker another build wrote. `host` is the image that wrote the marker; by default the pre-restart image.
+	 */
+	const updatedSession = async (host?: string): Promise<void> => {
+		const previousImage = `${process.pid}:${Math.round(performance.timeOrigin) - 1_000}`;
+		const run = await cutOff({ endReason: "interrupted", artifactsDir: project.root, process: previousImage });
 		const { sessionDir, repo } = await loadProjectState(project.env);
 		await admissionModule.ensureWorkerRunMarker({
 			agentDir: project.agentDir,
@@ -5005,7 +5004,13 @@ describe("the director continues an interrupted run through the hooks", () => {
 		const markers = path.join(project.agentDir, "storm", "admissions", "runs");
 		const [name] = (await readdir(markers)).filter(file => file.endsWith(".json"));
 		const marker = path.join(markers, name!);
-		await writeFile(marker, JSON.stringify({ ...JSON.parse(await readFile(marker, "utf8")), build: "previous-release" }));
+		await writeFile(marker, JSON.stringify({ ...JSON.parse(await readFile(marker, "utf8")), build: "previous-release", host: host ?? previousImage }));
+	};
+
+	test("after a Storm update the same session continues and starts a new worker", async () => {
+		await approve(TEAM);
+		await enableAuto();
+		await updatedSession();
 
 		const { omp, main } = await opened();
 		expect((await omp.toolReply({ action: "continue" }, main)).outcome).toBe("ok");
@@ -5020,6 +5025,26 @@ describe("the director continues an interrupted run through the hooks", () => {
 		expect(nextId).toBeDefined();
 		expect(await readWorkerAdmission({ agentDir: project.agentDir, artifactRoot: project.root, parentId: MAIN.id, childId: handle }))
 			.toMatchObject({ kind: "record", record: { runId: nextId, lane: "look" } });
+		expect(omp.notices.filter(notice => notice.text.includes("admission-store"))).toEqual([]);
+	});
+
+	test("a marker another build in this very process still holds refuses workers as admission-store, said at the run's start", async () => {
+		await approve(TEAM);
+		await enableAuto();
+		await updatedSession(`${process.pid}:${Math.round(performance.timeOrigin)}`);
+
+		const { omp, main } = await opened();
+		expect((await omp.toolReply({ action: "continue" }, main)).outcome).toBe("ok");
+		const placed = await omp.emit("tool_call", {
+			toolName: "task",
+			toolCallId: "resumed-first-task",
+			input: { agent: "storm-explorer", name: "look", task: "Read notes.md" },
+		}, main);
+		const handle = placedName(placed, "look");
+		const answer = await omp.emit("before_subagent_spawn", spawnOf("storm-explorer", handle), main);
+		expect(verdict(answer)).toBe("admission-store");
+		expect(String((answer as { reason: string }).reason)).toContain("omp를 다시 시작한 뒤");
+		expect(omp.notices).toContainEqual({ level: "warning", text: expect.stringContaining("[storm:admission-store]") });
 	});
 
 	test("a run that stopped at or after this turn began is not continued in it; once the user speaks again it is, and the stop is named", async () => {
