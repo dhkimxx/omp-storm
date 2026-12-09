@@ -172,7 +172,17 @@ describe("route: prompt", () => {
 });
 
 /** A router over the fake project: every handler records its call; `sent` is what reached the main session. */
-function router(opts: { reply?: string | Error | null; answers?: Answer[]; host?: FakeHostOptions; run?: RunRequestResult; change?: ActionReply } = {}) {
+function router(
+	opts: {
+		reply?: string | Error | null;
+		answers?: Answer[];
+		host?: FakeHostOptions;
+		run?: RunRequestResult;
+		change?: ActionReply;
+		/** Run after the menu handler: a menu that brought the repository's team into the session, for instance. */
+		menuAfter?: (host: ReturnType<typeof fakeHost>) => Promise<void>;
+	} = {},
+) {
 	const f = fakeHost(opts.host ?? {});
 	const ui = scriptedUi(opts.answers ?? []);
 	const calls: string[] = [];
@@ -191,7 +201,10 @@ function router(opts: { reply?: string | Error | null; answers?: Answer[]; host?
 			if (result.ok) sent.push(spec);
 			return result;
 		},
-		menu: note("menu"),
+		menu: async () => {
+			calls.push("menu");
+			await opts.menuAfter?.(f);
+		},
 		status: note("status"),
 		models: note("models"),
 		agents: note("agents"),
@@ -358,6 +371,20 @@ describe("route: execution", () => {
 		expect(r.calls).toEqual(["menu"]);
 		expect(r.prompts).toEqual([]);
 	});
+
+	test("a menu that carried the repository's team in lets the request go on as the user asked", async () => {
+		const r = router({
+			reply: '{"action":"run"}',
+			host: { config: null },
+			menuAfter: async host => {
+				// What `/storm <request>` on a fresh TUI session does: the carry record's team enters the session.
+				await host.host.approveAndSave(await host.host.loadState(), base, { shadowedAgents: [] });
+			},
+		});
+		await r.route("fix the bug");
+		expect(r.calls).toEqual(["menu", "run"]);
+		expect(r.sent).toEqual([{ task: "fix the bug" }]);
+	});
 });
 
 describe("changes: approval gate", () => {
@@ -401,7 +428,7 @@ describe("changes: approval gate", () => {
 			edited.rounds = 9;
 			await writeFile(configPath(project.sessionDir), serializeConfig(edited));
 			const f = scriptedUi([]);
-			const host: ActionHost = { ...fakeHost().host, ui: f.ui, loadState: load, approveAndSave };
+			const host: ActionHost = { ...fakeHost().host, ui: f.ui, loadState: load, approveAndSave: (state, config, scope) => approveAndSave(state, config, scope) };
 			const reply = await runChange(host, { action: "workers", role: "explorer", max: 3 });
 			expect(reply).toEqual({ outcome: "rejected", text: NEEDS_APPROVAL });
 			expect(f.selects).toEqual([]);

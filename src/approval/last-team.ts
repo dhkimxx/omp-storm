@@ -1,13 +1,13 @@
 /**
  * Two small profile-level records beside the session stores (`<agentDir>/storm/`), neither of them consent:
  *
- * - The last approved team per target (`last-team/<targetKey>.json`): the approved `StormConfig` and when it was saved,
- *   nothing else (no approval record, no hash, no run data, no shadowing definitions). A new session for the same target
- *   offers it as a suggestion; approving it still goes through the approval dialog and is recorded in that session.
+ * - The older last-team suggestion (`last-team/<targetKey>.json`), which 0.36 wrote at every approval: the approved
+ *   `StormConfig` and when it was saved. It is read only now. A session without a team offers it when the repository
+ *   has no usable carry record (`./carry.ts`), and approving it still goes through the approval dialog. A carry record
+ *   written for the target and `/storm reset` remove it. The target key is `ApprovalStore.targetKey` (the full hash of
+ *   the target's kind and canonical root), so linked worktrees of one repository keep separate suggestions. A damaged
+ *   or invalid file is no suggestion.
  * - The onboarding marker (`onboarded.json`): the one-time "Storm 설치됨" notice was shown in this profile.
- *
- * The target key is `ApprovalStore.targetKey` (the full hash of the target's kind and canonical root), so linked worktrees
- * of one repository keep separate suggestions. A damaged or invalid file is no suggestion.
  */
 import { lstat, rm } from "node:fs/promises";
 import * as path from "node:path";
@@ -33,11 +33,6 @@ function profileStorm(agentDir: string): string {
 export function lastTeamPath(agentDir: string, targetKey: string): string {
 	if (!TARGET_KEY_RE.test(targetKey)) throw new Error("작업 대상 키가 올바르지 않습니다");
 	return path.join(profileStorm(agentDir), "last-team", `${targetKey}.json`);
-}
-
-/** Saves the team just approved for this target, replacing the earlier one. */
-export async function saveLastTeam(agentDir: string, targetKey: string, config: StormConfig, now: Date = new Date()): Promise<void> {
-	await writeJsonAtomic(lastTeamPath(agentDir, targetKey), { schema: LAST_TEAM_SCHEMA, savedAt: now.toISOString(), config });
 }
 
 /** The saved team of this target when the file is intact and the config validates today; otherwise undefined. */

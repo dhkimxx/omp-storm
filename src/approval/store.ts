@@ -3,10 +3,10 @@ import { mkdir, open, readdir, rm, rmdir, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { sha256Hex } from "../config/canonical.ts";
 import { assertSessionStoreSafe } from "../session-scope.ts";
-import { serializeConfig, writeConfig } from "../config/store.ts";
+import { configPath, serializeConfig, writeConfig } from "../config/store.ts";
 import { readJson, writeJsonAtomic, writeTextAtomic } from "../fsutil.ts";
 import type { ApprovalRecord, ApprovalScope, RepoIdentity, StormConfig } from "../types.ts";
-import { saveLastTeam } from "./last-team.ts";
+import { writeCarryTeam, type CarryOrigin } from "./carry.ts";
 
 const HASH_PREFIX = "jcs-sha256:";
 const LOCK_STALE_MS = 30_000;
@@ -76,19 +76,25 @@ function isApproval(value: unknown): value is ApprovalRecord {
  * `approved/<hex>.json` (the record) and `snapshots/<hex>.json` (the approved config, for rollback and diffs).
  *
  * The target key is the full SHA-256 of the target's kind and canonical worktree root. Two linked worktrees of the
- * same repository therefore never see each other's approvals, and no approval, snapshot or shadow carries across a
- * target change. The store never reads or removes a pre-session layout under the profile: old approvals are neither
- * imported nor deleted, including by `clear()`.
+ * same repository therefore never see each other's approvals, and no record or snapshot is copied across a target
+ * change. What a new session of the same repository may start with is the carry record (`./carry.ts`): `approve`
+ * leaves it for a TUI save, and `adopt` writes a fresh approval here, bound to this target, from a record that passed
+ * every carry check. The store never reads or removes a pre-session layout under the profile: old approvals are
+ * neither imported nor deleted, including by `clear()`.
  */
 export class ApprovalStore {
 	/** The profile-level session store this approval belongs to. */
 	readonly sessionDir: string;
+	/** The repository this target belongs to; carry records are keyed by it and live in the profile. */
+	readonly repo: RepoIdentity;
 	/** Canonical target binding: `<kind>\0<resolved root>` hashed whole. */
 	readonly targetKey: string;
 	/** `<sessionDir>/approvals/<targetKey>`; only approvals for this session and this target. */
 	readonly dir: string;
 	private readonly approvalsRoot: string;
 	private readonly targetRoot: string;
+	/** `<profile>`: three levels above the session store (`<agentDir>/storm/sessions/<id>`). */
+	private readonly agentDir: string;
 
 	constructor(sessionDir: string, repo: RepoIdentity) {
 		if (typeof sessionDir !== "string" || sessionDir.trim() === "") throw new Error("세션 저장소 디렉터리가 없습니다");
@@ -100,6 +106,8 @@ export class ApprovalStore {
 		} catch {
 			root = path.resolve(repo.root);
 		}
+		this.repo = repo;
+		this.agentDir = path.dirname(path.dirname(path.dirname(sessionDir)));
 		this.targetKey = sha256Hex(`${repo.kind}\0${root}`);
 		this.targetRoot = root;
 		this.approvalsRoot = path.join(sessionDir, "approvals");
@@ -174,12 +182,23 @@ export class ApprovalStore {
 
 	async approve(
 		input: { configHash: string; config: StormConfig; scope: ApprovalScope },
-		options?: { saveConfig?: true; beforePublish?: () => void },
+		options?: {
+			saveConfig?: true;
+			beforePublish?: () => void;
+			/**
+			 * The carry record this save leaves: `true` for an approval whose scope line was shown (the approval record
+			 * then says `carryShown`), `false` for any other TUI save in a git target (suggestion only). Undefined leaves
+			 * the record alone: a non-TUI session, or a target outside git.
+			 */
+			carry?: boolean;
+			/** Told when the carry record could be neither written nor removed. */
+			warn?: (message: string) => void;
+		},
 	): Promise<ApprovalRecord> {
 		const hex = hexOf(input.configHash);
 		await this.guard();
 		return this.withLock(async () => {
-			// A failed or abandoned config save must not count as consent or replace the last-team suggestion.
+			// A failed or abandoned config save must not count as consent or replace the carry record.
 			// If recording consent fails after the config was saved, the config remains unapproved.
 			if (options?.saveConfig) await writeConfig(this.sessionDir, input.config, this.targetRoot, options.beforePublish);
 			const record: ApprovalRecord = {
@@ -189,13 +208,72 @@ export class ApprovalStore {
 				configHash: input.configHash,
 				approvedAt: new Date().toISOString(),
 				scope: { shadowedAgents: input.scope.shadowedAgents },
+				...(options?.carry === true ? { carryShown: true as const } : {}),
 			};
 			await writeTextAtomic(this.snapshotPath(hex), serializeConfig(input.config));
 			await writeJsonAtomic(this.approvedPath(hex), record, options?.beforePublish);
-			// The next session for this target suggests this team. A suggestion is not consent, so a profile that cannot take
-			// it leaves the approval as it is: the session's `<agentDir>/storm/sessions/<id>` names the profile.
-			const agentDir = path.dirname(path.dirname(path.dirname(this.sessionDir)));
-			await saveLastTeam(agentDir, this.targetKey, input.config, new Date(record.approvedAt)).catch(() => undefined);
+			if (options?.carry !== undefined) {
+				// The team record is the repository's last TUI save; a failed write removes it so no stale team is carried.
+				await writeCarryTeam(
+					{
+						agentDir: this.agentDir,
+						repo: this.repo,
+						target: this.targetRoot,
+						targetKey: this.targetKey,
+						config: input.config,
+						configHash: input.configHash,
+						shadowedAgents: input.scope.shadowedAgents,
+						carry: options.carry,
+						approvedAt: record.approvedAt,
+					},
+					options.warn ? { warn: options.warn } : {},
+				);
+			}
+			return record;
+		});
+	}
+
+	/**
+	 * Writes a carried team into a session that has no config, under the same lock: the config is created exclusively
+	 * and the approval records where it came from. Undefined when a config already exists (`EEXIST` included, and a
+	 * file with errors too), which makes the carry lose to any writer that got there first, and when `stillCurrent`
+	 * says the record the carry read is gone or replaced since. The carry record is not touched: a later session must
+	 * find it exactly as the original approval left it.
+	 */
+	async adopt(
+		input: { config: StormConfig; configHash: string; scope: ApprovalScope; carriedFrom: CarryOrigin },
+		opts: { beforePublish?: () => void; stillCurrent?: () => Promise<boolean> } = {},
+	): Promise<ApprovalRecord | undefined> {
+		const hex = hexOf(input.configHash);
+		await this.guard();
+		return this.withLock(async () => {
+			try {
+				await stat(configPath(this.sessionDir));
+				return undefined;
+			} catch (e) {
+				if (errCode(e) !== "ENOENT") throw e;
+			}
+			// Waiting for the lock can take a while: another session may have saved its team since the caller read the
+			// record, and a team nobody proved for this moment is not carried (the next `/storm` reads it again).
+			if (opts.stillCurrent !== undefined && !(await opts.stillCurrent())) return undefined;
+			const record: ApprovalRecord = {
+				schema: "storm.approval/v1",
+				status: "active",
+				target: this.targetKey,
+				configHash: input.configHash,
+				approvedAt: new Date().toISOString(),
+				scope: { shadowedAgents: input.scope.shadowedAgents },
+				carryShown: true,
+				carriedFrom: { approvedAt: input.carriedFrom.approvedAt, target: input.carriedFrom.target },
+			};
+			try {
+				await writeConfig(this.sessionDir, input.config, this.targetRoot, opts.beforePublish, true);
+			} catch (e) {
+				if (errCode(e) === "EEXIST") return undefined;
+				throw e;
+			}
+			await writeTextAtomic(this.snapshotPath(hex), serializeConfig(input.config));
+			await writeJsonAtomic(this.approvedPath(hex), record, opts.beforePublish);
 			return record;
 		});
 	}

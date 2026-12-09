@@ -46,5 +46,5 @@ export async function resolveRepo(cwd: string, exec: Exec): Promise<RepoIdentity
 	const commonDir = await realOrResolved(common);
 	const base = path.basename(commonDir);
 	const name = base === ".git" ? path.basename(path.dirname(commonDir)) : base.replace(/\.git$/, "");
-	return { repoId: `git-${slug(name)}-${sha256Hex(commonDir).slice(0, 24)}`, kind: "git-common-dir", root };
+	return { repoId: `git-${slug(name)}-${sha256Hex(commonDir).slice(0, 24)}`, kind: "git-common-dir", root, commonDir };
 }

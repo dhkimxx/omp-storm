@@ -548,6 +548,11 @@ export interface RepoIdentity {
 	kind: "git-common-dir" | "dir";
 	/** Worktree top level (or cwd outside git); `.omp/storm/` lives here. */
 	root: string;
+	/**
+	 * The git common directory this worktree belongs to; every worktree of one repository shares it (and `repoId`).
+	 * Absent outside git, and for a caller that never resolves one.
+	 */
+	commonDir?: string;
 }
 
 /** A `storm-*` agent definition outside the plugin that would shadow the plugin's definition. */
@@ -573,14 +578,22 @@ export interface ApprovalRecord {
 	/**
 	 * Canonical target binding of a session-scoped store: full sha256 hex of `<kind>\0<resolved root>`. A record
 	 * without the exact binding of the store reading it is not an approval, so copying one between worktrees cannot
-	 * carry commands or shadow coverage. Required for every record this version writes or accepts; pre-session
-	 * records lack it and are never read.
+	 * carry commands or shadow coverage. A team carried from another session of the repository is a new record of
+	 * this store with this binding (`carriedFrom`), written only after the carry checks. Required for every record
+	 * this version writes or accepts; pre-session records lack it and are never read.
 	 */
 	target: string;
 	configHash: string;
 	/** ISO 8601. */
 	approvedAt: string;
 	scope: ApprovalScope;
+	/**
+	 * The approval dialog showed the carry scope line, so this approval may be carried to this repository's new
+	 * sessions. Absent on records saved without that line (and on records written before 0.37).
+	 */
+	carryShown?: true;
+	/** A carried approval: the original approval time and target it came from. */
+	carriedFrom?: { approvedAt: string; target: string };
 	/** Only on records written before 0.10; never written. */
 	approvalId?: string;
 }
@@ -748,6 +761,8 @@ export interface RollbackOption {
 	hash: string;
 	approvedAt: string;
 	config: StormConfig;
+	/** The approval showed the carry scope line: rolling back to it leaves a carry record that may be carried. */
+	carryShown?: boolean;
 }
 
 // ── Runtime: runs, cost ledger, quota marks, trials (implemented in src/runtime) ──────────────

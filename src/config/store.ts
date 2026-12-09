@@ -8,8 +8,8 @@ import { validateConfig } from "./schema.ts";
 
 /**
  * This session's team config, inside its own Storm store. It is never written to the target worktree and never
- * read from `.omp/storm/` there: files an older Storm wrote stay byte-untouched, and a new or forked session starts
- * without a team.
+ * read from `.omp/storm/` there: files an older Storm wrote stay byte-untouched. A new or forked session starts
+ * without a team unless it carries the one approved for its repository (`src/approval/carry.ts`).
  */
 export function configPath(sessionDir: string): string {
 	if (typeof sessionDir !== "string" || sessionDir.trim() === "") {
@@ -67,9 +67,10 @@ export async function writeConfig(
 	config: StormConfig,
 	targetRoot?: string,
 	beforePublish?: () => void,
+	exclusive = false,
 ): Promise<{ path: string; hash: string }> {
 	await assertSessionStoreSafe(sessionDir, targetRoot);
 	const file = configPath(sessionDir);
-	await writeTextAtomic(file, serializeConfig(config), beforePublish);
+	await writeTextAtomic(file, serializeConfig(config), beforePublish, exclusive);
 	return { path: file, hash: configHash(config) };
 }

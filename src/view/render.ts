@@ -688,11 +688,13 @@ function waitingLines(run: RunRecord, view: StatusView, now: number): Array<{ te
 }
 
 /**
- * The one target an approval covers, shown wherever a choice can approve or depend on it. The store is this session's
- * profile directory, so there is no workspace config file to edit: a different target needs a fresh approval here.
+ * The one target this session's approval is bound to, shown wherever a choice can approve or depend on it. The store
+ * is this session's profile directory, so there is no workspace config file to edit, and a different target needs a
+ * fresh approval in this session. What a new session of the repository starts with is the approval dialog's own
+ * carry scope line (`src/approval/carry.ts`), which only a TUI session on a git target shows.
  */
 export function targetScopeLine(root: string): string {
-	return `이 세션의 팀 설정과 승인은 지금 작업 대상(${visible(root)})에만 적용됩니다. 대상을 바꾸면 팀 설정은 남지만 다시 승인해야 합니다.`;
+	return `이 세션의 팀 설정과 승인은 지금 작업 대상(${visible(root)})에 묶입니다. 이 세션에서 대상을 바꾸면 팀 설정은 남지만 그 대상에서 다시 승인해야 합니다.`;
 }
 
 /**

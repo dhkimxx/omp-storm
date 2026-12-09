@@ -2,6 +2,7 @@
  * The approval dialog: everything the config hash covers, then exactly "승인" or "취소" (plus options the caller adds).
  * Only the exact label "승인" approves; a host that cannot answer (print mode, --no-ui, form-less ACP) gets a cancel.
  */
+import { carryFirstLine, carryLine, type CarryScope } from "../approval/carry.ts";
 import { STORM_MARK } from "../view/appearance.ts";
 import { renderConfigDiff, renderTeamSummary, shadowLines, visible } from "../view/render.ts";
 import type { InfoLine, InfoSpan, Proposal, ShadowInfo, StormConfig, UiPort } from "../types.ts";
@@ -16,6 +17,13 @@ export interface ApprovalView {
 	warnings?: readonly string[];
 	/** Shown first: what a setup switches on, or the target a change applies to. */
 	context?: string;
+	/**
+	 * The carry scope line: this approval also covers new sessions of the repository (or of this worktree only). It is
+	 * the first line, so a small terminal never cuts it. `none` renders no line.
+	 */
+	carry?: CarryScope;
+	/** A first approval merges the automatic-delegation notice onto that same line. */
+	carryFirst?: "on" | "off";
 	/** Background shown after the diff (why these models): the first thing a small terminal cuts. */
 	notes?: string;
 	/** `notes` line offsets, relative to `notes`; shifted onto the approval panel. */
@@ -55,6 +63,11 @@ export function renderApproval(
 	const annotate = (spans: readonly InfoSpan[]): void => {
 		info?.push({ index: line, spans });
 	};
+	// The scope line survives truncation: it says who else the approval covers, so it comes before everything else.
+	if (view.carry === "repo" || view.carry === "worktree") {
+		push(view.carryFirst ? carryFirstLine(view.carry, view.carryFirst) : carryLine(view.carry));
+		push("");
+	}
 	if (view.context) {
 		push(view.context);
 		push("");

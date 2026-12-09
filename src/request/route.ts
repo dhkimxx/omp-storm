@@ -200,8 +200,15 @@ export async function routeRequest(text: string, deps: RouteDeps): Promise<void>
 		return;
 	}
 	const state = await deps.loadState();
-	// Nothing can run or change without a valid team: the menu sets one up or shows what is wrong.
-	if (state.config.status !== "ok") return deps.handlers.menu();
+	// Nothing can run or change without a valid team: the menu sets one up or shows what is wrong. A menu that carried
+	// the repository's team in (`/storm <request>` on a fresh session) leaves a team this request can use, so it goes
+	// on as the user asked instead of ending on the notice.
+	if (state.config.status !== "ok") {
+		await deps.handlers.menu();
+		const after = await deps.loadState();
+		if (after.config.status !== "ok" || !isApproved(after)) return;
+		return routeRequest(text, deps);
+	}
 	let routed: Routed | undefined;
 	let problem = "이 환경에서는 요청을 분류할 수 없습니다.";
 	if (deps.sideTurn) {

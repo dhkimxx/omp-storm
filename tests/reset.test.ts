@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { initializeAutoDelegation, readAutoDelegationChoice } from "../src/approval/auto.ts";
+import { lastTeamPath } from "../src/approval/last-team.ts";
 import { approveAndSave, type FlowEnv, resetFlow } from "../src/flows.ts";
 import { appendRunIndex, readRunIndex } from "../src/runtime/run-index.ts";
 import { writeRun } from "../src/runtime/run.ts";
@@ -255,7 +256,10 @@ describe("/storm reset", () => {
 	});
 
 	test("a session holding only the target's suggestion lists only that, under its own heading, and says only that went", async () => {
-		await seed();
+		const state = await seed();
+		const file = lastTeamPath(env.agentDir, state.store.targetKey);
+		await mkdir(path.dirname(file), { recursive: true });
+		await writeFile(file, JSON.stringify({ schema: "storm.last-team/v1", savedAt: "2026-11-20T09:00:00.000Z", config: TEAM }));
 		const other = withSession(project, "session-only-suggestion");
 		const f = scriptedUi([RESET]);
 		expect(await resetFlow(other, f.ui)).toBe(true);
