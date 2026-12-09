@@ -1858,10 +1858,33 @@ async function main(): Promise<void> {
 		await session(cancelAll, async (rpc, files) => {
 			const marksFile = join(files.stateDir, "quota-marks.json");
 			const marks = (): Array<{ provider: string; source: string }> => (existsSync(marksFile) ? (JSON.parse(readFileSync(marksFile, "utf8")) as { marks: Array<{ provider: string; source: string }> }).marks : []);
-			const models = files.config().roles.implementer?.models ?? [];
 			const provider = (entry: string | undefined) => entry?.split("/")[0];
+			// The recommended team has no fallback; the user adds one on another provider to every role and approves it,
+			// so marking a provider has nothing left to propose and needs no approval.
+			const primary = files.config().roles.implementer?.models[0];
+			if (primary === undefined) throw new Error("the approved team has no implementer");
+			const otherOf = (entry: string): string => (provider(entry) === "fake" ? "fake2/general-e:high" : "fake/general-b:high");
+			const other = otherOf(primary);
+			files.editConfig(config => {
+				for (const role of Object.values(config.roles)) {
+					const first = role.models[0];
+					if (first !== undefined) role.models = [first, otherOf(first)];
+				}
+			});
+			const approving = rpc.answer;
+			const dialogsFrom = rpc.dialogs.length;
+			const approvalsBefore = files.approvals().length;
+			rpc.answer = choose(APPROVE);
+			await rpc.prompt("/storm");
+			// The approval writes the config in its own serialization: wait for it before taking the bytes below.
+			await until(() => (files.approvals().length > approvalsBefore ? true : undefined), 20_000, "the hand-edited team to be approved");
+			rpc.answer = approving;
+			// The quota checks below look only at their own dialogs, as approveTeam leaves them.
+			rpc.dialogs.splice(dialogsFrom);
+			const models = files.config().roles.implementer?.models ?? [];
 			const fallback = models.find(model => provider(model) !== provider(models[0]));
-			if (!fallback) return suite.skip("quota mark routes to the other provider", `the implementer has no fallback on another provider (${models.join(", ")})`);
+			check("the implementer has the approved fallback on another provider", fallback === other && files.approvals().length >= 1, JSON.stringify(models));
+			if (!fallback) return;
 			const bytes = files.configBytes();
 			// Typed in another case than the team's models spell it.
 			const request = route({ action: "quota", provider: provider(models[0])?.toUpperCase() }, "that provider ran out");
@@ -1872,7 +1895,7 @@ async function main(): Promise<void> {
 			check(
 				"a quota mark needs no approval",
 				rpc.dialogs.every(dialog => !dialog.options.includes(APPROVE)) && files.configBytes() === bytes && marks().some(mark => mark.provider === provider(models[0]) && mark.source === "user"),
-				JSON.stringify(marks()),
+				JSON.stringify({ marks: marks(), configSame: files.configBytes() === bytes, dialogs: rpc.dialogs.map(dialog => [dialog.title, dialog.options]) }),
 			);
 			await rpc.turn("E2E-TASK storm-implementer");
 			check("the role runs on its fallback on another provider", children(llm.all())[0]?.model === modelId(fallback), `child=${children(llm.all())[0]?.model} expected=${modelId(fallback)}`);
