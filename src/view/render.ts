@@ -3,7 +3,7 @@ import { unknownFields } from "../config/schema.ts";
 import { formatUsd } from "../policy/spawn.ts";
 import { agentRows, agentStatusSpans, renderAgentRows } from "../report/agents.ts";
 import { PREFLIGHT_HANDS_OFF, preflightItemLines, preflightSummary } from "../report/preflight-text.ts";
-import { DEFAULT_WORKERS, ROLE_AGENT_PREFIX, ROLES, roleTitle, STORM_VERSION, workerRange } from "../roles.ts";
+import { DEFAULT_WORKERS, ROLE_AGENT_PREFIX, ROLES, roleTitle, SETUP_DEFAULTS, STORM_VERSION, workerRange } from "../roles.ts";
 import { CHECKOUT_CLEANUP_NOTE, CHECKOUT_PLACEMENT_NOTE, CHECKOUT_SNAPSHOT_NOTE, PLANLESS_PLACEMENT_NOTE, RETAINED_SOURCE_NOTE } from "../runtime/contract-text.ts";
 import { CAPTURE_UNKNOWN_LABEL, WORKER_STOP_LABEL, closeoutBrief } from "../runtime/closeout.ts";
 import { activeMs, goalTotals } from "../runtime/goal.ts";
@@ -328,6 +328,9 @@ export function renderConfigDiff(prev: StormConfig | undefined, next: StormConfi
 	return out.join("\n");
 }
 
+/** What 「실행이 끝나면 정리」 deletes, in the words of the approval that switches it on. */
+export const CLEANUP_WHAT = "(실행이 끝날 때마다 최근 3개를 뺀 Storm 실행의 끝난 서브에이전트 omp 기록을 지웁니다)";
+
 /** The head of the one line that carries every setting a first-setup summary folded because it holds the default. */
 export const SUMMARY_DEFAULTS = "그 밖의 설정(기본값)";
 
@@ -337,10 +340,10 @@ export const SUMMARY_DEFAULTS = "그 밖의 설정(기본값)";
  * because it deletes records.
  */
 function foldsAsDefault(field: string, config: StormConfig): boolean {
-	if (field === "우선순위") return config.priority === "balanced";
+	if (field === "우선순위") return config.priority === SETUP_DEFAULTS.priority;
 	if (field === "추가 라운드") return config.rounds === undefined;
-	if (field === "격리") return config.isolation === "shared";
-	if (field === "실행 중 다른 에이전트") return config.fallbackRole === "implementer";
+	if (field === "격리") return config.isolation === SETUP_DEFAULTS.isolation;
+	if (field === "실행 중 다른 에이전트") return config.fallbackRole === SETUP_DEFAULTS.fallbackRole;
 	if (field === "문서 정합") return config.docs !== false;
 	if (field === "실행이 끝나면 정리") return config.cleanup !== true;
 	const role = ROLES.find((spec) => field === `${roleTitle(spec.id)} 워커`);
@@ -365,7 +368,8 @@ export function renderTeamSummary(next: StormConfig, info?: InfoLine[]): string 
 			continue;
 		}
 		const index = out.length;
-		out.push(row.text);
+		// Cleanup deletes records: the row itself says what it deletes, so no separate notice has to.
+		out.push(row.field === "실행이 끝나면 정리" ? `${row.text} ${CLEANUP_WHAT}` : row.text);
 		if (info && row.info) info.push({ index, spans: row.info });
 	}
 	if (folded.size) {
@@ -381,8 +385,8 @@ export function renderTeamSummary(next: StormConfig, info?: InfoLine[]): string 
 function foldedText(fields: ReadonlySet<string>, config: StormConfig): string[] {
 	const parts: string[] = [];
 	if (fields.has("우선순위")) parts.push(`우선순위 ${priorityLabel(config.priority)}`);
-	const workers = ROLES.filter((spec) => fields.has(`${roleTitle(spec.id)} 워커`)).map((spec) => workerText(spec.id, config.roles[spec.id]));
-	if (workers.length) parts.push(`역할별 워커 ${workers.join("·")}`);
+	const workers = ROLES.filter((spec) => fields.has(`${roleTitle(spec.id)} 워커`)).map((spec) => `${spec.title} ${workerText(spec.id, config.roles[spec.id])}`);
+	if (workers.length) parts.push(`워커(${workers.join(", ")})`);
 	if (fields.has("추가 라운드")) parts.push("라운드 제한 없음");
 	if (fields.has("격리")) parts.push(ISOLATION[config.isolation]);
 	if (fields.has("실행 중 다른 에이전트")) parts.push("다른 에이전트는 구현 모델");

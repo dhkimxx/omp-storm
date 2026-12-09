@@ -22,7 +22,7 @@ import type { LaneTrack } from "./view/lane/model.ts";
 import { isoText, renderStatus, renderStatusBrief, renderTrial, resumeRunLine, targetScopeLine, visible } from "./view/render.ts";
 import { runRollback } from "./view/review.ts";
 import { recommendedConfig } from "./view/setup.ts";
-import { buildTrialEnd, modelWarnings } from "./proposals/build.ts";
+import { buildTrialEnd, dropAdoptedTrials, modelWarnings } from "./proposals/build.ts";
 import { type DecideHost, type Decision, decideProposal, movedSince, unattestedRefusal } from "./proposals/decide.ts";
 import { APPROVE, CANCEL, renderApproval } from "./proposals/present.ts";
 import { agentRows, renderAgentReport } from "./report/agents.ts";
@@ -34,7 +34,7 @@ import { clearLastTeam, lastTeamPath, loadLastTeam, saveLastTeam } from "./appro
 import { unapprovedShadows } from "./approval/shadow.ts";
 import { teamSelectors } from "./policy/model-check.ts";
 import { josa } from "./josa.ts";
-import { ROLES, roleTitle } from "./roles.ts";
+import { ROLES, roleTitle, SETUP_DEFAULTS } from "./roles.ts";
 import { type AdjustMenu, type AdjustMenuChoice, type AdjustOutcome, safeLabel, sameAdjustChoice } from "./runtime/adjust.ts";
 import { closeoutHandoff } from "./runtime/closeout.ts";
 import { acquireSessionLease } from "./runtime/lease.ts";
@@ -50,7 +50,7 @@ import { assertSessionStoreSafe, sessionStateDir, sessionStoreDir } from "./sess
 import { advancedSettingsForm, type FormRetry, readAdvancedSettings, recommendationNotes } from "./setup/form.ts";
 import { effortRows, entryFor, fallbackWarnings, modelRows, OMP_PICKER, roleActionRows, roleRows, suggestedEffort, type TeamSlot, withModel, withoutFallback, withoutRole, withRole } from "./setup/team-draft.ts";
 import { applySlotPick, entryForPick, modelSlotRows, slotCurrent } from "./setup/model-draft.ts";
-import { type ModelEntry, parseModelEntry } from "./selector.ts";
+import { entryEffort, type ModelEntry, parseModelEntry } from "./selector.ts";
 import { isApproved, loadProjectState, type ProjectEnv, type ProjectState } from "./state.ts";
 import type { RunRequestResult } from "./tool/host.ts";
 import type { AgentEntry, ApprovalScope, ConfigLoad, Effort, ExplicitSettings, InfoLine, LiveRunRecord, ModelInfo, Proposal, ProposalKind, RoleId, RoleRecommendation, RollbackOption, RunRecord, RunSpec, StatusView, StormConfig, TrialView, UiChoiceRow, UiContext, UiPort } from "./types.ts";
@@ -362,7 +362,17 @@ async function chooseModel(env: FlowEnv, ui: UiPort, draft: StormConfig, id: Rol
 	const value = await selectChoiceRow(ui, `${title}${josa(title, "을/를")} 고르세요`, rows);
 	if (stopIfStale(env, ui) || value === undefined) return undefined;
 	let selector = value;
-	let efforts: readonly Effort[] = tools.catalog.find((model) => model.selector === value)?.efforts ?? [];
+	const listed = tools.catalog.find((model) => model.selector === value);
+	let efforts: readonly Effort[] = listed?.efforts ?? [];
+	if (value !== OMP_PICKER && listed === undefined) {
+		// A model of the team that the catalog does not list now: its levels are unknown, so it keeps the entry it has.
+		const role = draft.roles[id];
+		const kept = role?.models.find((entry) => parseModelEntry(entry).selector === value);
+		if (kept !== undefined) {
+			const effort = entryEffort(kept, role?.effort);
+			return effort ? { selector: value, effort } : { selector: value };
+		}
+	}
 	if (value === OMP_PICKER) {
 		const pick = await ui.pickModel?.(title, slotCurrent(draft.roles[id], slot === "primary" ? 0 : 1));
 		if (stopIfStale(env, ui) || !pick) return undefined;
@@ -398,7 +408,10 @@ async function editRole(env: FlowEnv, ui: UiPort, draft: StormConfig, id: RoleId
 		ui.notify(made.error, "warning");
 		return undefined;
 	}
-	return made.config;
+	// A trial whose candidate is now the role's primary has nothing left to compare.
+	const next = structuredClone(made.config);
+	dropAdoptedTrials(next);
+	return next;
 }
 
 /** The role list until 「완료」: returns the edited draft, or undefined when nothing changed. Nothing is saved here. */
@@ -442,8 +455,10 @@ interface DraftApproval {
 	context: string;
 	warnings: (config: StormConfig) => readonly string[];
 	tools: EditorTools;
-	notes?: string;
-	notesInfo?: InfoLine[];
+	/** The recommendation notes for a draft: only roles still on Storm's choice have one. */
+	notes?: (config: StormConfig) => { notes: string; notesInfo: InfoLine[] };
+	/** What a first setup completes after every edit (the other-agents role once the implementer exists). */
+	fill?: (config: StormConfig) => StormConfig;
 }
 
 /**
@@ -453,13 +468,14 @@ interface DraftApproval {
 async function approveDraft(env: FlowEnv, ui: UiPort, base: StormConfig, opts: DraftApproval): Promise<boolean> {
 	const form = ui.form?.bind(ui);
 	const changes = [CHANGE_MODELS, ...(form ? [ADVANCED] : [])];
-	let draft = base;
+	const fill = opts.fill ?? ((config: StormConfig) => config);
+	let draft = fill(base);
 	for (;;) {
+		const notes = opts.notes?.(draft);
 		const decision = await decideOwned(env, ui, opts.state, { kind: opts.kind, summary: opts.summary, config: draft }, {
 			warnings: opts.warnings(draft),
 			context: opts.context,
-			...(opts.notes ? { notes: opts.notes } : {}),
-			...(opts.notesInfo ? { notesInfo: opts.notesInfo } : {}),
+			...(notes?.notes ? { notes: notes.notes, notesInfo: notes.notesInfo } : {}),
 			compact: true,
 			extraOptions: changes,
 		});
@@ -481,7 +497,7 @@ async function approveDraft(env: FlowEnv, ui: UiPort, base: StormConfig, opts: D
 			choice === CHANGE_MODELS ? await editRoles(env, ui, draft, opts.tools) : choice === ADVANCED && form ? await editAdvanced(env, ui, form, draft) : "leave";
 		if (edited === "leave") return false;
 		if (stopIfStale(env, ui)) return false;
-		if (edited) draft = edited;
+		if (edited) draft = fill(edited);
 	}
 }
 
@@ -571,6 +587,15 @@ async function editModelSlots(env: FlowEnv, ui: UiPort, base: StormConfig, opts:
 }
 
 /**
+ * A first setup's other-agents role once the implementer has a model: the recommendation sets it, but a team the editor
+ * filled had no implementer candidate to set it from. A team in use keeps whatever it chose (an absent one is a block).
+ */
+function firstFill(config: StormConfig): StormConfig {
+	if (config.fallbackRole !== undefined || config.roles.implementer === undefined) return config;
+	return { ...config, fallbackRole: SETUP_DEFAULTS.fallbackRole };
+}
+
+/**
  * Setup and re-setup, without the model: Storm computes the recommended team (one model per role; a fallback the user
  * had stays) and shows it as a short card. 「승인」 saves it; 「모델 바꾸기」 opens the role editor (a model, then its
  * effort), 「고급 설정」 the worker ranges and run settings, and both come back to the card. The first approval for
@@ -589,7 +614,7 @@ export async function setupFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 	const firstApproval = await firstLocalApproval(state);
 	const ctx = await prepareAnalysis(env, ui);
 	const current = state.config.status === "ok" ? state.config.config : undefined;
-	const priority = current ? teamPriority(current) : "balanced";
+	const priority = current ? teamPriority(current) : SETUP_DEFAULTS.priority;
 	const recs = ctx.recommend(priority);
 	let proposed = recommendedConfig(recs, priority, current);
 	const tools: EditorTools = { recs, catalog: ctx.available };
@@ -605,33 +630,42 @@ export async function setupFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 			markdown: checked.errors.map((error) => `- ${error}`).join("\n"),
 		});
 		if (stopIfStale(env, ui)) return;
-		const edited = choice === CHANGE_MODELS ? await editRoles(env, ui, proposed, tools) : undefined;
-		if (stopIfStale(env, ui)) return;
-		if (!edited) {
+		if (choice !== CHANGE_MODELS) {
 			notifySetup(ui, { outcome: "cancelled" });
 			return;
 		}
-		proposed = edited;
+		// Back to the editor until the team is whole (the implementer has a model); leaving it cancels.
+		for (;;) {
+			const edited = await editRoles(env, ui, proposed, tools);
+			if (stopIfStale(env, ui)) return;
+			if (!edited) {
+				notifySetup(ui, { outcome: "cancelled" });
+				return;
+			}
+			proposed = firstFill(edited);
+			const errors = validateConfig(proposed).errors;
+			if (!errors.length) break;
+			ui.notify(`팀이 아직 완성되지 않았습니다: ${errors.join("; ")}`, "warning");
+		}
 	}
-	// What "승인" switches on beyond the models comes first after the auto-delegation disclosure: a small terminal cuts the panel from the end.
-	const cleanupNotice =
-		proposed.cleanup === true && current?.cleanup !== true
-			? `「실행이 끝나면 정리」가 켜집니다: 실행이 끝날 때마다 최근 3개를 뺀 Storm 실행의 끝난 서브에이전트 omp 기록을 지웁니다(끄기: 「${ui.form ? ADVANCED : "승인한 뒤 /storm <요청>"}」).`
-			: "";
+	// What "승인" switches on beyond the models comes first: a small terminal cuts the panel from the end. Cleanup says
+	// what it deletes on its own row of the team.
 	const context = [
 		firstApproval ? AUTO_DISCLOSURE : "",
 		targetScopeLine(state.repo.root),
-		cleanupNotice,
 		state.config.status === "invalid" ? "이 세션의 팀 설정에 오류가 있어 새로 만듭니다." : "",
 	]
 		.filter(Boolean)
 		// One sentence each, on consecutive lines: the short card has to fit beside the selector.
 		.join("\n");
-	const notesInfo: InfoLine[] = [];
-	const notes = recommendationNotes(recs, proposed, notesInfo);
+	const notes = (config: StormConfig) => {
+		const notesInfo: InfoLine[] = [];
+		return { notes: recommendationNotes(recs, config, notesInfo), notesInfo };
+	};
 	const summary = current ? "Storm 추천 팀으로 다시 설정" : "Storm 추천 팀";
 	const warnings = (config: StormConfig) => [...ctx.detection(env.activeTools).warnings, ...ctx.analysis.warnings, ...modelWarnings(config, ctx), ...fallbackWarnings(config)];
-	if (await approveDraft(env, ui, proposed, { state, kind: "setup", summary, context, warnings, tools, notes, notesInfo })) {
+	const fill = current ? undefined : firstFill;
+	if (await approveDraft(env, ui, proposed, { state, kind: "setup", summary, context, warnings, tools, notes, ...(fill ? { fill } : {}) })) {
 		await activateAutoAfterApproval(env, state, ui, firstApproval);
 	}
 }
@@ -1084,6 +1118,7 @@ const HUB = {
 	auto: "auto",
 	settings: "settings",
 	editModels: "edit-models",
+	advanced: "advanced",
 	models: "models",
 	setup: "setup",
 	rollback: "rollback",
@@ -1366,6 +1401,7 @@ export async function hubFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 async function settingsFlow(env: FlowEnv, ui: UiPort, state: OkState, rollbacks: readonly RollbackOption[]): Promise<boolean> {
 	const rows: UiChoiceRow[] = [];
 	rows.push({ value: HUB.editModels, label: EDIT_MODELS });
+	if (ui.form) rows.push({ value: HUB.advanced, label: ADVANCED });
 	rows.push({ value: HUB.models, label: MENU.models });
 	rows.push({ value: HUB.setup, label: MENU.setup });
 	if (rollbacks.length) rows.push({ value: HUB.rollback, label: MENU.rollback });
@@ -1379,6 +1415,7 @@ async function settingsFlow(env: FlowEnv, ui: UiPort, state: OkState, rollbacks:
 	if (stopIfStale(env, ui)) return false;
 	// The approved team as it is, never a recommendation: the editor changes only what the user picks.
 	if (choice === HUB.editModels) await editApprovedTeam(env, ui, state, scope);
+	else if (choice === HUB.advanced && ui.form) await editApprovedSettings(env, ui, ui.form.bind(ui), state, scope);
 	else if (choice === HUB.models) await modelsFlow(env, ui);
 	else if (choice === HUB.setup) await setupFlow(env, ui);
 	else if (choice === HUB.rollback) await rollbackFlow(env, ui, state, rollbacks);
@@ -1401,6 +1438,22 @@ async function editApprovedTeam(env: FlowEnv, ui: UiPort, state: OkState, scope:
 	}
 	const warnings = (draft: StormConfig) => [...modelWarnings(draft, ctx), ...fallbackWarnings(draft)];
 	await approveDraft(env, ui, edited, { state, kind: "reselect", summary: EDIT_MODELS, context: scope, warnings, tools });
+}
+
+/** 설정 → 「고급 설정」: the approved team's worker ranges and run settings, then the approval card. */
+async function editApprovedSettings(env: FlowEnv, ui: UiPort, form: NonNullable<UiPort["form"]>, state: OkState, scope: string): Promise<void> {
+	const config = state.config.config;
+	const edited = await editAdvanced(env, ui, form, config);
+	if (stopIfStale(env, ui)) return;
+	if (!edited) {
+		ui.notify("고급 설정을 바꾸지 않았습니다.");
+		return;
+	}
+	const ctx = await prepareAnalysis(env, ui);
+	if (stopIfStale(env, ui)) return;
+	const tools: EditorTools = { recs: ctx.recommend(teamPriority(config)), catalog: ctx.available };
+	const warnings = (draft: StormConfig) => [...modelWarnings(draft, ctx), ...fallbackWarnings(draft)];
+	await approveDraft(env, ui, edited, { state, kind: "reselect", summary: ADVANCED, context: scope, warnings, tools });
 }
 
 /**

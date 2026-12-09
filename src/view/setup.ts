@@ -1,10 +1,8 @@
 /** Turns recommendations into a Storm config. */
-import { DEFAULT_WORKERS, workerRange } from "../roles.ts";
+import { DEFAULT_WORKERS, SETUP_DEFAULTS, workerRange } from "../roles.ts";
 import { entryEffort, formatModelEntry, parseModelEntry } from "../selector.ts";
 import type { Candidate, Priority, RoleConfig, RoleRecommendation, StormConfig } from "../types.ts";
 
-/** Run settings of a first setup. */
-const FIRST_ISOLATION: StormConfig["isolation"] = "shared";
 
 /** A models[] entry with the candidate's effort for the role; bare when the model has no effort control. */
 function candidateEntry(c: Candidate): string {
@@ -52,7 +50,7 @@ export function recommendedConfig(recs: RoleRecommendation[], priority: Priority
 		version: 1,
 		priority,
 		roles,
-		isolation: current?.isolation ?? FIRST_ISOLATION,
+		isolation: current?.isolation ?? SETUP_DEFAULTS.isolation,
 	};
 	if (current?.budget) config.budget = { ...current.budget };
 	if (current?.rounds !== undefined) config.rounds = current.rounds;
@@ -62,7 +60,7 @@ export function recommendedConfig(recs: RoleRecommendation[], priority: Priority
 	if (current?.jobs !== undefined) config.jobs = structuredClone(current.jobs);
 	if (disabled.length) config.disabledRoles = [...disabled];
 	// Without a current team other agents borrow the implementer's models; an absent fallbackRole in one is a deliberate block.
-	const fallback = current ? current.fallbackRole : "implementer";
+	const fallback = current ? current.fallbackRole : SETUP_DEFAULTS.fallbackRole;
 	if (fallback !== undefined && Object.hasOwn(roles, fallback)) config.fallbackRole = fallback;
 	const trials = current?.trials?.filter((t) => Object.hasOwn(roles, t.role));
 	if (trials?.length) config.trials = structuredClone(trials);

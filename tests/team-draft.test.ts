@@ -16,7 +16,7 @@ import {
 	withoutRole,
 	withRole,
 } from "../src/setup/team-draft.ts";
-import { renderTeamSummary, SUMMARY_DEFAULTS } from "../src/view/render.ts";
+import { CLEANUP_WHAT, renderTeamSummary, SUMMARY_DEFAULTS } from "../src/view/render.ts";
 import { recommendedConfig } from "../src/view/setup.ts";
 import type { StormConfig } from "../src/types.ts";
 import { cand, model, rec, recs, TEAM } from "./support.ts";
@@ -134,7 +134,7 @@ describe("the short first-setup card", () => {
 		expect(defaults).toContain("문서 정합 켬");
 		expect(defaults).not.toContain("라운드");
 		// Cleanup deletes records, so it is never folded while on.
-		expect(lines).toContain("- 실행이 끝나면 정리: 켬");
+		expect(lines).toContain(`- 실행이 끝나면 정리: 켬 ${CLEANUP_WHAT}`);
 	});
 
 	test("nothing to fold: no defaults line", () => {

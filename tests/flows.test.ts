@@ -19,8 +19,8 @@ import { recommendedConfig } from "../src/view/setup.ts";
 import { isApproved, loadProjectState } from "../src/state.ts";
 import type { RunRequestResult } from "../src/tool/host.ts";
 import type { FormData, InfoLine, RunRecord, RunSpec, StormConfig, TrialConfig, UiChoiceRow, UiPort } from "../src/types.ts";
-import { APPROVE, CANCEL, FULL_SETTINGS } from "../src/proposals/present.ts";
-import { SUMMARY_DEFAULTS } from "../src/view/render.ts";
+import { APPROVE, CANCEL } from "../src/proposals/present.ts";
+import { CLEANUP_WHAT, SUMMARY_DEFAULTS } from "../src/view/render.ts";
 import { agentEntry, runRecord } from "./fixtures.ts";
 import { type Answer, git, gitRepo, makeProject, model, pick, type ScriptedUi, scriptedUi, TEAM, type TestProject, withSession } from "./support.ts";
 import { modelStopApproved, modelStopLabel } from "../src/report/model-stop.ts";
@@ -47,8 +47,8 @@ const DONE = "완료";
 /** The role menu's model row. */
 const ROLE_MODEL = "모델 바꾸기";
 /** A first setup's short card: no form surface, then with one. */
-const CARD = [APPROVE, CHANGE_MODELS, FULL_SETTINGS, CANCEL];
-const CARD_FORMS = [APPROVE, CHANGE_MODELS, ADVANCED, FULL_SETTINGS, CANCEL];
+const CARD = [APPROVE, CHANGE_MODELS, CANCEL];
+const CARD_FORMS = [APPROVE, CHANGE_MODELS, ADVANCED, CANCEL];
 /** Picks the option whose label contains `part`: model rows carry names and marks around the selector. */
 const labelWith = (part: string): Answer => options => options.find(option => option.includes(part));
 /** The old toggle labels are still the explicit-switch contract; the first approval default is separate. */
@@ -323,7 +323,7 @@ describe("team editor", () => {
 		expect(forms).toEqual([]);
 		// The edit lives in 설정, never on the hub's first panel, and needs no native picker.
 		expect(f.selects[0]?.options).not.toContain(EDIT_MODELS);
-		expect(f.selects[1]?.options).toEqual([EDIT_MODELS, MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
+		expect(f.selects[1]?.options).toEqual([EDIT_MODELS, ADVANCED, MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
 		expect(f.selects[2]?.options).toEqual([...ROLE_LIST, DONE]);
 		// The required role cannot be switched off; a role with one model offers to add a fallback.
 		expect(f.selects[3]?.options).toEqual([ROLE_MODEL, "폴백 추가", "뒤로"]);
@@ -440,6 +440,23 @@ describe("team editor", () => {
 		expect(await state.store.list()).toHaveLength(1);
 	});
 
+	test("설정 → 고급 설정 changes the approved team's settings alone, through the approval card", async () => {
+		await approve(TEAM);
+		const f = scriptedUi([SETTINGS, ADVANCED, APPROVE]);
+		withForms(f, form => (hasField(form, FIELD.rounds) ? { [FIELD.rounds]: 4 } : {}));
+		await hubFlow(env, f.ui);
+		expect(f.selects[1]?.options).toEqual([EDIT_MODELS, ADVANCED, MODEL_CHECK, SETUP_ROW, RESET_ROW, CLOSE]);
+		expect(f.selects[2]?.markdown).toContain("추가 라운드");
+		const state = await load();
+		expect(state.config.status === "ok" && state.config.config).toEqual({ ...TEAM, rounds: 4 });
+		expect(isApproved(state)).toBe(true);
+
+		// Without a form surface there is no such row.
+		const plain = scriptedUi([SETTINGS, CLOSE]);
+		await hubFlow(env, plain.ui);
+		expect(plain.selects[1]?.options).not.toContain(ADVANCED);
+	});
+
 	test("I3: the menu item for a stopped worker opens on the slot that already holds its model, and says what happens next", async () => {
 		const multi: StormConfig = { ...TEAM, roles: { ...TEAM.roles, explorer: { agent: "storm-explorer", models: ["a/x", "b/z", "c/k"], effort: "low" } } };
 		await approve(multi);
@@ -483,7 +500,7 @@ describe("setup", () => {
 		for (const role of Object.values(expected.roles)) expect(markdown).toContain(role.models.join(", "));
 		// Every default-valued setting is on one line with its value; the recommendation notes wait for 전체 설정 보기.
 		const defaults = markdown.split("\n").find(line => line.startsWith(`- ${SUMMARY_DEFAULTS}`))!;
-		for (const part of ["공유 작업 트리", "문서 정합 켬", "다른 에이전트는 구현 모델", "역할별 워커", "라운드 제한 없음"]) expect(defaults).toContain(part);
+		for (const part of ["공유 작업 트리", "문서 정합 켬", "다른 에이전트는 구현 모델", "워커(탐색 1~4", "라운드 제한 없음"]) expect(defaults).toContain(part);
 		expect(markdown).not.toContain("추천 근거");
 		expect(markdown.startsWith(AUTO_DISCLOSURE)).toBe(true);
 		expect(markdown.split(STORM_MARK)).toHaveLength(2);
@@ -494,15 +511,6 @@ describe("setup", () => {
 		expect(isApproved(state)).toBe(true);
 		expect(await autoChoice()).toBe("on");
 		expect(f.reports).toEqual([]);
-	});
-
-	test("전체 설정 보기 shows every setting and the notes, then asks again", async () => {
-		const f = scriptedUi([FULL_SETTINGS, APPROVE]);
-		await setupFlow(env, f.ui);
-		expect(f.selects.map(select => select.options)).toEqual([CARD, CARD]);
-		expect(f.reports).toHaveLength(1);
-		for (const part of ["추천 근거", "격리", "문서 정합", "탐색 워커"]) expect(f.reports[0]!.markdown).toContain(part);
-		expect(isApproved(await load())).toBe(true);
 	});
 
 	test("an unanswered dialog saves nothing", async () => {
@@ -554,9 +562,9 @@ describe("setup", () => {
 		await setupFlow(env, first.ui);
 		const markdown = first.selects[0]!.markdown!;
 		expect(markdown.startsWith(AUTO_DISCLOSURE)).toBe(true);
-		const lead = markdown.split("\n").find(line => line.includes("「실행이 끝나면 정리」가 켜집니다"))!;
-		expect(lead).toBeDefined();
-		expect(lead).not.toMatch(/^(#|\*\*|- |$)/);
+		// Cleanup deletes records: its own row says what it deletes.
+		const lead = markdown.split("\n").find(line => line.includes(CLEANUP_WHAT))!;
+		expect(lead).toStartWith("- 실행이 끝나면 정리: 켬");
 
 		await approve({ ...TEAM, cleanup: true });
 		const again = scriptedUi([CANCEL]);
@@ -709,6 +717,8 @@ describe("automatic delegation", () => {
 		const state = await load();
 		expect(isApproved(state)).toBe(true);
 		expect(state.config.status === "ok" && state.config.config.roles.implementer?.models).toEqual(["pz/tiny:low"]);
+		// The recommendation would have let other agents borrow the implementer's models; the filled team does too.
+		expect(state.config.status === "ok" && state.config.config.fallbackRole).toBe("implementer");
 	});
 
 	test("an activation write failure keeps the approved team and says auto is not confirmed", async () => {

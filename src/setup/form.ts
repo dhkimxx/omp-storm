@@ -4,6 +4,7 @@ import { ON_EXCEED, speedText, tierLabel, usd, visible } from "../view/render.ts
 import { scoreText } from "../lineage/metrics.ts";
 import { MAX_WORKERS, ROLES, workerRange } from "../roles.ts";
 import { MAX_EXTRA_ROUNDS } from "../runtime/rounds.ts";
+import { parseModelEntry } from "../selector.ts";
 import type { BudgetConfig, FormData, InfoLine, InfoSpan, RoleRecommendation, StormConfig } from "../types.ts";
 
 /** The edited team with warnings for the approval dialog, or what is wrong with the answers. */
@@ -48,7 +49,9 @@ export function recommendationNotes(recs: readonly RoleRecommendation[], config:
 	const rich: InfoSpan[][] = [];
 	for (const rec of recs) {
 		const chosen = rec.candidates[rec.chosenIndex];
-		if (!chosen || !Object.hasOwn(config.roles, rec.role.id)) continue;
+		const primary = config.roles[rec.role.id]?.models[0];
+		// A role the user moved off Storm's choice has no recommendation left to explain.
+		if (!chosen || primary === undefined || parseModelEntry(primary).selector !== chosen.selector) continue;
 		const role = visible(rec.role.title);
 		const label = visible(chosen.label);
 		const why = chosen.why[0] ? ` — ${visible(chosen.why[0])}` : "";

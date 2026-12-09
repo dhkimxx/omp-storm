@@ -149,5 +149,8 @@ describe("recommendation notes", () => {
 		const lines = recommendationNotes(recs(), proposed).split("\n").filter(line => line.startsWith("- "));
 		expect(lines).toHaveLength(2);
 		expect(recommendationNotes([], proposed)).toBe("");
+		// A role moved off Storm's choice has nothing left to explain.
+		const moved = { ...proposed, roles: { ...proposed.roles, explorer: { ...proposed.roles.explorer!, models: ["z/own"] } } };
+		expect(recommendationNotes(recs(), moved).split("\n").filter(line => line.startsWith("- "))).toHaveLength(1);
 	});
 });

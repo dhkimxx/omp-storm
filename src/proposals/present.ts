@@ -23,14 +23,11 @@ export interface ApprovalView {
 	/** The start check for this config (`preflightApprovalText`): after the warnings, before the team. */
 	preflight?: string;
 	/**
-	 * A new team (no `current`) as its summary: every model and effort, the settings that differ from the default and
-	 * one line for the rest, without the notes. {@link FULL_SETTINGS} opens everything the hash covers.
+	 * A new team (no `current`) as its summary: every model and effort, each setting that differs from the default and
+	 * one line with every default value, without the notes. Nothing the hash covers is left out of it.
 	 */
 	compact?: boolean;
 }
-
-/** Opens the whole approval (every setting the hash covers, and the notes) beside a compact summary. */
-export const FULL_SETTINGS = "전체 설정 보기";
 
 /**
  * What "승인" covers, most consequential first, because a small terminal cuts the panel from the end: the caller's
@@ -124,21 +121,12 @@ export async function presentProposal(
 	const info: InfoLine[] = [];
 	const markdown = renderApproval(proposal.summary, current, proposal.config, opts, info);
 	const title = proposal.kind === "setup" ? "Storm 팀 제안" : "Storm 변경 제안";
-	const compact = opts.compact === true && current === undefined;
-	for (;;) {
-		const answer = await ui.select("이 변경을 승인할까요?", [APPROVE, ...extras, ...(compact ? [FULL_SETTINGS] : []), CANCEL], {
-			title,
-			consent: [APPROVE],
-			markdown,
-			...(info.length ? { info } : {}),
-		});
-		if (answer === APPROVE) return "approved";
-		if (compact && answer === FULL_SETTINGS) {
-			// Read-only: the whole approval, then the same question again.
-			const full: InfoLine[] = [];
-			await ui.report(title, renderApproval(proposal.summary, current, proposal.config, { ...opts, compact: false }, full), full);
-			continue;
-		}
-		return answer !== undefined && extras.includes(answer) ? { extra: answer } : "cancelled";
-	}
+	const answer = await ui.select("이 변경을 승인할까요?", [APPROVE, ...extras, CANCEL], {
+		title,
+		consent: [APPROVE],
+		markdown,
+		...(info.length ? { info } : {}),
+	});
+	if (answer === APPROVE) return "approved";
+	return answer !== undefined && extras.includes(answer) ? { extra: answer } : "cancelled";
 }
