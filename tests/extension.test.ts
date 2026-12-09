@@ -15,6 +15,8 @@ import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { readAutoDelegation, writeAutoDelegation } from "../src/approval/auto.ts";
+import { writeCarryAuto, writeCarryTeam } from "../src/approval/carry.ts";
+import { configHash } from "../src/config/canonical.ts";
 import { writeConfig, configPath } from "../src/config/store.ts";
 import { prepareAnalysis } from "../src/context.ts";
 import storm, { bindIntegrationRuntime, type IntegrationRuntimePorts } from "../src/extension.ts";
@@ -53,7 +55,7 @@ import { treeAgainst } from "../src/runtime/tree.ts";
 import { sessionStoreDir } from "../src/session-scope.ts";
 import { USER_TURN_LATE, USER_TURN_UNCHECKED, userTurnOverBudget, userTurnStopped } from "../src/runtime/user-turn.ts";
 import { PLAN_PREVIEW_HEAD } from "../src/tool/storm-tool.ts";
-import { loadProjectState } from "../src/state.ts";
+import { isApproved, loadProjectState } from "../src/state.ts";
 import { STORM_MARK } from "../src/view/appearance.ts";
 import * as admissionModule from "../src/worker-admission.ts";
 import { persistWorkerAdmission, readWorkerAdmission, revokeWorkerAdmissions, workerAdmissionKey } from "../src/worker-admission.ts";
@@ -1405,6 +1407,112 @@ describe("a run through the hooks", () => {
 		const review = (await omp.emit("tool_call", { toolName: "task", input: { agent: "storm-reviewer", name: "check", task: "Review" } }, main)) as { input: Record<string, unknown> };
 		expect(review.input).toMatchObject({ isolated: true });
 		expect(String(review.input.name)).toMatch(/^run-.*-lane-\d+$/);
+	});
+
+	const CARRIED = "이전에 승인한 팀을 이 세션에 적용했습니다";
+	/** A team record this repository's next TUI session may carry, approved an hour ago with its scope line shown. */
+	const seedCarry = async (): Promise<void> => {
+		const state = await loadProjectState(project.env);
+		await writeCarryTeam({
+			agentDir: project.env.agentDir,
+			repo: state.repo,
+			target: state.repo.root,
+			targetKey: state.store.targetKey,
+			config: TEAM,
+			configHash: configHash(TEAM),
+			shadowedAgents: [],
+			carry: true,
+			approvedAt: new Date(Date.now() - 3_600_000).toISOString(),
+		});
+	};
+	const carriedNotices = (omp: ReturnType<typeof fakeOmp>): number => omp.notices.filter(notice => notice.text.includes(CARRIED)).length;
+
+	test("a TUI session_start carries the repository's team and its automatic delegation; RPC leaves the session without one", async () => {
+		await gitRepo(project.root);
+		await seedCarry();
+		await writeCarryAuto(project.env.agentDir, (await loadProjectState(project.env)).repo, "on");
+		const omp = fakeOmp(project);
+		const rpc = omp.ctx(MAIN);
+		await omp.emit("session_start", {}, rpc);
+		expect((await loadProjectState(project.env)).config.status).toBe("missing");
+		expect(carriedNotices(omp)).toBe(0);
+		const tui = { ...rpc, mode: "tui" } as ExtensionContext;
+		await omp.emit("session_start", {}, tui);
+		const carried = await loadProjectState(project.env);
+		expect(carried.config.status).toBe("ok");
+		expect(isApproved(carried)).toBe(true);
+		expect(carried.approval?.carryShown).toBe(true);
+		expect(await readAutoDelegation(carried.sessionDir)).toBe(true);
+		expect(carriedNotices(omp)).toBe(1);
+		expect(omp.notices.find(notice => notice.text.includes(CARRIED))?.text).toMatch(/^이전에 승인한 팀을 이 세션에 적용했습니다\([0-9a-f]{8} · \d{4}-\d{2}-\d{2}\) · 자동 위임 켜짐 · 바꾸려면 \/storm$/);
+		// A session that has its team is not carried into again.
+		await omp.emit("session_start", {}, tui);
+		expect(carriedNotices(omp)).toBe(1);
+	});
+
+	test("session_switch and session_branch carry the team into a new conversation; the next one carries it again", async () => {
+		await gitRepo(project.root);
+		await seedCarry();
+		const omp = fakeOmp(project);
+		const tui = { ...omp.ctx(MAIN), mode: "tui" } as ExtensionContext;
+		await omp.emit("session_start", {}, tui);
+		expect(carriedNotices(omp)).toBe(1);
+		omp.setSessionId("carry-switched");
+		await omp.emit("session_switch", { reason: "new" }, tui);
+		await until(() => carriedNotices(omp) === 2);
+		const switched = await loadProjectState({ ...project.env, sessionId: "carry-switched" });
+		expect(isApproved(switched)).toBe(true);
+		// No saved choice for the repository: the carried session starts with automatic delegation off.
+		expect(await readAutoDelegation(switched.sessionDir)).toBe(false);
+		// The next conversation reads the same record: the adoption did not rewrite it.
+		omp.setSessionId("carry-branched");
+		await omp.emit("session_branch", { reason: "fork" }, tui);
+		await until(() => carriedNotices(omp) === 3);
+		expect(isApproved(await loadProjectState({ ...project.env, sessionId: "carry-branched" }))).toBe(true);
+	});
+
+	test("a context clear is not one of the two moments: the team stays where it is and the next switch still carries it", async () => {
+		await gitRepo(project.root);
+		await seedCarry();
+		const omp = fakeOmp(project);
+		const tui = { ...omp.ctx(MAIN), mode: "tui" } as ExtensionContext;
+		// A conversation that cleared its context and has no team of its own: nothing enters it here.
+		omp.setSessionId("carry-cleared");
+		await omp.emit("session_clear", {}, tui);
+		expect(carriedNotices(omp)).toBe(0);
+		expect((await loadProjectState({ ...project.env, sessionId: "carry-cleared" })).config.status).toBe("missing");
+		// The switch right after it is a moment of its own.
+		omp.setSessionId("carry-after-clear");
+		await omp.emit("session_switch", { reason: "new" }, tui);
+		await until(() => carriedNotices(omp) === 1);
+		expect(isApproved(await loadProjectState({ ...project.env, sessionId: "carry-after-clear" }))).toBe(true);
+	});
+
+	test("a session reset in this process is not handed the team again; a new conversation still is", async () => {
+		await gitRepo(project.root);
+		await seedCarry();
+		const omp = fakeOmp(project);
+		const plain = omp.ctx(MAIN);
+		const tui = { ...plain, mode: "tui" } as ExtensionContext;
+		await omp.emit("session_start", {}, tui);
+		expect(carriedNotices(omp)).toBe(1);
+		// The fake host answers dialogs only outside its TUI; the reset is the same flow either way.
+		omp.answers.push("초기화");
+		await omp.command("reset", plain);
+		expect(omp.answers).toHaveLength(0);
+		expect((await loadProjectState(project.env)).config.status).toBe("missing");
+		// Another session of the repository approves a team again.
+		await seedCarry();
+		omp.setSessionId("carry-elsewhere");
+		await omp.emit("session_switch", { reason: "new" }, tui);
+		await until(() => carriedNotices(omp) === 2);
+		expect(isApproved(await loadProjectState({ ...project.env, sessionId: "carry-elsewhere" }))).toBe(true);
+		// Back in the session that was reset: reopened or started again, it stays without a team.
+		omp.setSessionId(project.sessionId);
+		await omp.emit("session_switch", { reason: "resume" }, tui);
+		await omp.emit("session_start", {}, tui);
+		expect((await loadProjectState(project.env)).config.status).toBe("missing");
+		expect(carriedNotices(omp)).toBe(2);
 	});
 
 	test("the status line shows the live run, then the past-tense line until the next prompt", async () => {

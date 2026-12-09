@@ -674,10 +674,11 @@ async function ensureApprovedTeam(): Promise<void> {
 
 const scenario = (name: string, body: () => Promise<void>, timeoutMs?: number): Promise<void> =>
 	suite.step(name, async () => {
-		// The suite shares one profile, and a new session offers the target's last approved team (0.32 O2). Every scenario
-		// here starts its new sessions from the recommendation, so an earlier scenario's team (its required checks, its
-		// models) must not carry over: the suggestion is cleared between scenarios.
+		// The suite shares one profile, and a new TUI session carries in (or is offered) the repository's last approved
+		// team. Every scenario here starts its new sessions from the recommendation, so an earlier scenario's team (its
+		// required checks, its models) must not carry over: the carry records and the old suggestion are cleared.
 		rmSync(dirname(lastTeamPath(env.agentDir, "0".repeat(64))), { recursive: true, force: true });
+		rmSync(join(env.agentDir, "storm", "carry"), { recursive: true, force: true });
 		await ensureApprovedTeam();
 		await body();
 	}, timeoutMs);
@@ -822,6 +823,50 @@ async function main(): Promise<void> {
 		},
 		240_000,
 	);
+
+	await scenario("carry: a TUI approval with the scope line takes the team into a new session of the repository", async () => {
+		const carryDir = join(env.agentDir, "storm", "carry");
+		/** A new native session with a transcript and no Storm team yet. */
+		const bareSession = async (text: string): Promise<{ id: string; dir: string }> => {
+			const seed = new Rpc(env, cancelAll, { model: "fake/general-b" });
+			try {
+				await seed.ready();
+				await seed.turn(text);
+				await seed.identify();
+				return { id: seed.sessionId, dir: seed.sessionDir };
+			} finally {
+				await seed.close();
+			}
+		};
+		const first = await bareSession("Storm carry fixture: first session.");
+		const approving = new Tui(env, { model: "fake/general-b", flags: ["--motion", "none"], resume: first.id, sessionDir: first.dir });
+		try {
+			await approving.ready();
+			const typed = await approving.submit("/storm");
+			await approving.selector(typed);
+			// The line wraps inside the dialog's frame: compare without spaces, breaks and border glyphs.
+			const flat = (text: string): string => text.replace(/[\s│┃|]+/gu, "");
+			check("the first approval says it covers new sessions of this repository", flat(approving.text(typed)).includes(flat("이 승인은 이 저장소의 새 세션에도 적용됩니다")), approving.text(typed).slice(-600));
+			await answer(approving, typed, APPROVE);
+			const firstFiles = new StormFiles(env, first.id);
+			await suite.eventually("the approval is saved and the repository's team record written", () => firstFiles.approvals().length === 1 && existsSync(carryDir) && readdirSync(carryDir).some(name => /^[0-9a-f]{64}\.json$/.test(name)), () => (existsSync(carryDir) ? readdirSync(carryDir).join(",") : "no carry dir"));
+		} finally {
+			await approving.close();
+		}
+
+		const second = await bareSession("Storm carry fixture: second session.");
+		const carried = new Tui(env, { model: "fake/general-b", flags: ["--motion", "none"], resume: second.id, sessionDir: second.dir });
+		try {
+			await carried.ready();
+			await carried.shows("이전에 승인한 팀을 이 세션에 적용했습니다", 0, 30_000);
+			const secondFiles = new StormFiles(env, second.id);
+			const firstFiles = new StormFiles(env, first.id);
+			check("the new session holds the same team and its own approval, asked nothing", secondFiles.approvals().length === 1 && secondFiles.configBytes() !== null && JSON.stringify(secondFiles.config()) === JSON.stringify(firstFiles.config()), `approvals=${secondFiles.approvals().length}`);
+			check("the carried session took the repository's automatic-delegation choice", (await readAutoDelegationChoice(secondFiles.sessionDir)) === "on", await readAutoDelegationChoice(secondFiles.sessionDir));
+		} finally {
+			await carried.close();
+		}
+	}, 240_000);
 
 	await suite.step("setup: one approved Storm slot can change effort without walking the interview", async () => {
 		await session(async (tui, files) => {

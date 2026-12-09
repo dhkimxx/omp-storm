@@ -144,14 +144,15 @@ async function main(): Promise<void> {
 			const run = await first.files.finishedRun(before);
 			check("the first session owns the run record and its index line", first.files.runs().some(record => record.runId === run.runId) && first.files.index().some(line => line.runId === run.runId), run.runId);
 
-			// The second session: the first session's team is only a suggestion there; it leaves it for the recommended
-			// team and turns automatic delegation on. A real turn materializes its transcript so a later `--resume` can open it.
+			// The second session: an RPC session neither carries nor is offered the first session's team (carrying is the
+			// TUI's); it approves Storm's recommendation and turns automatic delegation on. A real turn materializes its
+			// transcript so a later `--resume` can open it.
 			const offered = second.rpc.dialogs.length;
-			second.rpc.answer = choose(LAST_TEAM.recommend, APPROVE);
+			second.rpc.answer = choose(APPROVE);
 			await second.rpc.prompt("/storm");
 			check(
-				"the second session is offered the first session's team as a suggestion",
-				second.rpc.dialogs[offered]?.options.includes(LAST_TEAM.recommend) === true,
+				"the second RPC session is not handed or offered the first session's team",
+				second.rpc.dialogs[offered] !== undefined && !second.rpc.dialogs[offered]!.options.includes(LAST_TEAM.recommend),
 				JSON.stringify(second.rpc.dialogs[offered]?.options),
 			);
 			second.rpc.answer = choose(AUTO_OFF_LABEL);

@@ -14,6 +14,7 @@ import { AgentRegistry, type ExtensionAPI, type ExtensionContext, type SessionMo
 import { getActiveProfile } from "@oh-my-pi/pi-utils";
 import { canonicalJson, sha256Hex } from "./config/canonical.ts";
 import { readAutoDelegation } from "./approval/auto.ts";
+import { CARRY_AUTH_MS, adoptCarry, carryNotice, carrySuppressed, readCarry } from "./approval/carry.ts";
 import { onboardOnce } from "./approval/last-team.ts";
 import { ompModeBlock } from "./policy/omp-mode.ts";
 import { gatherPreflight, type PreflightHost } from "./report/preflight.ts";
@@ -41,6 +42,7 @@ import {
 	autoDelegationFlow,
 	type FlowEnv,
 	hubFlow,
+	teamlessFlow,
 	modelsFlow,
 	resetFlow,
 	resumeFlow,
@@ -2180,6 +2182,9 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				return scope === undefined ? [] : listAgents({ ancestorId: ctx.agent.id, scope });
 			},
 			hasHub: ctx.mode === "tui" && ctx.hasUI,
+			// Carry records are written and read in this exact host only; print, RPC and ACP keep their old behavior.
+			tui: ctx.hasUI && ctx.mode === "tui",
+			carryAuth: selectors => probeCredentialsDetailed(selectors, credentialLookup(ctx), CARRY_AUTH_MS),
 			ompSettings,
 			newerVersion,
 			// The HOST's transcript/artifact store; Storm's own session store is ProjectState.sessionDir.
@@ -2238,14 +2243,19 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				return loadProjectState(env);
 			},
 			prepare: () => prepareAnalysis(flowEnv(ctx), ui),
-			approveAndSave: async (state, config, scope) => {
+			approveAndSave: async (state, config, scope, carry) => {
 				if (!stillOwner()) throw movedOn;
 				try {
-					return await approveAndSave(state, config, scope, stillOwner);
+					return await approveAndSave(state, config, scope, {
+						live: stillOwner,
+						...(carry !== undefined ? { carry } : {}),
+						warn: message => ui.notify(message, "warning"),
+					});
 				} finally {
 					stateCache.clear();
 				}
 			},
+			carrySession: () => ctx.hasUI && ctx.mode === "tui",
 			addQuotaMark: async mark => {
 				if (!stillOwner()) return;
 				await addQuotaMark((await loadProjectState(env)).sessionDir, mark);
@@ -6067,8 +6077,10 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	/**
 	 * Every host transition that replaces the conversation (new, resume, fork, branch, context clear) shares this:
 	 * delayed work from the old identity is invalidated first, its run ends, and only then is the new identity read.
+	 * `carry`: only a new, resumed, forked or branched conversation takes this repository's team; a context clear keeps
+	 * the team the session already has, as the design's two ways in say (4.3절).
 	 */
-	const conversationChanged = async (ctx: ExtensionContext): Promise<void> => {
+	const conversationChanged = async (ctx: ExtensionContext, carry: boolean): Promise<void> => {
 		if (ctx.agent.kind !== "main") {
 			if (managedChild === undefined) await detachHubTurn(ctx);
 			// A child's own session change ends the turn's admitted authority; the next follow-up reopens a new attempt.
@@ -6091,6 +6103,12 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		await runs.finish("shutdown", ctx);
 		if (active !== undefined) {
 			clearWorkerSlots(active.runId);
+		}
+		// A new conversation (new, resume, fork, branch) carries this repository's team before its state is read.
+		const newSessionId = mainSessionId(ctx);
+		if (carry && newSessionId !== undefined) {
+			const generation = sessionGeneration;
+			await carryIntoSession(ctx, () => generation === sessionGeneration && mainSessionId(ctx) === newSessionId).catch(() => undefined);
 		}
 		await syncSession(ctx).catch(() => undefined);
 	};
@@ -6160,9 +6178,10 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	});
 
 	// /new, /resume, a fork or a branch puts another conversation in this session: the run's handoff is not in it.
-	pi.on("session_switch", async (_event, ctx) => conversationChanged(ctx));
-	pi.on("session_clear", async (_event, ctx) => conversationChanged(ctx));
-	pi.on("session_branch", async (_event, ctx) => conversationChanged(ctx));
+	pi.on("session_switch", async (_event, ctx) => conversationChanged(ctx, true));
+	// Clearing the context keeps the same conversation and the team it already has: nothing is carried into it.
+	pi.on("session_clear", async (_event, ctx) => conversationChanged(ctx, false));
+	pi.on("session_branch", async (_event, ctx) => conversationChanged(ctx, true));
 
 	const tool = createStormTool(pi.zod, toolHost);
 	const activateTool = async (): Promise<void> => {
@@ -6318,6 +6337,42 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		return { handled: true };
 	});
 
+	/**
+	 * A TUI session that still has no team config adopts this repository's carry record before its first state read,
+	 * so the carried team and automatic-delegation choice are the ones its first judgment sees. No window opens here:
+	 * a record that fails any check is left for `/storm`, which judges it again and can suggest it. The only wait is
+	 * the credential probe, at most a second; a failed read, a lost owner or a reset in this process leaves the session
+	 * untouched.
+	 */
+	const carryIntoSession = async (ctx: ExtensionContext, stillOwner: () => boolean): Promise<void> => {
+		if (!(ctx.hasUI && ctx.mode === "tui")) return;
+		try {
+			const env = projectEnv(ctx);
+			if (carrySuppressed(env.agentDir, env.sessionId)) return;
+			const state = await loadProjectState(env);
+			if (state.config.status !== "missing" || !stillOwner()) return;
+			const decision = await readCarry({
+				agentDir: env.agentDir,
+				repo: state.repo,
+				target: state.repo.root,
+				shadows: state.shadows,
+				credentials: selectors => probeCredentialsDetailed(selectors, credentialLookup(ctx), CARRY_AUTH_MS),
+			});
+			if (decision.outcome !== "import" || !stillOwner()) return;
+			const adopted = await adoptCarry(state.store, decision, {
+				beforePublish: () => {
+					if (!stillOwner()) throw new Error("대화가 바뀌어 이전 세션의 작업을 저장하지 않았습니다.");
+				},
+			});
+			if (adopted === undefined) return;
+			// Whatever read this session as empty a moment ago must not answer for it now.
+			stateCache.clear();
+			if (stillOwner()) ctx.ui.notify(carryNotice(adopted, decision.unauthenticated), "info");
+		} catch {
+			// The team stays where it was; /storm judges the record again and says what is wrong.
+		}
+	};
+
 	/** Refreshes the status line and turns the storm tool on once this session has a Storm config. */
 	const syncSession = async (ctx: ExtensionContext, loaded?: ProjectState): Promise<void> => {
 		const sessionId = mainSessionId(ctx);
@@ -6404,6 +6459,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		const generation = sessionGeneration;
 		const epoch = liveStatus.beginSession();
 		try {
+			// The repository's carried team enters before any state is read: this session's first judgment sees it.
+			await carryIntoSession(ctx, () => generation === sessionGeneration && mainSessionId(ctx) === sessionId);
 			const state = await loadProjectState(projectEnv(ctx));
 			if (generation !== sessionGeneration) return;
 			// A run whose process died stays `running` until a later run ends; here it becomes the last run and resumable.
@@ -6557,6 +6614,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 						handlers: {
 							run: spec => startRun(spec),
 							menu,
+							teamless: () => teamlessFlow(env, ui),
 							status: () => statusFlow(env, ui),
 							models: () => modelsFlow(env, ui),
 							agents: () => agentsFlow(env, ui),

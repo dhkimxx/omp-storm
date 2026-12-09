@@ -1057,6 +1057,7 @@ async function main(): Promise<void> {
 				// The team that carries the failing check would refuse the next run's verification: a new session approves a
 				// clean recommended team once the profile's last-team cache is dropped, and the released lock lets it run.
 				rmSync(join(env.agentDir, "storm", "last-team"), { recursive: true, force: true });
+				rmSync(join(env.agentDir, "storm", "carry"), { recursive: true, force: true });
 				const fresh = await session(cancelAll, (rpc2, files2) => runOf(rpc2, files2, CHEAP_RUN));
 				check("the lock is released and a new run opens", fresh.runId !== run.runId && fresh.status === "done" && fresh.endReason === "verified", `${fresh.runId} ${fresh.status}/${fresh.endReason ?? "?"}`);
 			});
@@ -1064,6 +1065,7 @@ async function main(): Promise<void> {
 			// A fresh session's recommendation carries this profile's last approved team, the failing check included:
 			// drop that cache so the suites after this one recommend the plain team again.
 			rmSync(join(env.agentDir, "storm", "last-team"), { recursive: true, force: true });
+			rmSync(join(env.agentDir, "storm", "carry"), { recursive: true, force: true });
 			rmSync(join(env.project, "e2e-checked.txt"), { force: true });
 		}
 	});

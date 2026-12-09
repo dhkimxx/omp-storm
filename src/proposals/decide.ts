@@ -2,6 +2,7 @@
  * The one path from a proposed config to a saved, approved one, shared by the /storm flows and the storm tool:
  * gate, validate, show, and write only on the exact approval label and only if nothing moved underneath.
  */
+import { type CarryApproval, carryApproval } from "../approval/carry.ts";
 import { configHash } from "../config/canonical.ts";
 import { validateConfig } from "../config/schema.ts";
 import { isApproved, type ProjectState } from "../state.ts";
@@ -14,7 +15,12 @@ export interface DecideHost {
 	/** Project state read fresh (no cache). */
 	loadState(): Promise<ProjectState>;
 	/** Writes the approval first, then the config; returns the new config hash. */
-	approveAndSave(state: ProjectState, config: StormConfig, scope: ApprovalScope): Promise<string>;
+	approveAndSave(state: ProjectState, config: StormConfig, scope: ApprovalScope, carry?: boolean): Promise<string>;
+	/**
+	 * Whether this session may leave a carry record at all (a TUI session). Absent/false: the approval writes none, as
+	 * in RPC, print or ACP. The repository check is made by `carryApproval` itself.
+	 */
+	carrySession?: () => boolean;
 }
 
 export type Decision =
@@ -65,7 +71,17 @@ export async function decideProposal(
 	host: DecideHost,
 	state: ProjectState,
 	proposal: Proposal,
-	opts: { warnings?: readonly string[]; context?: string; preflight?: string; notes?: string; notesInfo?: readonly InfoLine[]; extraOptions?: readonly string[]; compact?: boolean } = {},
+	opts: {
+		warnings?: readonly string[];
+		context?: string;
+		preflight?: string;
+		notes?: string;
+		notesInfo?: readonly InfoLine[];
+		extraOptions?: readonly string[];
+		compact?: boolean;
+		/** A caller that already read the session's host facts passes them once: same dialog, same write value. */
+		carry?: CarryApproval;
+	} = {},
 ): Promise<Decision> {
 	// A definition nobody can attest is one no approval can cover: offering "승인" would write a record that never holds.
 	const unattested = unattestedRefusal(state.shadows);
@@ -79,6 +95,9 @@ export async function decideProposal(
 	const baseHash = state.config.status === "ok" ? state.config.hash : null;
 	if (approved && configHash(proposal.config) === baseHash) return { outcome: "unchanged" };
 
+	// The scope line and the value the approval writes come from one read, so the dialog never promises a narrower or
+	// wider carry than the record. A route without a TUI host writes no carry record at all.
+	const carry = opts.carry ?? (host.carrySession?.() ? await carryApproval(state.repo, proposal.config, true) : undefined);
 	const answer = await presentProposal(host.ui, proposal, approved && state.config.status === "ok" ? state.config.config : undefined, {
 		shadows: state.shadows,
 		warnings: [...checked.warnings, ...(opts.warnings ?? [])],
@@ -88,6 +107,7 @@ export async function decideProposal(
 		...(opts.notesInfo ? { notesInfo: opts.notesInfo } : {}),
 		...(opts.extraOptions ? { extraOptions: opts.extraOptions } : {}),
 		...(opts.compact ? { compact: true } : {}),
+		...(carry ? { carry: carry.scope, ...(carry.first ? { carryFirst: carry.first } : {}) } : {}),
 	});
 	if (answer === "cancelled") return { outcome: "cancelled" };
 	if (answer !== "approved") return { outcome: "extra", extra: answer.extra };
@@ -96,6 +116,11 @@ export async function decideProposal(
 	if (movedSince(state, fresh)) {
 		return { outcome: "rejected", reason: "승인하는 사이 팀 설정이나 가림 정의가 바뀌어 적용하지 않았습니다. 다시 요청하세요." };
 	}
-	const hash = await host.approveAndSave(fresh, proposal.config, { shadowedAgents: fresh.shadows });
+	const hash = await host.approveAndSave(
+		fresh,
+		proposal.config,
+		{ shadowedAgents: fresh.shadows },
+		carry?.write,
+	);
 	return { outcome: "approved", hash };
 }
