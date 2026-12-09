@@ -65,7 +65,7 @@ const SELECTOR_CHAIN = /^(?:raw|conflicts|-?\d+(?:[-+]\d+)?(?:,\d+(?:[-+]\d+)?)*
 export const SUPERVISOR_REASONS = {
 	readMalformed: "read 입력은 path 문자열 하나여야 하는데 그렇지 않아 막았습니다.",
 	readRemote:
-		"ssh:// 읽기는 원격 호스트에 접속하는 프로세스를 띄우고, mcp:// 같은 외부 리소스는 읽기 전용인지 확인할 수 없어 감독이 직접 읽지 않습니다. 필요하면 task 로 워커에게 맡기세요.",
+		`감독은 파일 경로와 ${Object.keys(READ_SCHEMES).map(scheme => `${scheme}://`).join(", ")} 주소만 직접 읽습니다. 그 밖의 주소(ssh://, proc://, mcp:// 등)는 원격 접속이나 프로세스 실행으로 이어지거나 읽기 전용인지 확인할 수 없습니다. 필요하면 task 로 워커에게 맡기세요.`,
 	readEmbedded:
 		"경로 안에 scheme:// 주소가 섞여 있어 omp 가 어디를 읽을지(원격 호스트일 수도 있음) 확정할 수 없어 막았습니다. 파일 경로나 http(s):// 주소 하나만 쓰세요.",
 	readProcess:
