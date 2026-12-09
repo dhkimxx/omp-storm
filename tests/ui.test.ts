@@ -20,7 +20,7 @@ import { renderCloseout } from "../src/view/closeout.ts";
 import { renderStatus } from "../src/view/render.ts";
 import { LiveStatus, liveWidgetRows } from "../src/view/live.ts";
 import { runRecord } from "./fixtures.ts";
-import { makeProject, TEAM, type TestProject } from "./support.ts";
+import { gitRepo, makeProject, TEAM, type TestProject } from "./support.ts";
 import { mountOverlay, mountWidget, type OverlayView, type TuiView } from "./tui-host.ts";
 
 
@@ -1003,9 +1003,9 @@ describe("accepting on a small terminal", () => {
 	 * The approval dialog of a five-role first setup exactly as the flow opens it, with the project under a short fixed
 	 * root: how many rows the panel takes must not depend on where the test's temp directory is.
 	 */
-	async function setupDialog(): Promise<Dialog> {
+	async function setupDialog(from: FlowEnv = env): Promise<Dialog> {
 		const recorded = recordingUi();
-		await setupFlow(env, recorded.ui);
+		await setupFlow(from, recorded.ui);
 		const dialog = recorded.dialogs[0]!;
 		const info = dialog.context.info?.map((line): InfoLine => ({
 			...line,
@@ -1088,6 +1088,25 @@ describe("accepting on a small terminal", () => {
 		expect(host.selects).toHaveLength(1);
 		expect(host.selects[0]?.options[0]).toBe(APPROVE);
 		expect(host.overlays).toBe(0);
+	});
+
+	test("on 40 rows the first card of a TUI session on a git repository fits too, its scope line first", async () => {
+		await gitRepo(project.root);
+		const dialog = await setupDialog({ ...env, tui: true });
+		const first = dialog.context.markdown.split("\n")[0]!;
+		expect(first.startsWith("승인하면 이 세션의 자동 위임이 켜집니다")).toBe(true);
+		expect(first.endsWith("이 승인은 이 저장소의 새 세션에도 적용됩니다(자동 위임 선택 포함) · 지우기: /storm reset")).toBe(true);
+		expect(dialog.context.markdown).toContain("그 밖의 설정(기본값)");
+		const host = fakeHost({ mode: "tui", hasUI: true, rows: 40, answers: [APPROVE] });
+		expect(await createUiPort(host.pi, host.ctx).select(dialog.title, dialog.options, dialog.context)).toBe(APPROVE);
+		expect(host.selects).toHaveLength(1);
+		expect(host.selects[0]?.options[0]).toBe(APPROVE);
+		expect(host.overlays).toBe(0);
+		// A terminal too small for the card cuts it from the end: the scope line stays in view.
+		const small = fakeHost({ mode: "tui", hasUI: true, rows: 24, answers: [undefined] });
+		await createUiPort(small.pi, small.ctx).select(dialog.title, dialog.options, dialog.context);
+		expect(small.selects[0]?.options).not.toContain(APPROVE);
+		for (const part of ["이 승인은 이 저장소의 새 세션에도", "지우기: /storm reset"]) expect(small.selects[0]?.panel).toContain(part);
 	});
 
 	test("every dialog that approves, restores or deletes names the options that do", async () => {

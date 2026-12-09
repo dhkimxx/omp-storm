@@ -172,7 +172,7 @@ describe("decideProposal", () => {
 
 	const host = (answers: Answer[]) => {
 		const f = scriptedUi(answers);
-		const h: DecideHost = { ui: f.ui, loadState: () => loadProjectState(project.env), approveAndSave };
+		const h: DecideHost = { ui: f.ui, loadState: () => loadProjectState(project.env), approveAndSave: (state, config, scope) => approveAndSave(state, config, scope) };
 		return { ...f, host: h };
 	};
 	/** Saves and approves `config` as the project's team. */

@@ -16,8 +16,9 @@ export interface ProjectEnv {
 	pluginAgentsDir: string;
 	/**
 	 * Stable identity of the native main session this call acts for. Session state is keyed by it alone (with the
-	 * profile), never by cwd: a different session or fork starts clean, while a resume of the exact same native id
-	 * opens its own data again. A mutable "current session" global is never consulted.
+	 * profile), never by cwd: a different session or fork has its own store (a TUI session may fill it from the
+	 * repository's carry record), while a resume of the exact same native id opens its own data again. A mutable
+	 * "current session" global is never consulted.
 	 */
 	sessionId: string;
 	/**

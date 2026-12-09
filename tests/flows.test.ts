@@ -8,7 +8,7 @@ import { configHash, shortHash } from "../src/config/canonical.ts";
 import { validateConfig } from "../src/config/schema.ts";
 import { configPath, serializeConfig } from "../src/config/store.ts";
 import { prepareAnalysis } from "../src/context.ts";
-import { agentsFlow, approveAndSave, autoDelegationFlow, type FlowEnv, hubFlow, resetFlow, resumeFlow, setupFlow, statusFlow, statusText } from "../src/flows.ts";
+import { agentsFlow, approveAndSave, autoDelegationFlow, type FlowEnv, hubFlow, LAST_TEAM, resetFlow, resumeFlow, setupFlow, statusFlow, statusText } from "../src/flows.ts";
 import type { AdjustMenu, AdjustMenuChoice, AdjustOutcome } from "../src/runtime/adjust.ts";
 import { initializeAutoDelegation, readAutoDelegationChoice, writeAutoDelegation } from "../src/approval/auto.ts";
 import { writeRun } from "../src/runtime/run.ts";
@@ -25,7 +25,8 @@ import { agentEntry, runRecord } from "./fixtures.ts";
 import { type Answer, git, gitRepo, makeProject, model, pick, type ScriptedUi, scriptedUi, TEAM, type TestProject, withSession } from "./support.ts";
 import { modelStopApproved, modelStopLabel } from "../src/report/model-stop.ts";
 import { TEAM_08, TEAM_08_HASH, writeStore08 } from "./team-08.ts";
-import { loadLastTeam, saveLastTeam } from "../src/approval/last-team.ts";
+import { lastTeamPath, loadLastTeam } from "../src/approval/last-team.ts";
+import { readCarry } from "../src/approval/carry.ts";
 import { decideProposal } from "../src/proposals/decide.ts";
 
 const NOW = Date.parse("2026-11-20T09:30:00Z");
@@ -659,7 +660,7 @@ describe("automatic delegation", () => {
 			const cannotWrite = refusal === "config path cannot be replaced";
 			if (cannotWrite) await mkdir(file, { recursive: true });
 			let checks = 0;
-			await expect(approveAndSave(state, TEAM, { shadowedAgents: [] }, () => cannotWrite || checks++ === 0)).rejects.toThrow();
+			await expect(approveAndSave(state, TEAM, { shadowedAgents: [] }, { live: () => cannotWrite || checks++ === 0 })).rejects.toThrow();
 			expect(await state.store.list()).toEqual([]);
 			expect(await state.store.snapshot(configHash(TEAM))).toBeUndefined();
 			expect(await loadLastTeam(env.agentDir, state.store.targetKey)).toBeUndefined();
@@ -1637,7 +1638,9 @@ describe("0.32.1: what the start flows promise", () => {
 		expect(warnings(setup)).toHaveLength(1);
 		expect(warnings(setup)[0]?.text).toContain("확인할 수 없는 역할 정의");
 		// The last team.
-		await saveLastTeam(env.agentDir, state.store.targetKey, TEAM);
+		const legacy = lastTeamPath(env.agentDir, state.store.targetKey);
+		await mkdir(path.dirname(legacy), { recursive: true });
+		await writeFile(legacy, JSON.stringify({ schema: "storm.last-team/v1", savedAt: new Date().toISOString(), config: TEAM }));
 		const last = scriptedUi([APPROVE]);
 		await hubFlow(blind(), last.ui);
 		expect(last.selects).toEqual([]);
@@ -1677,16 +1680,32 @@ describe("0.32.1: what the start flows promise", () => {
 		expect(f.notes.at(-1)).toContain("바뀐 것이 없습니다");
 	});
 
-	test("after a rollback the last-team suggestion is the team in force", async () => {
-		await approve(TEAM);
+	test("after a rollback the repository's carry record is the team in force", async () => {
+		await gitRepo(project.root);
+		const tui: FlowEnv = {
+			...env,
+			tui: true,
+			carryAuth: async selectors => ({ ok: new Set(selectors.map(selector => selector.toLowerCase())), slow: new Set() }),
+		};
+		const first = await loadProjectState(tui);
+		await approveAndSave(first, TEAM, { shadowedAgents: [] }, { carry: true });
 		await settleAuto(false);
-		await approve({ ...TEAM, rounds: 2 });
-		const key = (await load()).store.targetKey;
-		expect((await loadLastTeam(env.agentDir, key))?.config).toEqual({ ...TEAM, rounds: 2 });
-		await hubFlow(env, scriptedUi([SETTINGS, ROLLBACK, FIRST, FIRST]).ui);
-		const state = await load();
+		await approveAndSave(await loadProjectState(tui), { ...TEAM, rounds: 2 }, { shadowedAgents: [] }, { carry: true });
+		const recorded = async () => {
+			const decision = await readCarry({
+				agentDir: tui.agentDir,
+				repo: (await loadProjectState(tui)).repo,
+				target: project.root,
+				shadows: [],
+				...(tui.carryAuth ? { credentials: tui.carryAuth } : {}),
+			});
+			return decision.outcome === "import" ? decision.config : undefined;
+		};
+		expect(await recorded()).toEqual({ ...TEAM, rounds: 2 });
+		await hubFlow(tui, scriptedUi([SETTINGS, ROLLBACK, FIRST, FIRST]).ui);
+		const state = await loadProjectState(tui);
 		expect(state.config.status === "ok" && state.config.config).toEqual(TEAM);
-		expect((await loadLastTeam(env.agentDir, key))?.config).toEqual(TEAM);
+		expect(await recorded()).toEqual(TEAM);
 	});
 
 	test("cancelling the dialog for a team Storm cannot recommend says nothing changed", async () => {
@@ -2050,5 +2069,66 @@ describe("the hub and resume with an open run", () => {
 		expect(started).toEqual([]);
 		expect(f.notices.at(-1)?.level).toBe("info");
 		expect(f.notices.at(-1)?.text).toBe(`열려 있는 실행(${run.runId})이 지시를 기다립니다. 대화창에 말하면 이어집니다.`);
+	});
+});
+
+describe("0.37.0: a setup in a TUI session of a git repository", () => {
+	const SCOPE = "이 승인은 이 저장소의 새 세션에도 적용됩니다(자동 위임 선택 포함) · 지우기: /storm reset";
+	const CARRIED = "이전에 승인한 팀을 이 세션에 적용했습니다";
+	/** A TUI session on the live clock (approvals are stamped with the real time) whose host can prove every login. */
+	const tui = (sessionId = project.sessionId): FlowEnv => ({
+		...env,
+		sessionId,
+		tui: true,
+		now: Date.now,
+		carryAuth: async selectors => ({ ok: new Set(selectors.map(selector => selector.toLowerCase())), slow: new Set() }),
+	});
+
+	test("the first setup puts the notice on the scope line; the next session carries the team and the choice", async () => {
+		await gitRepo(project.root);
+		const f = scriptedUi([APPROVE]);
+		await setupFlow(tui(), f.ui);
+		const markdown = f.selects[0]!.markdown!;
+		const first = markdown.split("\n")[0]!;
+		expect(first.startsWith(AUTO_DISCLOSURE)).toBe(true);
+		expect(first.endsWith(` · ${SCOPE}`)).toBe(true);
+		expect(markdown.split(AUTO_DISCLOSURE)).toHaveLength(2);
+		const approved = await loadProjectState(tui());
+		expect(isApproved(approved)).toBe(true);
+		expect(approved.approval?.carryShown).toBe(true);
+		expect(await readAutoDelegationChoice(approved.sessionDir)).toBe("on");
+
+		// The team enters with no approval dialog, and `/storm` goes on to the hub it was opened for (닫기).
+		const next = tui("setup-carried");
+		const g = scriptedUi([pick(-1)]);
+		await hubFlow(next, g.ui);
+		expect(g.selects.map(select => select.title)).toEqual(["Storm 메뉴"]);
+		expect(g.notes[0]).toContain(CARRIED);
+		expect(g.notes[0]).toContain("자동 위임 켜짐");
+		const carried = await loadProjectState(next);
+		expect(isApproved(carried)).toBe(true);
+		expect(carried.config).toMatchObject({ hash: approved.config.status === "ok" ? approved.config.hash : undefined });
+		expect(await readAutoDelegationChoice(carried.sessionDir)).toBe("on");
+	});
+
+	test("a session that was only offered the team and took Storm's recommendation instead keeps the repository's saved off", async () => {
+		await gitRepo(project.root);
+		await setupFlow(tui(), scriptedUi([APPROVE]).ui);
+		await autoDelegationFlow(tui(), scriptedUi([AUTO.disable]).ui);
+		// This host cannot prove the logins, so the team is offered, not handed over.
+		const { carryAuth: _probe, ...unproven } = tui("setup-suggested");
+		const f = scriptedUi([LAST_TEAM.recommend, APPROVE]);
+		await hubFlow(unproven, f.ui);
+		expect(f.selects).toHaveLength(2);
+		expect(f.selects[0]?.options).toEqual([APPROVE, LAST_TEAM.recommend, CANCEL]);
+		expect(f.selects[1]?.options).toEqual(CARD);
+		for (const select of f.selects) {
+			expect(select.markdown?.split("\n")[0]).toBe(`자동 위임은 이 저장소에서 꺼 둔 대로 꺼져 있습니다(켜기: /storm auto) · ${SCOPE}`);
+			expect(select.markdown).not.toContain(AUTO_DISCLOSURE);
+		}
+		const loaded = await loadProjectState(unproven);
+		expect(isApproved(loaded)).toBe(true);
+		expect(await readAutoDelegationChoice(loaded.sessionDir)).toBe("off");
+		expect(f.notes.some(note => note.includes("자동 위임을 켰습니다"))).toBe(false);
 	});
 });

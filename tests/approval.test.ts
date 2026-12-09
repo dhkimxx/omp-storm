@@ -93,7 +93,7 @@ describe("resolveRepo", () => {
 		expect(main.root).toBe(await realpath(repo));
 		expect(worktree.root).toBe(await realpath(wt));
 		expect(cloned.repoId).not.toBe(main.repoId);
-		expect(Object.keys(main).sort()).toEqual(["kind", "repoId", "root"]);
+		expect(Object.keys(main).sort()).toEqual(["commonDir", "kind", "repoId", "root"]);
 		expect(dir.kind).toBe("dir");
 		expect(dir.repoId.startsWith("dir-plain-")).toBe(true);
 		expect(dir.root).toBe(plain);

@@ -11,6 +11,25 @@
 import { readdir, rm, stat } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { initializeAutoDelegation, readAutoDelegationChoice, writeAutoDelegation } from "./approval/auto.ts";
+import {
+	adoptCarry,
+	autoDisclosure,
+	writeCarryTeam,
+	carryApproval,
+	carryAutoOff,
+	carryNotice,
+	carryPaths,
+	carrySuppressed,
+	clearCarry,
+	ensureCarryAuto,
+	readCarry,
+	suppressCarry,
+	writeCarryAuto,
+	type CarryApproval,
+	type CarryClearResult,
+	type CarryCredentials,
+	type CarryDecision,
+} from "./approval/carry.ts";
 import { configHash, shortHash } from "./config/canonical.ts";
 import { teamPriority, validateConfig } from "./config/schema.ts";
 import { configPath, writeConfig } from "./config/store.ts";
@@ -30,7 +49,7 @@ import { modelStopApproved, modelStopLabel, newestModelStop, stillRefused, type 
 import { renderModelCheck } from "./report/models.ts";
 import { gatherPreflight, type PreflightHost } from "./report/preflight.ts";
 import { preflightApprovalText } from "./report/preflight-text.ts";
-import { clearLastTeam, lastTeamPath, loadLastTeam, saveLastTeam } from "./approval/last-team.ts";
+import { clearLastTeam, lastTeamPath, loadLastTeam } from "./approval/last-team.ts";
 import { unapprovedShadows } from "./approval/shadow.ts";
 import { teamSelectors } from "./policy/model-check.ts";
 import { josa } from "./josa.ts";
@@ -110,10 +129,22 @@ export interface FlowEnv extends ProjectEnv {
 	};
 	/** Whether `/storm reconcile` could release a fence now: the host's guarded, bounded probe; absent where it cannot say. */
 	integrationRecoveryAvailable?: () => Promise<boolean>;
+	/** A TUI session (`ctx.hasUI && ctx.mode === "tui"`): the only host that carries teams to and from the profile. */
+	tui?: boolean;
+	/** A credential probe bounded to 1s, for the carry decision; absent means authentication cannot be proven. */
+	carryAuth?: (selectors: readonly string[]) => Promise<CarryCredentials>;
 }
 
 type OkState = ProjectState & { config: Extract<ConfigLoad, { status: "ok" }> };
-type DecideOptions = { warnings?: readonly string[]; context?: string; notes?: string; notesInfo?: readonly InfoLine[]; extraOptions?: readonly string[]; compact?: boolean };
+type DecideOptions = {
+	warnings?: readonly string[];
+	context?: string;
+	notes?: string;
+	notesInfo?: readonly InfoLine[];
+	extraOptions?: readonly string[];
+	compact?: boolean;
+	carry?: CarryApproval;
+};
 
 const STALE_ACTION = "대화가 바뀌어 이전 세션의 작업을 적용하지 않았습니다. 새 대화에서 다시 시도하세요.";
 
@@ -132,9 +163,23 @@ function stopIfStale(env: FlowEnv, ui: UiPort): boolean {
 	return true;
 }
 
+export interface ApproveOptions {
+	/** Still true while the dialog's native owner is live; a switch before the write refuses it. */
+	live?: () => boolean;
+	/** The carry record this save leaves (`true` line shown, `false` suggestion only); undefined leaves it alone. */
+	carry?: boolean;
+	warn?: (message: string) => void;
+}
+
 /** Saves the config and records consent under the same store lock; a refused config save is not an approval. */
-export async function approveAndSave(state: ProjectState, config: StormConfig, scope: ApprovalScope, live?: () => boolean): Promise<string> {
+export async function approveAndSave(
+	state: ProjectState,
+	config: StormConfig,
+	scope: ApprovalScope,
+	opts: ApproveOptions = {},
+): Promise<string> {
 	const hash = configHash(config);
+	const live = opts.live;
 	if (live !== undefined && !live()) throw new StaleOwnerError();
 	await state.store.approve(
 		{ configHash: hash, config, scope },
@@ -143,6 +188,8 @@ export async function approveAndSave(state: ProjectState, config: StormConfig, s
 			beforePublish: () => {
 				if (live !== undefined && !live()) throw new StaleOwnerError();
 			},
+			...(opts.carry !== undefined ? { carry: opts.carry } : {}),
+			...(opts.warn ? { warn: opts.warn } : {}),
 		},
 	);
 	return hash;
@@ -156,10 +203,15 @@ function decideHost(env: FlowEnv, ui: UiPort): DecideHost {
 			if (!env.stillOwner()) throw new StaleOwnerError();
 			return loadProjectState(env);
 		},
-		approveAndSave: async (state, config, scope) => {
+		approveAndSave: async (state, config, scope, carry) => {
 			if (!env.stillOwner()) throw new StaleOwnerError();
-			return approveAndSave(state, config, scope, env.stillOwner);
+			return approveAndSave(state, config, scope, {
+				live: env.stillOwner,
+				...(carry !== undefined ? { carry } : {}),
+				warn: message => ui.notify(message, "warning"),
+			});
 		},
+		carrySession: () => env.tui === true,
 	};
 }
 
@@ -170,9 +222,10 @@ async function saveOwned(
 	state: ProjectState,
 	config: StormConfig,
 	scope: ApprovalScope,
+	record: ApproveOptions = {},
 ): Promise<string | undefined> {
 	try {
-		return await approveAndSave(state, config, scope, env.stillOwner);
+		return await approveAndSave(state, config, scope, { live: env.stillOwner, ...record });
 	} catch (error) {
 		if (!(error instanceof StaleOwnerError)) throw error;
 		ui.notify(STALE_ACTION, "warning");
@@ -244,10 +297,6 @@ const AUTO = { enable: "자동 위임 켜기", disable: "자동 위임 끄기" }
 /** A choice this flow can read. `unset` is not a decision yet; `invalid` is a file setup never rewrites. */
 type AutoChoice = "on" | "off" | "unset" | "invalid";
 
-/** Shown first in the approval that carries the first local approval's default. */
-const AUTO_DISCLOSURE =
-	"승인하면 이 세션의 자동 위임이 켜집니다: 큰 수정과 명령은 팀에 넘기고, 읽기와 일반 대화는 메인 세션이 그대로 합니다. 자세한 내용과 끄기는 `/storm auto`.";
-
 /** `on`/`off` are saved choices; `unset` has no file; `invalid` is an unreadable file, never turned into a yes here. */
 async function savedAutoChoice(state: ProjectState): Promise<AutoChoice> {
 	try {
@@ -259,22 +308,82 @@ async function savedAutoChoice(state: ProjectState): Promise<AutoChoice> {
 }
 
 /**
- * The default-on disclosure and its activation belong to the first approval in this session for this target: no
- * earlier approval in the session's target store and no saved choice. A new or forked session starts here again;
- * the same native session keeps its earlier choice.
+ * The first approval's automatic-delegation default. A new or forked session that did not carry a team starts here
+ * again; the same native session keeps its earlier choice. When this repository already has a team record and its
+ * saved choice is off (or absent), the first approval keeps automatic delegation off instead of switching it on: an
+ * off choice survives a session that fell back to the suggestion.
  */
-async function firstLocalApproval(state: ProjectState): Promise<boolean> {
-	return (await state.store.list()).length === 0 && (await savedAutoChoice(state)) === "unset";
+interface FirstApproval {
+	first: boolean;
+	auto: "on" | "off";
 }
 
-/** Called only after the team's own approval was written; a failed or refused write leaves the team saved. */
-async function activateAutoAfterApproval(env: FlowEnv, state: ProjectState, ui: UiPort, first: boolean): Promise<void> {
-	if (!first) return;
+async function firstApprovalFacts(env: FlowEnv, state: ProjectState): Promise<FirstApproval> {
+	const first = (await state.store.list()).length === 0 && (await savedAutoChoice(state)) === "unset";
+	if (!first) return { first, auto: "on" };
+	// Only a TUI session reads the repository's saved choice; RPC, print and ACP keep their old default-on first approval.
+	return { first, auto: env.tui === true && (await carryAutoOff(env.agentDir, state.repo, env.now())) ? "off" : "on" };
+}
+
+/** This session's carry decision for `config`: absent outside a TUI session or outside git (no record is written). */
+async function carryFor(
+	env: FlowEnv,
+	state: ProjectState,
+	config: StormConfig,
+	first?: "on" | "off",
+): Promise<CarryApproval | undefined> {
+	return env.tui === true ? carryApproval(state.repo, config, true, first) : undefined;
+}
+
+/** Whether the approval will show a scope line (and therefore writes `carry: true`). */
+function carryLineShown(carry: CarryApproval | undefined): carry is CarryApproval & { scope: "repo" | "worktree" } {
+	return carry !== undefined && carry.scope !== "none";
+}
+
+/**
+ * A later approval that showed the scope line saves this repository's automatic-delegation choice too, when nothing
+ * was saved yet: the team record now says the next session starts with this team, and without the record it would
+ * guess that automatic delegation is off. An existing record is never touched, and a choice this session cannot read
+ * is not written at all.
+ */
+async function recordAutoChoiceIfAbsent(env: FlowEnv, state: ProjectState, ui: UiPort): Promise<void> {
+	if (env.tui !== true) return;
+	let choice: "on" | "off" | "unset" | "invalid";
+	try {
+		choice = await readAutoDelegationChoice(state.sessionDir);
+	} catch {
+		return;
+	}
+	if (choice !== "on" && choice !== "off") return;
+	await ensureCarryAuto(env.agentDir, state.repo, choice, { warn: message => ui.notify(message, "warning") });
+}
+
+/**
+ * Called only after the team's own approval was written; a failed or refused write leaves the team saved.
+ * `lineShown`: that approval showed the scope line, so the choice it switches on is the repository's too.
+ */
+async function activateAutoAfterApproval(
+	env: FlowEnv,
+	state: ProjectState,
+	ui: UiPort,
+	facts: FirstApproval,
+	lineShown: boolean,
+): Promise<void> {
+	if (!facts.first) {
+		// Not the session's first approval: this session's choice stands, and only a repository without a saved choice
+		// takes it (a team record saved before any record of the choice would otherwise start off next time).
+		if (lineShown) await recordAutoChoiceIfAbsent(env, state, ui);
+		return;
+	}
 	try {
 		await assertSessionStoreSafe(state.sessionDir, state.repo.root);
 		if (stopIfStale(env, ui)) return;
-		if (await initializeAutoDelegation(state.sessionDir, true)) {
-			ui.notify("자동 위임을 켰습니다. 끄려면 /storm auto 를 실행하세요.");
+		if (await initializeAutoDelegation(state.sessionDir, facts.auto === "on")) {
+			if (facts.auto === "on") {
+				ui.notify("자동 위임을 켰습니다. 끄려면 /storm auto 를 실행하세요.");
+				// A first approval without the scope line switches this session on and leaves the repository's choice alone.
+				if (lineShown) await writeCarryAuto(env.agentDir, state.repo, "on", { warn: message => ui.notify(message, "warning") });
+			}
 			return;
 		}
 		ui.notify("팀 설정은 저장했지만 자동 위임 상태는 확인하지 못했습니다(다른 선택이 이미 저장되어 있을 수 있습니다). /storm auto 에서 확인하세요.", "warning");
@@ -283,22 +392,30 @@ async function activateAutoAfterApproval(env: FlowEnv, state: ProjectState, ui: 
 	}
 }
 
-/** An explicit choice overwrites the saved file, including an invalid one; a failed write changes nothing. */
+/**
+ * An explicit choice overwrites the saved file, including an invalid one; a failed write changes nothing. In a TUI
+ * session it is also the repository's choice from here on: the next session that carries the team starts with it.
+ */
 async function saveAutoChoice(env: FlowEnv, state: ProjectState, ui: UiPort, enabled: boolean, done: string): Promise<void> {
 	try {
 		await assertSessionStoreSafe(state.sessionDir, state.repo.root);
 		if (stopIfStale(env, ui)) return;
 		await writeAutoDelegation(state.sessionDir, enabled);
-		ui.notify(done);
 	} catch {
 		ui.notify("자동 위임 상태를 저장하지 못했습니다. 바뀐 것이 없습니다.", "warning");
+		return;
 	}
+	// A failed write removes the repository's record (the next session then starts off) and says so itself.
+	const recorded =
+		env.tui === true && (await writeCarryAuto(env.agentDir, state.repo, enabled ? "on" : "off", { warn: message => ui.notify(message, "warning") }));
+	ui.notify(recorded ? `${done} 이 저장소의 새 세션도 이 선택으로 시작합니다.` : done);
 }
 
 /**
  * What automatic delegation changes, shown wherever it is offered or inspected. The consent file belongs to this
- * native session alone (`state.sessionDir`); the team approval beside it is bound to the target shown below. No
- * other session and no other work tree reads either one.
+ * native session (`state.sessionDir`) and the team approval is bound to the target below. A TUI session on a git
+ * target also leaves both for the repository (`src/approval/carry.ts`): its next TUI session starts with the same
+ * team and the same choice, while a session that is already open keeps its own.
  */
 function autoDelegationDoc(state: { enabled: boolean; approved: boolean }, target: string): string {
 	const now = state.enabled
@@ -310,8 +427,9 @@ function autoDelegationDoc(state: { enabled: boolean; approved: boolean }, targe
 			: "- 이 대상의 팀 설정이 승인되어 있지 않아 지금은 켤 수 없습니다. `/storm` 으로 팀을 승인한 뒤 다시 `/storm auto` 를 실행하세요.";
 	return [
 		"### 적용 범위",
-		`- 이 선택은 이 OMP 세션에만 저장되고, 승인된 팀은 지금 작업 대상(${target})에만 적용됩니다.`,
-		"- 같은 프로필의 다른 세션과 다른 작업 트리는 각자의 선택과 승인을 따로 씁니다. 대상을 바꾸면 팀 설정은 남지만 다시 승인해야 합니다.",
+		`- 이 선택은 이 OMP 세션에 저장되고, 승인된 팀은 지금 작업 대상(${target})에 묶입니다.`,
+		"- git 저장소의 터미널(TUI) 세션에서 승인한 팀과 여기서 고른 선택은 같은 저장소의 새 TUI 세션이 이어 씁니다(지우기: /storm reset). 이미 열려 있는 다른 세션의 선택은 바뀌지 않습니다.",
+		"- 명령(필수 검사·정형 작업)이 있는 설정은 승인한 작업 트리 밖으로 옮기지 않습니다. 작업 트리를 바꾸면 그 트리에서 다시 승인합니다.",
 		"",
 		"### 켜면",
 		"- 메인 세션은 이 대상의 파일을 읽고 검색하는 일을 직접 하고, 실행이 열린 뒤에는 한 줄 수정 같은 파일 편집도 직접 합니다(쓰는 워커와는 순서가 정해집니다). 큰 수정이나 명령을 돌리는 작업은 Storm 팀에 넘깁니다.",
@@ -459,27 +577,36 @@ interface DraftApproval {
 	notes?: (config: StormConfig) => { notes: string; notesInfo: InfoLine[] };
 	/** What a first setup completes after every edit (the other-agents role once the implementer exists). */
 	fill?: (config: StormConfig) => StormConfig;
+	/** The first approval's automatic-delegation default: merged into the scope line, or shown alone without one. */
+	firstAuto?: "on" | "off";
 }
 
 /**
  * The approval card for a draft, with its two ways to change it (모델 바꾸기, 고급 설정), until the user approves or
- * leaves. Every change comes back to the same card; only its exact 「승인」 writes. True once approved.
+ * leaves. Every change comes back to the same card; only its exact 「승인」 writes. Once approved it says whether the
+ * approved card showed the carry scope line; otherwise undefined.
  */
-async function approveDraft(env: FlowEnv, ui: UiPort, base: StormConfig, opts: DraftApproval): Promise<boolean> {
+async function approveDraft(env: FlowEnv, ui: UiPort, base: StormConfig, opts: DraftApproval): Promise<{ lineShown: boolean } | undefined> {
 	const form = ui.form?.bind(ui);
 	const changes = [CHANGE_MODELS, ...(form ? [ADVANCED] : [])];
 	const fill = opts.fill ?? ((config: StormConfig) => config);
 	let draft = fill(base);
 	for (;;) {
 		const notes = opts.notes?.(draft);
+		// The draft decides the line; the disclosure merges onto it, or opens the panel when there is none.
+		const carry = await carryFor(env, opts.state, draft, opts.firstAuto);
+		const context = [opts.firstAuto !== undefined && !carryLineShown(carry) ? autoDisclosure(opts.firstAuto) : "", opts.context]
+			.filter(Boolean)
+			.join("\n");
 		const decision = await decideOwned(env, ui, opts.state, { kind: opts.kind, summary: opts.summary, config: draft }, {
 			warnings: opts.warnings(draft),
-			context: opts.context,
+			context,
 			...(notes?.notes ? { notes: notes.notes, notesInfo: notes.notesInfo } : {}),
 			compact: true,
 			extraOptions: changes,
+			...(carry ? { carry } : {}),
 		});
-		if (!decision) return false;
+		if (!decision) return undefined;
 		let choice: string | undefined;
 		if (decision.outcome === "extra") choice = decision.extra;
 		else if (decision.outcome === "unchanged") {
@@ -488,15 +615,15 @@ async function approveDraft(env: FlowEnv, ui: UiPort, base: StormConfig, opts: D
 				title: `${STORM_MARK} · 팀 제안`,
 				markdown: `- ${visible(teamSummaryLine(draft))}`,
 			});
-			if (stopIfStale(env, ui)) return false;
+			if (stopIfStale(env, ui)) return undefined;
 		} else {
 			notifySetup(ui, decision);
-			return decision.outcome === "approved";
+			return decision.outcome === "approved" ? { lineShown: carryLineShown(carry) } : undefined;
 		}
 		const edited =
 			choice === CHANGE_MODELS ? await editRoles(env, ui, draft, opts.tools) : choice === ADVANCED && form ? await editAdvanced(env, ui, form, draft) : "leave";
-		if (edited === "leave") return false;
-		if (stopIfStale(env, ui)) return false;
+		if (edited === "leave") return undefined;
+		if (stopIfStale(env, ui)) return undefined;
 		if (edited) draft = fill(edited);
 	}
 }
@@ -611,7 +738,7 @@ export async function setupFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 		return;
 	}
 	/** Not "missing config": re-setup after a deleted config is still a later approval when an approval exists. */
-	const firstApproval = await firstLocalApproval(state);
+	const firstApproval = await firstApprovalFacts(env, state);
 	const ctx = await prepareAnalysis(env, ui);
 	const current = state.config.status === "ok" ? state.config.config : undefined;
 	const priority = current ? teamPriority(current) : SETUP_DEFAULTS.priority;
@@ -651,7 +778,6 @@ export async function setupFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 	// What "승인" switches on beyond the models comes first: a small terminal cuts the panel from the end. Cleanup says
 	// what it deletes on its own row of the team.
 	const context = [
-		firstApproval ? AUTO_DISCLOSURE : "",
 		targetScopeLine(state.repo.root),
 		state.config.status === "invalid" ? "이 세션의 팀 설정에 오류가 있어 새로 만듭니다." : "",
 	]
@@ -665,9 +791,8 @@ export async function setupFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 	const summary = current ? "Storm 추천 팀으로 다시 설정" : "Storm 추천 팀";
 	const warnings = (config: StormConfig) => [...ctx.detection(env.activeTools).warnings, ...ctx.analysis.warnings, ...modelWarnings(config, ctx), ...fallbackWarnings(config)];
 	const fill = current ? undefined : firstFill;
-	if (await approveDraft(env, ui, proposed, { state, kind: "setup", summary, context, warnings, tools, notes, ...(fill ? { fill } : {}) })) {
-		await activateAutoAfterApproval(env, state, ui, firstApproval);
-	}
+	const approved = await approveDraft(env, ui, proposed, { state, kind: "setup", summary, context, warnings, tools, notes, ...(firstApproval.first ? { firstAuto: firstApproval.auto } : {}), ...(fill ? { fill } : {}) });
+	if (approved) await activateAutoAfterApproval(env, state, ui, firstApproval, approved.lineShown);
 }
 
 /**
@@ -728,7 +853,7 @@ export async function autoDelegationFlow(env: FlowEnv, ui: UiPort): Promise<void
 		ui.notify("선택하는 사이 세션·작업 대상·팀 설정이나 승인이 바뀌어 자동 위임을 켜지 않았습니다. /storm 으로 다시 확인하세요.", "warning");
 		return;
 	}
-	await saveAutoChoice(env, current, ui, true, "자동 위임을 켰습니다. 이 OMP 세션에서만 적용됩니다.");
+	await saveAutoChoice(env, current, ui, true, "자동 위임을 켰습니다.");
 }
 
 /**
@@ -1016,7 +1141,11 @@ async function offerTrialDecisions(env: FlowEnv, ui: UiPort, state: OkState, tri
 				return false;
 			}
 			// No new model enters the team and the shadows are the approved ones, so there is nothing more to show.
-			const hash = await saveOwned(env, ui, state, built.config, { shadowedAgents: state.shadows });
+			// A save without the scope line: a TUI session rewrites the repository's team record as a suggestion only.
+			const hash = await saveOwned(env, ui, state, built.config, { shadowedAgents: state.shadows }, {
+				...(env.tui === true ? { carry: false } : {}),
+				warn: message => ui.notify(message, "warning"),
+			});
 			if (hash === undefined) return false;
 			ui.notify(`${built.summary}. 저장했습니다(${shortHash(hash)}).`);
 			return true;
@@ -1051,7 +1180,15 @@ async function rollbackOptions(state: ProjectState): Promise<RollbackOption[]> {
 		if (record.configHash === currentHash) continue;
 		if (unapprovedShadows(record, state.shadows).length > 0) continue;
 		const config = await approvedSnapshot(state, record.configHash);
-		if (config) options.push({ hash: record.configHash, approvedAt: record.approvedAt, config });
+		if (config) {
+			// A carried approval is shown, and written back, with the time the user approved it, not the time it entered.
+			options.push({
+				hash: record.configHash,
+				approvedAt: record.carriedFrom?.approvedAt ?? record.approvedAt,
+				config,
+				...(record.carryShown ? { carryShown: true } : {}),
+			});
+		}
 	}
 	return options;
 }
@@ -1084,8 +1221,25 @@ async function rollbackFlow(env: FlowEnv, ui: UiPort, state: ProjectState, optio
 	}
 	if (stopIfStale(env, ui)) return;
 	await writeConfig(state.sessionDir, option.config);
-	// The suggestion for the next session is the team now in force, not the one the user backed out of.
-	await saveLastTeam(env.agentDir, state.store.targetKey, option.config).catch(() => undefined);
+	// The repository's record is the team now in force, not the one the user backed out of. A record whose approval
+	// showed the scope line may be carried; one without it (0.36's included) stays a suggestion, and a non-TUI session
+	// writes nothing. The shadowing definitions are today's: `rollbackOptions` only offers records that cover them.
+	if (env.tui === true) {
+		await writeCarryTeam(
+			{
+				agentDir: env.agentDir,
+				repo: state.repo,
+				target: state.repo.root,
+				targetKey: state.store.targetKey,
+				config: option.config,
+				configHash: option.hash,
+				shadowedAgents: state.shadows,
+				carry: option.carryShown === true,
+				approvedAt: option.approvedAt,
+			},
+			{ warn: message => ui.notify(message, "warning") },
+		);
+	}
 	ui.notify(`이전에 승인한 팀 설정으로 되돌렸습니다(${shortHash(option.hash)}).`);
 }
 
@@ -1191,16 +1345,19 @@ async function unapprovedFlow(env: FlowEnv, ui: UiPort, state: OkState): Promise
 		ui.notify(unattested, "warning");
 		return;
 	}
-	const [records, rollbacks, ctx, firstApproval] = await Promise.all([state.store.list(), rollbackOptions(state), prepareAnalysis(env, ui), firstLocalApproval(state)]);
+	const [records, rollbacks, ctx, firstApproval] = await Promise.all([state.store.list(), rollbackOptions(state), prepareAnalysis(env, ui), firstApprovalFacts(env, state)]);
 	if (stopIfStale(env, ui)) return;
 	// A snapshot that no longer validates is not diffed against: the whole team is shown instead.
 	const previous = records[0] ? await approvedSnapshot(state, records[0].configHash) : undefined;
+	const carry = await carryFor(env, state, config, firstApproval.first ? firstApproval.auto : undefined);
+	const shown = carryLineShown(carry);
 	const info: InfoLine[] = [];
 	const markdown = renderApproval(undefined, previous, config, {
-		context: [...(firstApproval ? [AUTO_DISCLOSURE] : []), targetScopeLine(state.repo.root)].join("\n\n"),
+		context: [...(firstApproval.first && !shown ? [autoDisclosure(firstApproval.auto)] : []), targetScopeLine(state.repo.root)].join("\n\n"),
 		warnings: [...warnings, ...modelWarnings(config, ctx)],
 		shadows: state.shadows,
 		preflight: await preflightContext(env, state, config),
+		...(carry ? { carry: carry.scope, ...(carry.first ? { carryFirst: carry.first } : {}) } : {}),
 	}, info);
 	const choice = await ui.select("이 팀 설정을 승인할까요?", [APPROVE, ...(rollbacks.length ? [MENU.rollback] : []), MENU.setup, CANCEL], {
 		title: `승인할 팀 설정 · ${shortHash(hash)}`,
@@ -1237,6 +1394,8 @@ async function unapprovedFlow(env: FlowEnv, ui: UiPort, state: OkState): Promise
 				beforePublish: () => {
 					if (!env.stillOwner()) throw new StaleOwnerError();
 				},
+				...(carry?.write !== undefined ? { carry: carry.write } : {}),
+				warn: message => ui.notify(message, "warning"),
 			},
 		);
 	} catch (error) {
@@ -1245,7 +1404,7 @@ async function unapprovedFlow(env: FlowEnv, ui: UiPort, state: OkState): Promise
 		return;
 	}
 	ui.notify(`승인했습니다(${shortHash(hash)}).`);
-	await activateAutoAfterApproval(env, state, ui, firstApproval);
+	await activateAutoAfterApproval(env, state, ui, firstApproval, shown);
 }
 
 /** The last-team approval's summary and its extra choice, which leaves for the recommendation; tests pick the same labels. */
@@ -1259,30 +1418,90 @@ function teamSummaryLine(config: StormConfig): string {
 }
 
 /**
- * A session without a team config, for a target this profile approved a team for before: that team opens straight in
- * the ordinary approval dialog, one step, with when it was saved and its models per role. It is a suggestion, not
- * consent: "승인" approves it fresh in this session (the first approval's auto-delegation disclosure included), and
- * "취소" changes nothing. Models that do not authenticate now are a warning, and 「Storm 추천 팀 보기」 leaves for the
- * recommendation. No saved team, or one that no longer validates, goes straight to the recommendation as before.
+ * A session without a team config. In a TUI session the repository's carry record decides: a record that passes every
+ * check enters the session right here (`adoptCarry`, no window) and is announced; a record that is sound but fails a
+ * carry condition opens the ordinary approval dialog with its team. Without a usable record the older `last-team`
+ * suggestion is offered the same way, and then Storm's recommendation. A suggestion is not consent: only "승인"
+ * approves it for this session. True only when the record entered this session, so the caller can go on with what the
+ * command was for; a suggestion or a recommendation ends here and said what it came for.
  */
-async function lastTeamFlow(env: FlowEnv, ui: UiPort, state: ProjectState): Promise<void> {
+async function lastTeamFlow(env: FlowEnv, ui: UiPort, state: ProjectState): Promise<boolean> {
+	// RPC, print and ACP neither carry nor read the record: they start without a team as before.
+	const decision: CarryDecision =
+		env.tui === true
+			? await readCarry({
+					agentDir: env.agentDir,
+					repo: state.repo,
+					target: state.repo.root,
+					shadows: state.shadows,
+					...(env.carryAuth ? { credentials: env.carryAuth } : {}),
+					now: env.now(),
+				}).catch((): CarryDecision => ({ outcome: "none" }))
+			: { outcome: "none" };
+	if (stopIfStale(env, ui)) return false;
+	// A session the user reset in this process is offered the team again, never handed it.
+	if (decision.outcome === "import" && !carrySuppressed(env.agentDir, env.sessionId)) {
+		try {
+			const adopted = await adoptCarry(state.store, decision, {
+				beforePublish: () => {
+					if (!env.stillOwner()) throw new StaleOwnerError();
+				},
+				now: new Date(env.now()),
+			});
+			// Undefined: a config appeared, or the record changed, since this flow read the state. The next /storm
+			// shows that one; this moment passes quietly.
+			if (adopted !== undefined) ui.notify(carryNotice(adopted, decision.unauthenticated));
+			return adopted !== undefined;
+		} catch (error) {
+			if (error instanceof StaleOwnerError) {
+				ui.notify(STALE_ACTION, "warning");
+				return false;
+			}
+			// The store refused the write; the team is still worth its approval dialog.
+		}
+	}
+	if (decision.outcome !== "none") {
+		await suggestTeam(env, ui, state, { config: decision.config, approvedAt: decision.approvedAt, where: "이 저장소에서" });
+		return false;
+	}
 	const saved = await loadLastTeam(env.agentDir, state.store.targetKey).catch(() => undefined);
-	if (saved === undefined) return setupFlow(env, ui);
+	if (saved === undefined) {
+		await setupFlow(env, ui);
+		return false;
+	}
+	await suggestTeam(env, ui, state, { config: saved.config, approvedAt: saved.savedAt, where: "이 작업 대상에서" });
+	return false;
+}
+
+/**
+ * One approval dialog for a team approved here before (the carry record's, or the older last-team file's): when it
+ * was approved, its models per role, and the scope line its config earns. Models that do not authenticate now are a
+ * warning, and 「Storm 추천 팀 보기」 leaves for the recommendation.
+ */
+async function suggestTeam(
+	env: FlowEnv,
+	ui: UiPort,
+	state: ProjectState,
+	saved: { config: StormConfig; approvedAt: string; where: string },
+): Promise<void> {
 	const selectors = teamSelectors(saved.config);
 	const probe = await env.preflightHost?.().credentials(selectors).catch(() => undefined);
 	if (stopIfStale(env, ui)) return;
 	// A lookup that only answered late is not a lost login: it is not named as one here.
 	const missing = probe === undefined ? [] : selectors.filter(selector => !probe.ok.has(selector.toLowerCase()) && !probe.slow.has(selector.toLowerCase()));
 	const missingLine = `지금 인증되지 않는 모델: ${missing.join(", ")}. 그 모델은 빼고 실행하고, 한 역할의 모델이 모두 인증되지 않으면 그 역할의 워커는 시작하지 않습니다. 「Storm 추천 팀 보기」로 지금 쓸 수 있는 모델의 추천 팀을 볼 수 있습니다.`;
-	const firstApproval = await firstLocalApproval(state);
+	const firstApproval = await firstApprovalFacts(env, state);
+	const carry = await carryFor(env, state, saved.config, firstApproval.first ? firstApproval.auto : undefined);
+	const shown = carryLineShown(carry);
 	const lastTeam = [
-		`이 작업 대상에서 지난번에 승인한 팀입니다(저장 시각 ${isoText(saved.savedAt)}). 추천일 뿐이라 승인하면 이 세션에 새로 승인합니다.`,
+		`${saved.where} 지난번에 승인한 팀입니다(승인 시각 ${isoText(saved.approvedAt)}). 추천일 뿐이라 승인하면 이 세션에 새로 승인합니다.`,
 		teamSummaryLine(saved.config),
 	].join("\n");
 	const decision = await decideOwned(env, ui, state, { kind: "setup", summary: LAST_TEAM.summary, config: saved.config }, {
-		context: [...(firstApproval ? [AUTO_DISCLOSURE] : []), targetScopeLine(state.repo.root), lastTeam].join("\n\n"),
+		context: [...(firstApproval.first && !shown ? [autoDisclosure(firstApproval.auto)] : []), targetScopeLine(state.repo.root), lastTeam].join("\n\n"),
 		...(missing.length > 0 ? { warnings: [missingLine] } : {}),
 		extraOptions: [LAST_TEAM.recommend],
+		...(carry ? { carry } : {}),
 	});
 	if (!decision) return;
 	if (decision.outcome === "extra") {
@@ -1290,7 +1509,7 @@ async function lastTeamFlow(env: FlowEnv, ui: UiPort, state: ProjectState): Prom
 		return;
 	}
 	notifySetup(ui, decision);
-	if (decision.outcome === "approved") await activateAutoAfterApproval(env, state, ui, firstApproval);
+	if (decision.outcome === "approved") await activateAutoAfterApproval(env, state, ui, firstApproval, shown);
 }
 
 /**
@@ -1304,8 +1523,12 @@ export async function hubFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 	let state = await loadProjectState(env);
 	if (stopIfStale(env, ui)) return false;
 	if (state.config.status === "missing") {
-		await lastTeamFlow(env, ui, state);
-		return false;
+		// A carried team is this session's team from here on: the command goes on to what it was for (the hub, and
+		// for `/storm <request>` the request that led here) instead of ending on the notice. Anything else ends here.
+		if (!(await lastTeamFlow(env, ui, state))) return false;
+		state = await loadProjectState(env);
+		if (stopIfStale(env, ui)) return false;
+		if (state.config.status === "missing") return false;
 	}
 	if (state.config.status === "invalid") {
 		await invalidFlow(env, ui, state, state.config.errors);
@@ -1565,11 +1788,17 @@ async function sessionMarkers(sessionDir: string): Promise<{ markers: string[]; 
 	return { markers, other };
 }
 
+/** A reset whose session store is gone but whose profile records are not: reported, never thrown. */
+const RESET_RECORDS_LEFT =
+	"이 세션의 Storm 데이터는 지웠지만 이 저장소의 이어 쓰기 기록과 지난번 팀 추천 일부를 지우지 못했습니다. 다음 세션에 그 팀이 이어질 수 있습니다. /storm reset 을 다시 실행하세요.";
+
 /**
- * `/storm reset`: deletes only this native session's Storm store below the profile, after one exact "초기화". It
- * never reads, edits or removes the target's `.omp/storm/`, another session's store, the OMP transcript, project
- * files or omp settings; the session-owned config, approvals, run history, trials, quota marks, resume marker and
- * automatic-delegation choice all go together. Refuses while this session has an active run and holds the session
+ * `/storm reset`: deletes this native session's Storm store below the profile, after one exact "초기화", and with it
+ * what the profile keeps for this repository's next sessions: the carry records (team, automatic delegation, last
+ * use) and the older last-team suggestion of this target. It never reads, edits or removes the target's
+ * `.omp/storm/`, another session's store (one that already carried the team keeps its approval), the OMP transcript,
+ * project files or omp settings; the session-owned config, approvals, run history, trials, quota marks, resume marker
+ * and automatic-delegation choice all go together. Refuses while this session has an active run and holds the session
  * lease across the deletion so a run cannot start under it. Returns true when something was deleted.
  */
 export async function resetFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
@@ -1588,11 +1817,18 @@ export async function resetFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 	};
 	if (blockedByRun()) return false;
 	const sessionDir = state.sessionDir;
-	// The target's last-team suggestion is reset's too, even in a session that holds nothing else yet. It lives in the
-	// profile, not in this session, so it is listed apart from the session's own data.
+	// This repository's carry records and the older last-team suggestion are reset's too, even in a session that holds
+	// nothing else yet. They live in the profile, not in this session, so they are listed apart from its own data.
 	const suggested = await pathExists(lastTeamPath(env.agentDir, state.store.targetKey));
+	const carry = carryPaths(env.agentDir, state.repo.repoId);
+	const carried = {
+		team: await pathExists(carry.team),
+		auto: await pathExists(carry.auto),
+		used: await pathExists(carry.used),
+	};
+	const hasCarry = carried.team || carried.auto || carried.used;
 	const session = await hasEntries(sessionDir);
-	if (!suggested && !session) {
+	if (!suggested && !hasCarry && !session) {
 		ui.notify("초기화할 Storm 세션 데이터가 없습니다.");
 		return false;
 	}
@@ -1630,6 +1866,16 @@ export async function resetFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 			"- 이 작업 대상의 지난번 팀 추천: 새 세션이 이 대상에서 먼저 내놓는 팀 설정과 저장 시각. 이 세션의 데이터가 아니라 같은 프로필에서 이 대상을 여는 다른 세션도 읽는 추천입니다.",
 		);
 	}
+	if (hasCarry) {
+		if (lines.length) lines.push("");
+		lines.push(
+			"### 지울 것 (같은 저장소의 이어 쓰기 기록)",
+			...(carried.team ? ["- 이 저장소에서 마지막으로 승인한 팀 기록: 새 TUI 세션이 이어 쓰는 팀과 승인 시각"] : []),
+			...(carried.auto ? ["- 이 저장소의 자동 위임 선택 기록"] : []),
+			...(carried.used ? ["- 이 저장소의 이어 쓰기 사용 기록"] : []),
+			"- 이미 들인 다른 세션의 승인과 팀 설정은 그대로입니다.",
+		);
+	}
 	lines.push(
 		"",
 		"### 그대로 두는 것",
@@ -1639,7 +1885,11 @@ export async function resetFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 		"",
 		`대상: ${visible(state.repo.root)}`,
 	);
-	const question = session ? "이 Storm 세션의 팀 설정과 기록을 지울까요? 되돌릴 수 없습니다." : "이 작업 대상의 지난번 팀 추천을 지울까요? 되돌릴 수 없습니다.";
+	const question = session
+		? "이 Storm 세션의 팀 설정과 기록을 지울까요? 되돌릴 수 없습니다."
+		: hasCarry
+			? "이 저장소의 이어 쓰기 기록을 지울까요? 되돌릴 수 없습니다."
+			: "이 작업 대상의 지난번 팀 추천을 지울까요? 되돌릴 수 없습니다.";
 	const choice = await ui.select(question, ["초기화", CANCEL], {
 		title: "Storm 초기화",
 		markdown: lines.join("\n"),
@@ -1675,10 +1925,29 @@ export async function resetFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 		// Recheck after the awaited guard, immediately before the only destructive call.
 		if (stopIfStale(env, ui)) return false;
 		await rm(sessionDir, { recursive: true, force: true });
-		await clearLastTeam(env.agentDir, state.store.targetKey);
+		// This process must not carry a team back into the session the user just cleared, whatever is removed below.
+		suppressCarry(env.agentDir, env.sessionId);
+		// The session store is already gone. A record that could not be removed is warned about and does not fail the
+		// reset: its caller then revokes the run's worker admissions and turns the tool off, which a throw would skip.
+		let recordsLeftBehind = false;
+		try {
+			await clearLastTeam(env.agentDir, state.store.targetKey);
+		} catch {
+			recordsLeftBehind = true;
+		}
+		let cleared: CarryClearResult | undefined;
+		try {
+			cleared = await clearCarry(env.agentDir, state.repo.repoId);
+		} catch {
+			recordsLeftBehind = true;
+		}
+		if (recordsLeftBehind) ui.notify(RESET_RECORDS_LEFT, "warning");
 		const what = [
 			...(session ? [`이 OMP 세션의 Storm 데이터(${deleted.join(", ")})를 지웠습니다.`] : []),
 			...(suggested ? [session ? "이 작업 대상의 지난번 팀 추천도 지웠습니다." : "이 작업 대상의 지난번 팀 추천을 지웠습니다."] : []),
+			...(cleared !== undefined && (cleared.team || cleared.auto || cleared.used)
+				? ["이 저장소의 이어 쓰기 기록(팀·자동 위임·사용)도 지웠습니다. 이미 들인 다른 세션의 승인은 그대로입니다."]
+				: []),
 		];
 		ui.notify(`${what.join(" ")} 다른 세션과 이 작업 트리의 예전 \`.omp/storm/\` 파일은 그대로입니다. 다시 쓰려면 /storm 으로 팀을 설정하세요.`);
 		return true;

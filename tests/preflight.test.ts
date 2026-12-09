@@ -4,10 +4,10 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { clearLastTeam, lastTeamPath, loadLastTeam, ONBOARDING_NOTICE, onboardOnce, saveLastTeam } from "../src/approval/last-team.ts";
+import { clearLastTeam, lastTeamPath, loadLastTeam, ONBOARDING_NOTICE, onboardOnce } from "../src/approval/last-team.ts";
 import { configHash } from "../src/config/canonical.ts";
 import { approveAndSave, type FlowEnv, hubFlow, LAST_TEAM, resetFlow, statusText } from "../src/flows.ts";
 import { CREDENTIAL_LATE, decideSpawn } from "../src/policy/spawn.ts";
@@ -19,7 +19,7 @@ import { isApproved, loadProjectState } from "../src/state.ts";
 import type { ConfigLoad, PlanLane, RunPlan, SpawnRuntime, SpawnState, StormConfig } from "../src/types.ts";
 import { fakeModes, fakeSession } from "./fake-session.ts";
 import { approvalRecord, teamOf } from "./fixtures.ts";
-import { makeProject, pick, scriptedUi, TEAM, type TestProject, withSession } from "./support.ts";
+import { gitRepo, makeProject, pick, scriptedUi, TEAM, type TestProject, withSession } from "./support.ts";
 import { preflightItemLines } from "../src/report/preflight-text.ts";
 import { STORM_MARK } from "../src/view/appearance.ts";
 
@@ -213,10 +213,18 @@ describe("O2: the last approved team of a target", () => {
 		await project.remove();
 	});
 
-	test("an approval saves only the team and its time for the target; a damaged or invalid file is no suggestion", async () => {
+	/** The older suggestion Storm now only reads: a valid file written by hand. */
+	const seedLastTeam = async (config: StormConfig): Promise<void> => {
 		const state = await loadProjectState(env);
-		await approveAndSave(state, TEAM, { shadowedAgents: [] });
 		const file = lastTeamPath(env.agentDir, state.store.targetKey);
+		await mkdir(path.dirname(file), { recursive: true });
+		await writeFile(file, JSON.stringify({ schema: "storm.last-team/v1", savedAt: new Date().toISOString(), config }));
+	};
+
+	test("the old last-team file is read only; a damaged or invalid one is no suggestion", async () => {
+		const state = await loadProjectState(env);
+		const file = lastTeamPath(env.agentDir, state.store.targetKey);
+		await seedLastTeam(TEAM);
 		const raw = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
 		expect(Object.keys(raw).sort()).toEqual(["config", "savedAt", "schema"]);
 		const saved = await loadLastTeam(env.agentDir, state.store.targetKey);
@@ -228,24 +236,28 @@ describe("O2: the last approved team of a target", () => {
 		expect(await loadLastTeam(env.agentDir, state.store.targetKey)).toBeUndefined();
 		expect(await clearLastTeam(env.agentDir, state.store.targetKey)).toBe(true);
 		expect(existsSync(file)).toBe(false);
+		// An approval writes the carry record only; it no longer writes this file.
+		await approveAndSave(state, TEAM, { shadowedAgents: [] });
+		expect(existsSync(file)).toBe(false);
 	});
 
-	test("a new session approves the last team in one step: the approval dialog itself, with the preflight in view", async () => {
-		const first = await loadProjectState(env);
-		await approveAndSave(first, TEAM, { shadowedAgents: first.shadows });
-		const next: FlowEnv = { ...withSession(project, "session-next"), preflightHost: () => host({ plan: true }) };
+	test("a new TUI session of the same repository carries the team in one step, with no approval dialog", async () => {
+		await gitRepo(project.root);
+		const firstEnv: FlowEnv = { ...env, tui: true };
+		const first = await loadProjectState(firstEnv);
+		await approveAndSave(first, TEAM, { shadowedAgents: first.shadows }, { carry: true });
+		const next: FlowEnv = {
+			...withSession(project, "session-next"),
+			tui: true,
+			carryAuth: async selectors => ({ ok: new Set(selectors.map(selector => selector.toLowerCase())), slow: new Set() }),
+		};
 		expect((await loadProjectState(next)).config.status).toBe("missing");
-		const f = scriptedUi([APPROVE]);
+		// Nothing is asked: the team enters, and the hub `/storm` opens is closed again (닫기).
+		const f = scriptedUi([pick(-1)]);
 		expect(await hubFlow(next, f.ui)).toBe(false);
-		// One dialog: the ordinary approval, with the recommendation as its extra choice and cancel as its own.
-		expect(f.selects).toHaveLength(1);
-		expect(f.selects[0]?.options).toEqual([APPROVE, LAST_TEAM.recommend, CANCEL]);
-		expect(f.selects[0]?.markdown).toContain("저장 시각");
-		expect(f.selects[0]?.markdown).toContain("a/x, b/z");
-		expect(f.selects[0]?.markdown).toContain(LAST_TEAM.summary);
-		// The approval dialog carries the same preflight the start would refuse on.
-		expect(f.selects[0]?.markdown).toContain("막힘 1");
-		expect(f.selects[0]?.markdown).toContain("/plan");
+		expect(f.selects.map(select => select.title)).toEqual(["Storm 메뉴"]);
+		expect(f.notes.at(-1)).toContain("이전에 승인한 팀을 이 세션에 적용했습니다");
+		expect(f.notes.at(-1)).toContain("자동 위임");
 		const state = await loadProjectState(next);
 		expect(isApproved(state)).toBe(true);
 		expect(state.config.status === "ok" && state.config.hash).toBe(configHash(TEAM));
@@ -253,7 +265,7 @@ describe("O2: the last approved team of a target", () => {
 
 	test("cancel in that dialog changes nothing; the saved team stays a suggestion", async () => {
 		const targetKey = (await loadProjectState(env)).store.targetKey;
-		await saveLastTeam(env.agentDir, targetKey, TEAM);
+		await seedLastTeam(TEAM);
 		const f = scriptedUi([CANCEL]);
 		await hubFlow(env, f.ui);
 		expect(f.selects).toHaveLength(1);
@@ -262,7 +274,7 @@ describe("O2: the last approved team of a target", () => {
 	});
 
 	test("models that do not log in now are a warning, and the recommendation is one choice away", async () => {
-		await saveLastTeam(env.agentDir, (await loadProjectState(env)).store.targetKey, TEAM);
+		await seedLastTeam(TEAM);
 		const f = scriptedUi([LAST_TEAM.recommend, CANCEL]);
 		const withCatalog: FlowEnv = { ...env, registry: { getAll: () => CATALOG, getAvailable: () => CATALOG }, preflightHost: () => host({ missing: ["a/x", "b/r"] }) };
 		await hubFlow(withCatalog, f.ui);
@@ -279,14 +291,14 @@ describe("O2: the last approved team of a target", () => {
 	});
 
 	test("a lookup that only answered late is not named as a lost login in the last-team dialog", async () => {
-		await saveLastTeam(env.agentDir, (await loadProjectState(env)).store.targetKey, TEAM);
+		await seedLastTeam(TEAM);
 		const f = scriptedUi([CANCEL]);
 		await hubFlow({ ...env, preflightHost: () => host({ slow: ["a/x", "b/r"] }) }, f.ui);
 		expect(f.selects[0]?.markdown).not.toContain("지금 인증되지 않는 모델");
 	});
 
 	test("the approval dialog reads disclosures, then warnings, then the start check, then the team", async () => {
-		await saveLastTeam(env.agentDir, (await loadProjectState(env)).store.targetKey, TEAM);
+		await seedLastTeam(TEAM);
 		const f = scriptedUi([CANCEL]);
 		await hubFlow({ ...env, preflightHost: () => host({ missing: ["a/x"], plan: true }) }, f.ui);
 		const markdown = f.selects[0]?.markdown ?? "";
@@ -302,7 +314,8 @@ describe("O2: the last approved team of a target", () => {
 		const first = await loadProjectState(env);
 		// The approval covers the shadowing definitions this machine has, as `/storm` would; otherwise it was never approved.
 		await approveAndSave(first, TEAM, { shadowedAgents: first.shadows });
-		expect(isApproved(await loadProjectState(env))).toBe(true);
+		await seedLastTeam(TEAM);
+		expect((await loadLastTeam(env.agentDir, first.store.targetKey))?.config).toEqual(TEAM);
 		const other = withSession(project, "session-reset-other");
 		const f = scriptedUi([pick(0)]);
 		expect(await resetFlow(other, f.ui)).toBe(true);

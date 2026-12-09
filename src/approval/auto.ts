@@ -10,7 +10,9 @@
  * Disabling writes `enabled: false` rather than falling back to absence.
  *
  * First local approval may establish the default with `initializeAutoDelegation`, which publishes a complete record
- * exactly once: it writes a same-directory temp file and hard-links it into place. `link(2)` fails with `EEXIST`
+ * exactly once: it writes a same-directory temp file and hard-links it into place. A TUI session's first approval may
+ * keep the default off instead, when the repository's carry record (`src/approval/carry.ts`) saved off; that record is
+ * a separate file and this session's choice is always the one read here. `link(2)` fails with `EEXIST`
  * instead of replacing, so an explicit off, a concurrent initializer, and an existing malformed or differently
  * versioned file are all retained. Hard links are required (macOS and Linux); a filesystem that rejects them fails
  * closed.
