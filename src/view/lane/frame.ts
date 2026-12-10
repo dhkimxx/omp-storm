@@ -31,6 +31,8 @@ export interface LaneFrameOptions {
 	colour: "truecolor" | "256";
 	dark: boolean;
 	cells?: StageCellMode;
+	/** False: the graph alone, never the stage (the user's view choice). Absent: the stage wherever it fits. */
+	stage?: boolean;
 }
 
 interface Memo {
@@ -108,11 +110,13 @@ export interface LaneViewParts {
 }
 
 /**
- * The stage's columns when it is actually placed at `cols`: 0 when the graph would lose semantic information. A crowded
- * lane set (more lanes than rows, so it folds) keeps `STAGE_GRAPH_CROWDED` columns for the graph; sparse pictures keep
- * the earlier breakpoint, where the full director phase already fits beside the stage.
+ * The stage's columns when it is actually placed at `cols`: 0 when the view choice has no stage (`shown` false) or the
+ * graph would lose semantic information. A crowded lane set (more lanes than rows, so it folds) keeps
+ * `STAGE_GRAPH_CROWDED` columns for the graph; sparse pictures keep the earlier breakpoint, where the full director
+ * phase already fits beside the stage.
  */
-function stageFit(snapshot: LaneSnapshot, cols: number, maxRows: number, tier: LaneTier): number {
+function stageFit(snapshot: LaneSnapshot, cols: number, maxRows: number, tier: LaneTier, shown = true): number {
+	if (!shown) return 0;
 	const width = Math.floor(cols);
 	const rows = Math.floor(maxRows);
 	const stage = stageColumns(width);
@@ -126,7 +130,7 @@ function stageFit(snapshot: LaneSnapshot, cols: number, maxRows: number, tier: L
 export function laneViewParts(snapshot: LaneSnapshot, cols: number, t: number, options: LaneFrameOptions, tier: LaneTier = "t1"): LaneViewParts | undefined {
 	const width = Math.floor(cols);
 	const maxRows = Math.floor(options.maxRows);
-	const stageCols = stageFit(snapshot, cols, maxRows, tier);
+	const stageCols = stageFit(snapshot, cols, maxRows, tier, options.stage !== false);
 	if (stageCols === 0) return undefined;
 	const graphCols = width - stageCols - 1;
 	const graph = laneFrame(snapshot, graphCols, t, options);
@@ -155,15 +159,15 @@ export function laneViewFrame(snapshot: LaneSnapshot, cols: number, t: number, o
 	return frame;
 }
 
-/** Full pace for stage acts; otherwise the graph decides the recurring frame clock. */
-export function laneViewLiveliness(snapshot: LaneSnapshot, cols: number, maxRows: number, tier: LaneTier = "t2"): "full" | "slow" | "still" {
+/** Full pace for stage acts; otherwise (and without a stage) the graph decides the recurring frame clock. */
+export function laneViewLiveliness(snapshot: LaneSnapshot, cols: number, maxRows: number, tier: LaneTier = "t2", stage = true): "full" | "slow" | "still" {
 	const lane = liveliness(snapshot);
-	if (lane === "full" || stageFit(snapshot, cols, maxRows, tier) === 0) return lane;
+	if (lane === "full" || stageFit(snapshot, cols, maxRows, tier, stage) === 0) return lane;
 	return stageBusy(snapshot) ? "full" : lane;
 }
 
 /** The independent eyelid clock only wakes a visible, still text stage. */
-export function laneViewBlinkDelay(snapshot: LaneSnapshot, cols: number, maxRows: number, tier: LaneTier): number | undefined {
-	if (tier === "t1" || stageFit(snapshot, cols, maxRows, tier) === 0) return undefined;
+export function laneViewBlinkDelay(snapshot: LaneSnapshot, cols: number, maxRows: number, tier: LaneTier, stage = true): number | undefined {
+	if (tier === "t1" || stageFit(snapshot, cols, maxRows, tier, stage) === 0) return undefined;
 	return stageBlinkDelay(snapshot);
 }
