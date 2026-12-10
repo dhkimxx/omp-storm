@@ -4471,16 +4471,25 @@ describe("/storm agents (command)", () => {
 	});
 });
 
-describe("the lane view switch", () => {
-	/** A TUI host whose widget slot is kept, so a test can render what the run draws below the editor. */
+describe("the view choice", () => {
+	/**
+	 * A TUI host whose widget slot is kept, so a test can render what the run draws below the editor. Its dialogs
+	 * (`ui.custom`) answer from `picks`, in order: a row dialog resolves to the queued row value.
+	 */
 	function liveTui(main: ExtensionContext, terminalRows = 40) {
 		const widgets = new Map<string, { render(width: number): readonly string[]; dispose?(): void }>();
+		const picks: Array<string | undefined> = [];
+		const dialogs = { opened: 0 };
 		const host: ExtensionUiHost = { requestRender: () => undefined, size: () => ({ columns: 120, rows: terminalRows }), suspend: run => run() };
 		const ctx = {
 			...main,
 			mode: "tui",
 			ui: {
 				...(main.ui as unknown as Record<string, unknown>),
+				custom: async () => {
+					dialogs.opened++;
+					return picks.shift();
+				},
 				theme: extensionTheme(currentTheme()),
 				setWidget: (key: string, content: unknown) => {
 					if (content === undefined) {
@@ -4493,88 +4502,122 @@ describe("the lane view switch", () => {
 				},
 			},
 		} as unknown as ExtensionContext;
-		return { ctx, draw: (columns = 100) => (widgets.get("storm-live")?.render(columns) ?? []).map(row => Bun.stripANSI(row)) };
+		return { ctx, picks, dialogs, draw: (columns = 100) => (widgets.get("storm-live")?.render(columns) ?? []).map(row => Bun.stripANSI(row)) };
 	}
 	const RADAR = /\[[\u2801-\u28ff]{18}\]$/;
 	const noticesAbout = (omp: ReturnType<typeof fakeOmp>) => omp.notices.map(notice => notice.level);
 
-	test("the lane view is on by default; /storm view turns it off and on again during a run, each drawing exactly as tall as it is", async () => {
+	/** The braille of the animal stage in the first columns of a lane view row (the graph starts there without it). */
+	const STAGE_ROW = /^\s*[\u2801-\u28ff]/u;
+	const staged = (rows: readonly string[]) => rows.slice(1).some(row => STAGE_ROW.test(row.slice(0, 28)));
+	/** `/storm view` in a TUI host, answering its chooser with `mode` (undefined: leaving it). */
+	const pickView = async (omp: ReturnType<typeof fakeOmp>, host: ReturnType<typeof liveTui>, mode: "lane" | "stage" | "line" | undefined) => {
+		host.picks.push(mode);
+		await omp.command("view", host.ctx);
+	};
+	const savedView = async () => JSON.parse(await readFile(path.join(project.env.agentDir, "storm", "view.json"), "utf8")).mode;
+
+	test("the lane view without the stage is the default; /storm view picks the stage, the single line and back, each as tall as it draws", async () => {
 		await approve(TEAM);
 		const omp = fakeOmp(project);
 		const host = liveTui(omp.ctx(MAIN));
 		await omp.emit("session_start", {}, host.ctx);
 		await omp.command("fix it", host.ctx);
 		const lane = host.draw();
-		// Without a plan or counts the status and four picture rows are the entire view.
-		expect(lane).toHaveLength(5);
 		expect(lane[0]).toStartWith(STORM_MARK);
 		expect(lane[0]).not.toMatch(RADAR);
-		expect(lane[1]!.trim()).not.toBe("");
+		expect(staged(lane)).toBe(false);
 
-		await omp.command("view", host.ctx);
+		await pickView(omp, host, "stage");
+		expect(host.dialogs.opened).toBe(1);
+		const stage = host.draw();
+		// Without a plan or counts the status and four picture rows are the entire view.
+		expect(stage).toHaveLength(5);
+		expect(staged(stage)).toBe(true);
+		expect(await savedView()).toBe("stage");
+		expect(omp.notices.at(-1)).toMatchObject({ level: "info" });
+		expect(omp.notices.at(-1)?.text).toContain("레인 뷰 + 동물");
+
+		await pickView(omp, host, "line");
 		const line = host.draw();
 		// The single line again: the radar row alone, as a run without a plan or counts has no metrics row to add.
 		expect(line).toHaveLength(1);
 		expect(line[0]).toMatch(RADAR);
-		expect(line.every(row => row.trim() !== "")).toBe(true);
-		expect(omp.notices.at(-1)?.level).toBe("info");
+		expect(await savedView()).toBe("line");
 
-		await omp.command("view", host.ctx);
+		await pickView(omp, host, "lane");
 		const back = host.draw();
-		expect(back).toHaveLength(5);
 		expect(back[0]).not.toMatch(RADAR);
-		expect(back[1]!.trim()).not.toBe("");
+		expect(staged(back)).toBe(false);
+		expect(back.length).toBeLessThan(stage.length + 1);
+		expect(back.every(row => row.trim() !== "")).toBe(true);
 		expect(noticesAbout(omp).includes("error")).toBe(false);
 		await omp.emit("agent_start", {}, host.ctx);
 		await omp.emit("agent_end", {}, host.ctx);
 	});
 
-	test("a view turned off before the run starts keeps the single line; turning it on mid-run shows the picture", async () => {
+	test("the single line picked before the run starts stays; the stage picked mid-run shows the picture", async () => {
 		await approve(TEAM);
 		const omp = fakeOmp(project);
 		const host = liveTui(omp.ctx(MAIN));
 		await omp.emit("session_start", {}, host.ctx);
-		await omp.command("view", host.ctx);
+		await pickView(omp, host, "line");
 		await omp.command("fix it", host.ctx);
 		const line = host.draw();
 		expect(line.length).toBeLessThanOrEqual(2);
 		expect(line[0]).toMatch(RADAR);
 
-		await omp.command("view", host.ctx);
+		await pickView(omp, host, "stage");
 		const lane = host.draw();
 		expect(lane[0]).not.toMatch(RADAR);
-		expect(lane.slice(1).some(row => /^\s*[\u2801-\u28ff]/u.test(row.slice(0, 28)))).toBe(true);
+		expect(staged(lane)).toBe(true);
 		await omp.emit("agent_start", {}, host.ctx);
 		await omp.emit("agent_end", {}, host.ctx);
 	});
 
-	test("the switch is one session's own and is dropped at a conversation boundary: the view is on again", async () => {
+	test("the choice is the profile's: it survives a conversation boundary, and another omp process starts with it", async () => {
 		await approve(TEAM);
 		const omp = fakeOmp(project);
 		const host = liveTui(omp.ctx(MAIN));
 		await omp.emit("session_start", {}, host.ctx);
-		await omp.command("view", host.ctx);
+		await pickView(omp, host, "line");
 		await omp.emit("session_switch", {}, host.ctx);
 		await omp.emit("session_start", {}, host.ctx);
 		await omp.command("fix it", host.ctx);
-		expect(host.draw()[0]).not.toMatch(RADAR);
+		expect(host.draw()[0]).toMatch(RADAR);
 		await omp.emit("agent_start", {}, host.ctx);
 		await omp.emit("agent_end", {}, host.ctx);
+
+		// Another process of the same profile reads the saved choice at its session start.
+		await writeFile(path.join(project.env.agentDir, "storm", "view.json"), JSON.stringify({ schema: "storm.view/v1", mode: "stage", at: new Date().toISOString() }));
+		const other = fakeOmp(project);
+		const second = liveTui(other.ctx(MAIN));
+		await other.emit("session_start", {}, second.ctx);
+		await other.command("fix it", second.ctx);
+		expect(staged(second.draw())).toBe(true);
+		await other.emit("agent_start", {}, second.ctx);
+		await other.emit("agent_end", {}, second.ctx);
 	});
 
-	test("a host without the terminal screen changes nothing and says so", async () => {
+	test("leaving the chooser, or a host without the terminal screen, changes nothing; the latter says so", async () => {
 		await approve(TEAM);
 		const omp = fakeOmp(project);
 		const main = omp.ctx(MAIN);
 		await omp.emit("session_start", {}, main);
 		const before = omp.notices.length + omp.transcript.length;
 		await omp.command("view", main);
-		// Said somewhere the user can read it (the notice or the transcript), once.
+		// Said somewhere the user can read it (the notice or the transcript), once, and no chooser opened.
 		expect(omp.notices.length + omp.transcript.length).toBe(before + 1);
-		// The refused command left the switch alone: a TUI of the same session still has the view.
+		expect(omp.selects).toEqual([]);
 		const host = liveTui(main);
+		await pickView(omp, host, undefined);
+		expect(host.dialogs.opened).toBe(1);
+		expect(existsSync(path.join(project.env.agentDir, "storm", "view.json"))).toBe(false);
+		// Both left the default: a TUI of the same session has the lane view without the stage.
 		await omp.command("fix it", host.ctx);
-		expect(host.draw()[0]).not.toMatch(RADAR);
+		const lane = host.draw();
+		expect(lane[0]).not.toMatch(RADAR);
+		expect(staged(lane)).toBe(false);
 		await omp.emit("agent_start", {}, host.ctx);
 		await omp.emit("agent_end", {}, host.ctx);
 	});
@@ -4589,7 +4632,7 @@ describe("the lane view switch", () => {
 		return { seen, restore: () => spy.mockRestore() };
 	};
 
-	test("the hub's lane view row is the /storm view switch itself, and only this session's terminal gets the hub's live actions", async () => {
+	test("the hub's view row saves through the same port as /storm view, and only this session's terminal gets the hub's live actions", async () => {
 		await approve(TEAM);
 		const omp = fakeOmp(project);
 		const main = omp.ctx(MAIN);
@@ -4599,31 +4642,31 @@ describe("the lane view switch", () => {
 		try {
 			// RPC: none of the live actions reaches the hub, so it can neither offer nor promise one.
 			await omp.command("", main);
-			expect(hub.seen[0]?.laneView).toBeUndefined();
+			expect(hub.seen[0]?.view).toBeUndefined();
 			expect(hub.seen[0]?.resultAdjustment).toBeUndefined();
 			expect(hub.seen[0]?.integrationRecoveryAvailable).toBeUndefined();
 
 			await omp.command("", host.ctx);
-			const view = hub.seen[1]?.laneView;
+			const view = hub.seen[1]?.view;
 			const adjust = hub.seen[1]?.resultAdjustment;
 			expect(adjust).toBeDefined();
-			expect(view?.enabled()).toBe(true);
+			expect(view?.mode()).toBe("lane");
 			await omp.command("fix it", host.ctx);
 			expect(host.draw()[0]).not.toMatch(RADAR);
-			view?.toggle();
-			expect(view?.enabled()).toBe(false);
+			await view?.choose("line");
+			expect(view?.mode()).toBe("line");
 			expect(host.draw()[0]).toMatch(RADAR);
 			expect(omp.notices.at(-1)?.level).toBe("info");
-			// The direct command flips the very same switch back.
-			await omp.command("view", host.ctx);
-			expect(view?.enabled()).toBe(true);
+			// The direct command sets the very same choice.
+			await pickView(omp, host, "lane");
+			expect(view?.mode()).toBe("lane");
 			expect(host.draw()[0]).not.toMatch(RADAR);
 
 			// Once the conversation that opened the hub is gone, its actions change and apply nothing.
 			omp.setSessionId(`${project.sessionId}-next`);
-			view?.toggle();
+			await view?.choose("line");
 			expect(omp.notices.at(-1)?.level).toBe("warning");
-			expect(view?.enabled()).toBe(true);
+			expect(view?.mode()).toBe("lane");
 			expect(adjust?.menu()).toBeUndefined();
 			expect(await adjust?.apply({} as never, {} as never)).toMatchObject({ ok: false });
 			omp.setSessionId(project.sessionId);

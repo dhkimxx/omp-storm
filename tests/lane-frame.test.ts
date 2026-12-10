@@ -4,7 +4,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { visibleWidth } from "../src/tui/kit.ts";
-import { LANE_MIN_COLUMNS, type LaneFrameOptions, laneFrame, laneLiveliness, laneViewFrame, laneViewParts } from "../src/view/lane/frame.ts";
+import { LANE_MIN_COLUMNS, type LaneFrameOptions, laneFrame, laneLiveliness, laneViewBlinkDelay, laneViewFrame, laneViewLiveliness, laneViewParts } from "../src/view/lane/frame.ts";
 import { liveliness } from "../src/view/lane/effects.ts";
 import { TRUNK_LABEL } from "../src/view/lane/layout.ts";
 import type { LaneSnapshot, LaneSpan, LaneState, LaneTrack } from "../src/view/lane/model.ts";
@@ -133,6 +133,23 @@ describe("labels in the picture", () => {
 				expectWorkerRows(direct.graph, directGraphCols);
 			}
 		}
+	});
+
+	test("a view choice without the stage draws the graph alone at any width, and nothing runs the stage's clocks", () => {
+		const noStage = options({ motion: false, stage: false });
+		for (const cols of [89, 100, 160]) {
+			expect(laneViewParts(workerRun, cols, 0, noStage)).toBeUndefined();
+			for (const tier of ["t2", "t3"] as const) {
+				expect(laneViewFrame(workerRun, cols, 0, noStage, tier)).toEqual(laneFrame(workerRun, cols, 0, noStage));
+				expectWorkerRows(laneViewFrame(workerRun, cols, 0, noStage, tier), cols);
+			}
+			for (const tier of ["t1", "t2", "t3"] as const) {
+				expect(laneViewLiveliness(workerRun, cols, 20, tier, false)).toBe(laneLiveliness(workerRun));
+				expect(laneViewBlinkDelay(workerRun, cols, 20, tier, false)).toBeUndefined();
+			}
+		}
+		// The same width with the stage left on still places it.
+		expect(laneViewParts(workerRun, 100, 0, still)?.stageCols).toBe(30);
 	});
 
 	test("a crowded run keeps the graph at 89/90/100 columns instead of letting the stage shrink it", () => {

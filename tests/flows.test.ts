@@ -8,7 +8,8 @@ import { configHash, shortHash } from "../src/config/canonical.ts";
 import { validateConfig } from "../src/config/schema.ts";
 import { configPath, serializeConfig } from "../src/config/store.ts";
 import { prepareAnalysis } from "../src/context.ts";
-import { agentsFlow, approveAndSave, autoDelegationFlow, type FlowEnv, hubFlow, LAST_TEAM, resetFlow, resumeFlow, setupFlow, statusFlow, statusText } from "../src/flows.ts";
+import { agentsFlow, approveAndSave, autoDelegationFlow, type FlowEnv, hubFlow, LAST_TEAM, resetFlow, resumeFlow, setupFlow, statusFlow, statusText, viewFlow } from "../src/flows.ts";
+import type { ViewMode } from "../src/view/mode.ts";
 import type { AdjustMenu, AdjustMenuChoice, AdjustOutcome } from "../src/runtime/adjust.ts";
 import { initializeAutoDelegation, readAutoDelegationChoice, writeAutoDelegation } from "../src/approval/auto.ts";
 import { writeRun } from "../src/runtime/run.ts";
@@ -60,7 +61,7 @@ const AUTO_DISCLOSURE = "승인하면 이 세션의 자동 위임이 켜집니�
 /** The hub's and its 설정 panel's rows by label; tests choose by these, the rows' stable values are the dispatch contract. */
 const STATUS_ROW = "전체 현황";
 const FIND_WORKER = "워커 찾기";
-const LANE_VIEW = "레인 뷰";
+const VIEW_ROW = "실행 중 화면";
 const SETTINGS = "설정";
 const MODEL_CHECK = "모델 점검";
 const SETUP_ROW = "팀 다시 설정";
@@ -1797,17 +1798,17 @@ describe("0.33.0: the hub by present state, and the status's result adjustment",
 		await approve({ ...TEAM, rounds: 2 });
 		await plantResume();
 		const started: RunSpec[] = [];
-		let on = true;
+		const chosen: ViewMode[] = [];
 		const f = rowsUi([SETTINGS, CLOSE]);
 		f.ui.pickModel = async () => undefined;
-		await hubFlow({ ...env, startRun: starter(started), laneView: { enabled: () => on, toggle: () => { on = !on; } } }, f.ui);
-		expect(labels(f.rows[0])).toEqual([RESUME_ROW, STATUS_ROW, LANE_VIEW, AUTO_ROW, SETTINGS, CLOSE]);
-		expect(described(f.rows[0], LANE_VIEW)).toBe("켜짐");
+		await hubFlow({ ...env, startRun: starter(started), view: { mode: () => "lane", choose: async mode => void chosen.push(mode) } }, f.ui);
+		expect(labels(f.rows[0])).toEqual([RESUME_ROW, STATUS_ROW, VIEW_ROW, AUTO_ROW, SETTINGS, CLOSE]);
+		expect(described(f.rows[0], VIEW_ROW)).toBe("레인 뷰");
 		expect(described(f.rows[0], SETTINGS)).toBe("모델 · 팀 · 되돌리기 · 초기화");
 		expect(labels(f.rows[1])).toEqual([EDIT_MODELS, MODEL_CHECK, SETUP_ROW, ROLLBACK, RESET_ROW, CLOSE]);
 		// Opening and leaving both panels changed nothing.
 		expect(started).toEqual([]);
-		expect(on).toBe(true);
+		expect(chosen).toEqual([]);
 		expect(f.notices).toEqual([]);
 	});
 
@@ -1855,31 +1856,39 @@ describe("0.33.0: the hub by present state, and the status's result adjustment",
 		expect(started).toEqual([]);
 	});
 
-	test("the lane view row is this session's own switch, the one /storm view flips, and nothing else", async () => {
+	test("the view row opens the same chooser as /storm view: three choices, the current one marked, a pick saved through the port", async () => {
 		await approve(TEAM);
 		await settleAuto(false);
-		let on = false;
-		let toggles = 0;
-		const laneView = { enabled: () => on, toggle: () => { toggles++; on = !on; } };
-		const f = rowsUi([LANE_VIEW]);
-		await hubFlow({ ...env, laneView }, f.ui);
-		expect(described(f.rows[0], LANE_VIEW)).toBe("꺼짐");
-		expect(toggles).toBe(1);
+		let mode: ViewMode = "lane";
+		const chosen: ViewMode[] = [];
+		const view = { mode: () => mode, choose: async (next: ViewMode) => { chosen.push(next); mode = next; } };
+		const f = rowsUi([VIEW_ROW, "레인 뷰 + 동물"]);
+		await hubFlow({ ...env, view }, f.ui);
+		expect(described(f.rows[0], VIEW_ROW)).toBe("레인 뷰");
+		expect(labels(f.rows[1])).toEqual(["레인 뷰", "레인 뷰 + 동물", "한 줄 현황"]);
+		expect(described(f.rows[1], "레인 뷰")).toEndWith("· 현재");
+		expect(chosen).toEqual(["stage"]);
 		const g = rowsUi([CLOSE]);
-		await hubFlow({ ...env, laneView }, g.ui);
-		expect(described(g.rows[0], LANE_VIEW)).toBe("켜짐");
-		expect(toggles).toBe(1);
-		// A host without the switch (RPC, print) has no row; a pick after a conversation switch flips nothing.
+		await hubFlow({ ...env, view }, g.ui);
+		expect(described(g.rows[0], VIEW_ROW)).toBe("레인 뷰 + 동물");
+		// The current choice again, or leaving the chooser, saves nothing.
+		await viewFlow({ ...env, view }, rowsUi(["레인 뷰 + 동물"]).ui);
+		await viewFlow({ ...env, view }, rowsUi([undefined]).ui);
+		expect(chosen).toEqual(["stage"]);
+		// A host without the choice (RPC, print) has no row, and /storm view says so; a pick after a conversation switch saves nothing.
 		const none = rowsUi([CLOSE]);
 		await hubFlow(env, none.ui);
-		expect(labels(none.rows[0])).not.toContain(LANE_VIEW);
+		expect(labels(none.rows[0])).not.toContain(VIEW_ROW);
+		const plain = rowsUi([]);
+		await viewFlow(env, plain.ui);
+		expect(plain.notices.at(-1)).toMatchObject({ level: "warning" });
 		let owner = true;
-		const stale = rowsUi([() => {
+		const stale = rowsUi([VIEW_ROW, () => {
 			owner = false;
-			return LANE_VIEW;
+			return "한 줄 현황";
 		}]);
-		await hubFlow({ ...env, laneView, stillOwner: () => owner }, stale.ui);
-		expect(toggles).toBe(1);
+		await hubFlow({ ...env, view, stillOwner: () => owner }, stale.ui);
+		expect(chosen).toEqual(["stage"]);
 		expect(stale.notices.at(-1)?.text).toContain("대화가 바뀌어");
 	});
 

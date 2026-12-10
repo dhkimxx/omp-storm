@@ -524,6 +524,7 @@ function nativeLines(facts: LiveMetricFacts, lines: readonly LiveLine[] | undefi
 export class LiveStatus {
 	readonly #now: () => number;
 	readonly #laneView: (ctx: ExtensionContext) => boolean;
+	readonly #stage: (ctx: ExtensionContext) => boolean;
 	#ui: ExtensionContext["ui"] | undefined;
 	#widget: LiveRunWidget | undefined;
 	/** Whether the host holds a widget built from `#widget`, and in which drawing (terminal rows or native nodes). */
@@ -533,10 +534,14 @@ export class LiveStatus {
 	#closing: NodeJS.Timeout | undefined;
 	#awaitPainter: LiveRunWidget | undefined;
 
-	/** `laneView` is the session's lane view switch, asked on every `show`; it defaults to on. */
-	constructor(options: { now?: () => number; laneView?: (ctx: ExtensionContext) => boolean } = {}) {
+	/**
+	 * `laneView` is the lane view switch and `stage` whether the lane view draws the animal stage beside its graph;
+	 * both are asked on every `show` and default to on here. The user's view choice (`/storm view`) decides them.
+	 */
+	constructor(options: { now?: () => number; laneView?: (ctx: ExtensionContext) => boolean; stage?: (ctx: ExtensionContext) => boolean } = {}) {
 		this.#now = options.now ?? Date.now;
 		this.#laneView = options.laneView ?? (() => true);
+		this.#stage = options.stage ?? (() => true);
 		prepareStagePainter();
 	}
 
@@ -586,10 +591,12 @@ export class LiveStatus {
 		}
 		const now = this.#now();
 		const laneView = this.#laneView(ctx);
+		const stage = this.#stage(ctx);
 		const fresh = this.#widget === undefined;
 		const widget = (this.#widget ??= new LiveRunWidget(run, now, phase, {
 			clock: this.#now,
 			laneView,
+			stage,
 			settings: scopedSettings(),
 			...(integration === undefined ? {} : { integration }),
 			directorEditing: evidence.directorEditing === true,
@@ -600,7 +607,7 @@ export class LiveStatus {
 				this.#statusCleared = false;
 			},
 		}));
-		if (!fresh) widget.update(run, now, phase, laneView, integration, evidence.directorEditing === true, evidence.readiness);
+		if (!fresh) widget.update(run, now, phase, laneView, integration, evidence.directorEditing === true, evidence.readiness, stage);
 		const drawing = drawingForHost();
 		if (this.#installed !== drawing && !this.#install(ui, widget, drawing)) {
 			if (fresh) {
@@ -743,6 +750,8 @@ class LiveRunWidget {
 	#layout: LineLayout | undefined;
 	#status: StatusRow | undefined;
 	#laneView: boolean;
+	/** Whether the lane view draws the animal stage beside its graph where it fits. */
+	#stage: boolean;
 	#runId: string;
 	#integration: CandidateProjection | undefined;
 	#timeline = new LaneTimeline();
@@ -777,6 +786,7 @@ class LiveRunWidget {
 			onDropped?: () => void;
 			clock?: () => number;
 			laneView?: boolean;
+			stage?: boolean;
 			settings?: Settings | undefined;
 			integration?: CandidateProjection;
 			directorEditing?: boolean;
@@ -789,6 +799,7 @@ class LiveRunWidget {
 		this.#onDropped = options.onDropped;
 		this.#clock = options.clock ?? Date.now;
 		this.#laneView = options.laneView ?? true;
+		this.#stage = options.stage ?? true;
 		this.#settings = options.settings;
 		this.#runId = run.runId;
 		this.#channel = new StageImageChannel(stageKey(run.runId));
@@ -900,8 +911,8 @@ class LiveRunWidget {
 	}
 
 	/**
-	 * The controller's live record, phase or the lane view switch changed: repaint, but keep the one widget. The
-	 * timeline sees every update, even one that changes no chip, because lanes move without them.
+	 * The controller's live record, phase or the view choice (lane view, stage) changed: repaint, but keep the one
+	 * widget. The timeline sees every update, even one that changes no chip, because lanes move without them.
 	 */
 	update(
 		run: LiveRunRecord,
@@ -911,6 +922,7 @@ class LiveRunWidget {
 		integration?: CandidateProjection,
 		directorEditing = false,
 		readiness?: LaneReadinessView,
+		stage: boolean = this.#stage,
 	): void {
 		if (this.#stopped) return;
 		if (run.runId !== this.#runId) {
@@ -929,8 +941,9 @@ class LiveRunWidget {
 		this.#integration = integration;
 		this.#record = run;
 		this.#timeline.observe(run, phase, now, this.#integration, directorEditing, readiness);
-		const switched = laneView !== this.#laneView;
+		const switched = laneView !== this.#laneView || stage !== this.#stage;
 		this.#laneView = laneView;
+		this.#stage = stage;
 		const facts = this.#metrics(now, phase);
 		const unchanged = this.#phase === phase && this.#facts.key === facts.key;
 		this.#scheduleSemantic();
@@ -957,6 +970,7 @@ class LiveRunWidget {
 			motion: true,
 			colour,
 			dark: isDark(this.#themeOf(mount)),
+			stage: this.#stage,
 		}, this.#drawTier);
 		if (parts === undefined) return 0;
 		const until = stagePlan(snapshot).closeout?.until ?? 0;
@@ -1019,7 +1033,7 @@ class LiveRunWidget {
 	#idleBlinkAt(now: number): number {
 		if (!this.#motion || this.#timer !== undefined || this.#mount === undefined || !this.#laneShown()) return Infinity;
 		const rows = this.#terminalRows(this.#mount.mount.ui) ?? LANE_MIN_ROWS;
-		const delay = laneViewBlinkDelay(this.#snapshot(now), this.#columns, laneHeight(rows) - 1, this.#drawTier);
+		const delay = laneViewBlinkDelay(this.#snapshot(now), this.#columns, laneHeight(rows) - 1, this.#drawTier, this.#stage);
 		return delay === undefined ? Infinity : now + delay;
 	}
 
@@ -1103,6 +1117,7 @@ class LiveRunWidget {
 			colour: terminal?.truecolor === true && depthOf(theme) === "truecolor" ? "truecolor" : "256",
 			dark: isDark(theme),
 			...(terminal?.quadrants === true ? { cells: "quadrant" as const } : {}),
+			stage: this.#stage,
 		};
 		const status = this.#statusRow(columns, theme);
 		const tier = this.#stageTier(terminal, theme, images);
@@ -1301,7 +1316,7 @@ class LiveRunWidget {
 			if (!this.#motion) return undefined;
 			const terminalRows = this.#terminalRows(this.#mount.mount.ui);
 			const liveliness = laneViewLiveliness(
-				snapshot ?? this.#snapshot(this.#clock()), this.#columns, laneHeight(terminalRows ?? LANE_MIN_ROWS) - 1, this.#drawTier,
+				snapshot ?? this.#snapshot(this.#clock()), this.#columns, laneHeight(terminalRows ?? LANE_MIN_ROWS) - 1, this.#drawTier, this.#stage,
 			);
 			return liveliness === "still" ? undefined : liveliness === "slow" ? LANE_SLOW_TICK_MS : laneTickMs();
 		}

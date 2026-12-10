@@ -49,8 +49,10 @@ import {
 	setupFlow,
 	statusFlow,
 	statusText,
+	viewFlow,
 } from "./flows.ts";
 import { serialized } from "./fsutil.ts";
+import { DEFAULT_VIEW_MODE, readViewMode, type ViewMode, viewModeLabel, writeViewMode } from "./view/mode.ts";
 import { execPort, ompBinary } from "./omp.ts";
 import { directorFileChange, pathOf } from "./policy/director.ts";
 import {
@@ -310,8 +312,8 @@ async function integrationTarget(root: string): Promise<IntegrationTarget | unde
 const PLUGIN_AGENTS_DIR = fileURLToPath(new URL("../agents/", import.meta.url));
 /**
  * The everyday words offered as completions after `/storm ` (only after the space, so `/storm` + Enter still opens
- * the hub): read-only `status` first in case Enter takes the top candidate, then this session's own report and
- * switches, then `setup`, the team setup that only opens its approval card. The list only suggests and never parses:
+ * the hub): read-only `status` first in case Enter takes the top candidate, then the report and the switches (the
+ * session's automatic delegation, the profile's view choice), then `setup`, the team setup that only opens its approval card. The list only suggests and never parses:
  * `models`, `reset`, `adjust` and `reconcile` stay exact commands in the handler, typed in full or reached from the
  * hub, so an old word never becomes a request. Approval and rollback have none: `/storm` opens the approval screen by
  * itself, and rollback is a menu item.
@@ -321,7 +323,7 @@ const SHORTCUTS = [
 	{ value: "stop", label: "stop", description: "지금 실행 끝내기" },
 	{ value: "agents", label: "agents", description: "워커 목록(레인, 허브에서 보이는 이름)" },
 	{ value: "auto", label: "auto", description: "자동 위임 켜기/끄기(이 세션)" },
-	{ value: "view", label: "view", description: "레인 뷰 켜기/끄기(이 세션)" },
+	{ value: "view", label: "view", description: "실행 중 화면 고르기(레인 뷰 · 동물 · 한 줄)" },
 	{ value: "setup", label: "setup", description: "팀 다시 설정(추천 팀 · 모델 바꾸기 · 승인)" },
 ] as const;
 /** How long the hub waits on the journal for its recovery guide; a slower or failed read is no guide, never an error. */
@@ -1024,16 +1026,21 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	// Per director instance: a different session's shutdown must not stop this run's capture or settings observation.
 	const preAuthorizedIsolation = new Map<string, DirectorIsolationObservation>();
 	/**
-	 * The native sessions whose lane view the user turned off with `/storm view`. The view is on by default; like the
-	 * automatic-delegation policy this is one session's own setting, dropped at every identity boundary, and unlike it
-	 * nothing is stored: it only chooses what the live widget draws.
+	 * The profile's view choice (`/storm view`): the lane view, the lane view with the animal stage, or one line. It is
+	 * the user's, not a session's: read from the profile at every session start (another session may have changed it)
+	 * and kept current by the chooser. It only chooses what the live widget draws.
 	 */
-	const laneViewOff = new Set<string>();
+	let viewMode: ViewMode = DEFAULT_VIEW_MODE;
+	const loadViewMode = async (): Promise<void> => {
+		try {
+			viewMode = await readViewMode(pi.pi.getAgentDir());
+		} catch {
+			// No profile to read: the choice in memory stays.
+		}
+	};
 	const liveStatus = new LiveStatus({
-		laneView: ctx => {
-			const id = mainSessionId(ctx);
-			return id === undefined || !laneViewOff.has(id);
-		},
+		laneView: () => viewMode !== "line",
+		stage: () => viewMode === "stage",
 	});
 	/**
 	 * The run each open ask/tool-approval belongs to, captured when it opened. Its end event closes that run's key,
@@ -1078,7 +1085,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	const showRunStatus = (ctx: ExtensionContext, run: RunRecord, phase: RunPhase = "working", integration?: CandidateProjection): void => {
 		const directorEditing = runs.directorEditing();
 		const epoch = liveStatus.epoch();
-		if (isLiveTui(ctx) && phase !== "stopping" && !directorEditing && !laneViewOff.has(mainSessionId(ctx) ?? "") &&
+		if (isLiveTui(ctx) && phase !== "stopping" && !directorEditing && viewMode !== "line" &&
 			run.plan?.lanes.some(lane => (lane.dependsOn?.length ?? 0) > 0)) {
 			// Status flushes also report cost and activity; only changes to prerequisite evidence need a location read.
 			const key = JSON.stringify([
@@ -6056,7 +6063,6 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		const id = mainSessionId(ctx);
 		if (id !== undefined) {
 			autos.delete(id);
-			laneViewOff.delete(id);
 			decisions.forget(id);
 		}
 		stateCache.clear();
@@ -6381,7 +6387,6 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		if (sessionId === undefined) {
 			// The host can no longer say whose state this is: leave no Storm surface from another conversation.
 			autos.clear();
-			laneViewOff.clear();
 			stateCache.clear();
 			liveStatus.clear();
 			await deactivateTool();
@@ -6447,7 +6452,6 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		const sessionId = mainSessionId(ctx);
 		if (sessionId === undefined) {
 			autos.clear();
-			laneViewOff.clear();
 			stateCache.clear();
 			liveStatus.clear();
 			await deactivateTool();
@@ -6455,11 +6459,11 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		}
 		sessionGeneration++;
 		autos.delete(sessionId);
-		laneViewOff.delete(sessionId);
 		decisions.forget(sessionId);
 		stateCache.clear();
 		const generation = sessionGeneration;
 		const epoch = liveStatus.beginSession();
+		await loadViewMode();
 		try {
 			// The repository's carried team enters before any state is read: this session's first judgment sees it.
 			await carryIntoSession(ctx, () => generation === sessionGeneration && mainSessionId(ctx) === sessionId);
@@ -6550,21 +6554,24 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 					return;
 				}
 				const base: FlowEnv = { ...flowEnv(ctx, startRun), stopRun };
-				/** `/storm view` and the hub's lane view row: this session's lane view on or off; a live run changes its picture at once. */
-				const toggleLaneView = (): void => {
-					if (!isLiveTui(ctx)) {
-						ui.notify("레인 뷰는 터미널 화면에서만 쓸 수 있어 아무것도 바꾸지 않습니다.", "warning");
-						return;
-					}
+				/** `/storm view` and the hub's row: saves the profile's view choice, then redraws this session's live run at once. */
+				const chooseView = async (mode: ViewMode): Promise<void> => {
 					if (!stillOwner()) {
-						ui.notify("대화가 바뀌어 이전 세션의 레인 뷰를 바꾸지 않았습니다.", "warning");
+						ui.notify("대화가 바뀌어 이전 세션의 실행 중 화면을 바꾸지 않았습니다.", "warning");
 						return;
 					}
-					const nowOn = laneViewOff.delete(sessionId);
-					if (!nowOn) laneViewOff.add(sessionId);
-					const run = runs.active();
+					let saved = true;
+					try {
+						await writeViewMode(pi.pi.getAgentDir(), mode);
+					} catch {
+						saved = false;
+					}
+					viewMode = mode;
+					const run = stillOwner() ? runs.active() : undefined;
 					if (run) showRunStatus(ctx, run, runs.phase());
-					ui.notify(nowOn ? "레인 뷰를 켰습니다. 이 OMP 세션에서만 적용됩니다." : "레인 뷰를 껐습니다. 한 줄 현황으로 돌아갑니다. 이 OMP 세션에서만 적용됩니다.");
+					const label = viewModeLabel(mode);
+					if (saved) ui.notify(`실행 중 화면: ${label}. 이 프로필에 저장했습니다(열려 있는 다른 세션은 다시 시작하면 적용).`);
+					else ui.notify(`실행 중 화면: ${label}. 프로필에 저장하지 못해 이 OMP 프로세스에서만 적용됩니다.`, "warning");
 				};
 				/**
 				 * Only this main session's own terminal hands the hub its live actions, each the very adapter its direct
@@ -6573,7 +6580,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				const env: FlowEnv = isLiveTui(ctx)
 					? {
 							...base,
-							laneView: { enabled: () => !laneViewOff.has(sessionId), toggle: toggleLaneView },
+							view: { mode: () => viewMode, choose: chooseView },
 							resultAdjustment: {
 								menu: () => (adjustRefusal() === undefined ? runs.adjustmentMenu(ctx) : undefined),
 								apply: async (offered, choice) => {
@@ -6596,7 +6603,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				else if (input === "models") await modelsFlow(env, ui);
 				else if (input === "agents") await agentsFlow(env, ui);
 				else if (input === "auto") await autoDelegationFlow(env, ui);
-				else if (input === "view") toggleLaneView();
+				else if (input === "view") await viewFlow(env, ui);
 				else if (input === "reconcile" || input.startsWith("reconcile ")) await reconcileFlow(ctx, ui, input.slice("reconcile".length));
 				else if (input === "setup" || input === "reset") {
 					if (!ctx.hasUI) ui.notify("승인 창을 띄울 수 없는 모드라 아무것도 바꾸지 않습니다. /storm 으로 현황은 볼 수 있습니다.", "warning");

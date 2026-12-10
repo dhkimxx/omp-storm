@@ -72,6 +72,7 @@ import { applySlotPick, entryForPick, modelSlotRows, slotCurrent } from "./setup
 import { entryEffort, type ModelEntry, parseModelEntry } from "./selector.ts";
 import { isApproved, loadProjectState, type ProjectEnv, type ProjectState } from "./state.ts";
 import type { RunRequestResult } from "./tool/host.ts";
+import { VIEW_MODES, type ViewMode, viewModeLabel } from "./view/mode.ts";
 import type { AgentEntry, ApprovalScope, ConfigLoad, Effort, ExplicitSettings, InfoLine, LiveRunRecord, ModelInfo, Proposal, ProposalKind, RoleId, RoleRecommendation, RollbackOption, RunRecord, RunSpec, StatusView, StormConfig, TrialView, UiChoiceRow, UiContext, UiPort } from "./types.ts";
 
 export interface FlowEnv extends ProjectEnv {
@@ -116,8 +117,11 @@ export interface FlowEnv extends ProjectEnv {
 	autoEnabled?: () => boolean;
 	/** What the host can tell for the preflight report (modes, isolation, credentials); absent where it cannot say. */
 	preflightHost?: () => PreflightHost;
-	/** This session's lane view switch, the same one `/storm view` flips; only the user's own live terminal hands it over. */
-	laneView?: { enabled: () => boolean; toggle: () => void };
+	/**
+	 * The profile's view choice (`/storm view`): what a live run draws under the editor. `choose` saves it and redraws a
+	 * live run; only the user's own live terminal hands it over.
+	 */
+	view?: { mode: () => ViewMode; choose: (mode: ViewMode) => Promise<void> };
 	/**
 	 * The live run's offered result adjustments and the one guarded adapter that applies a pick; only the user's own
 	 * terminal has it. `menu` is undefined (or has no choices) when nothing can be adjusted now; `apply` checks the run,
@@ -815,6 +819,26 @@ export async function setupFlow(env: FlowEnv, ui: UiPort): Promise<void> {
  * possible while the config is stale, invalid or unapproved, and an explicit choice repairs an invalid saved file.
  * A host that cannot answer changes nothing.
  */
+/** `/storm view` and the hub's row: what a live run draws (lane view, with the animal stage, or one line), for the whole profile. */
+export async function viewFlow(env: FlowEnv, ui: UiPort): Promise<void> {
+	const view = env.view;
+	if (view === undefined) {
+		ui.notify("실행 중 화면은 터미널 화면에서만 고를 수 있어 아무것도 바꾸지 않습니다.", "warning");
+		return;
+	}
+	const now = view.mode();
+	const rows = VIEW_MODES.map(choice => ({
+		value: choice.mode,
+		label: choice.label,
+		description: choice.mode === now ? `${choice.description} · 현재` : choice.description,
+	}));
+	const picked = await selectChoiceRow(ui, "실행 중 화면을 고르세요", rows);
+	if (stopIfStale(env, ui)) return;
+	const mode = VIEW_MODES.find(choice => choice.mode === picked)?.mode;
+	if (mode === undefined || mode === now) return;
+	await view.choose(mode);
+}
+
 export async function autoDelegationFlow(env: FlowEnv, ui: UiPort): Promise<void> {
 	const state = await loadProjectState(env);
 	if (stopIfStale(env, ui)) return;
@@ -1262,7 +1286,7 @@ const MENU = {
 	resume: "끝나지 않은 실행 이어 가기",
 	status: "전체 현황",
 	agents: "워커 찾기",
-	laneView: "레인 뷰",
+	view: "실행 중 화면",
 	auto: "자동 위임",
 	settings: "설정",
 	setup: "팀 다시 설정",
@@ -1282,7 +1306,7 @@ const HUB = {
 	status: "status",
 	agents: "agents",
 	approveStop: "approve-stop",
-	laneView: "lane-view",
+	view: "view",
 	auto: "auto",
 	settings: "settings",
 	editModels: "edit-models",
@@ -1606,7 +1630,7 @@ export async function hubFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 		rows.push({ value: HUB.agents, label: MENU.agents, description: env.hasHub === true ? "레인·별칭 ↔ /hub 이름" : "레인·별칭 ↔ 워커 이름" });
 	}
 	if (modelStop) rows.push({ value: HUB.approveStop, label: modelStopLabel(modelStop), description: "승인 밖 모델로 워커가 멈췄습니다" });
-	if (env.laneView) rows.push({ value: HUB.laneView, label: MENU.laneView, description: env.laneView.enabled() ? "켜짐" : "꺼짐" });
+	if (env.view) rows.push({ value: HUB.view, label: MENU.view, description: viewModeLabel(env.view.mode()) });
 	rows.push({ value: HUB.auto, label: MENU.auto, description: autoRowText(view) });
 	rows.push({
 		value: HUB.settings,
@@ -1637,7 +1661,7 @@ export async function hubFlow(env: FlowEnv, ui: UiPort): Promise<boolean> {
 			ui.notify(told.user);
 			if (modelStop.live) noteRunNotice(modelStop.runId, told.director);
 		}
-	} else if (choice === HUB.laneView) env.laneView?.toggle();
+	} else if (choice === HUB.view) await viewFlow(env, ui);
 	else if (choice === HUB.auto) await autoDelegationFlow(env, ui);
 	else if (choice === HUB.settings) return settingsFlow(env, ui, state as OkState, rollbacks);
 	return false;

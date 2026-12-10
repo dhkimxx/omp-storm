@@ -39,6 +39,7 @@ import { appendFileSync, existsSync, readdirSync, readFileSync, rmSync, writeFil
 import { dirname, join } from "node:path";
 import { lastTeamPath } from "../../src/approval/last-team.ts";
 import { readAutoDelegationChoice } from "../../src/approval/auto.ts";
+import { writeViewMode } from "../../src/view/mode.ts";
 import { APPROVE } from "../../src/proposals/present.ts";
 import { ROLES, STORM_VERSION } from "../../src/roles.ts";
 import { parseModelEntry } from "../../src/selector.ts";
@@ -687,6 +688,8 @@ async function main(): Promise<void> {
 	const outside = { id: OUTSIDE, cost: price(2, 8), context: 110_000, efforts: ["low", "high"] } as const;
 	writeFileSync(join(env.agentDir, "models.yml"), modelsYml(env.port, { ...TEAM_PROVIDERS, fake: [...TEAM_PROVIDERS.fake, outside] }));
 	writeFileSync(join(env.agentDir, "config.yml"), PROFILE_CONFIG);
+	// The lane view scenarios judge the animal stage, which the profile's view choice turns on (the default has none).
+	await writeViewMode(env.agentDir, "stage");
 	for (const [name, content] of Object.entries({ "note.txt": "e2e note\n", "note2.txt": "e2e second note\n", "note3.txt": "e2e third note\n" })) writeFileSync(join(env.project, name), content);
 	linkPlugin(env);
 
@@ -1569,8 +1572,15 @@ async function main(): Promise<void> {
 					const acceptedLag = Date.now() - acceptedAt;
 					await tui.seen(started, text => (laneSequence(text, api).includes("running") ? true : undefined), "the api lane to show running", 20_000);
 
-					// `/storm view` turns the picture into the single line, in the same place, and back.
-					await tui.submit("/storm view");
+					// `/storm view` turns the picture into the single line, in the same place, and back; its chooser also offers
+					// the graph without the stage.
+					const VIEW_TITLE = "실행 중 화면을 고르세요";
+					const STAGE_VIEW = "레인 뷰 + 동물";
+					const pickView = async (label: string): Promise<void> => {
+						const opened = await tui.submit("/storm view");
+						await pickMenu(tui, opened, VIEW_TITLE, row => row.startsWith(label) && (label === STAGE_VIEW || !row.startsWith(STAGE_VIEW)), label);
+					};
+					await pickView("한 줄 현황");
 					const single = await until(() => {
 						const screen = sample();
 						return screen !== undefined && !screen.lanes && RADAR_FIELD.test(screen.rows[0] ?? "") ? screen : undefined;
@@ -1580,11 +1590,21 @@ async function main(): Promise<void> {
 						single.rows.length === 2 && single.blankUnder === 0 && single.status === single.viewport.length - 2,
 						`${single.status} of ${single.viewport.length}, ${single.blankUnder} blank under: ${single.rows.join(" | ")}`,
 					);
-					await tui.submit("/storm view");
+					await pickView("레인 뷰");
+					const plainLanes = await until(() => {
+						const screen = sample();
+						return screen?.lanes === true && (screen.rows[1] ?? "").startsWith(TRUNK_LABEL) ? screen : undefined;
+					}, 20_000, "the lane view without the stage after picking 레인 뷰");
+					check(
+						"레인 뷰 draws the graph from the first column with no stage art beside it",
+						plainLanes.blankUnder === 0 && [origin, api, ui].every(lane => plainLanes.rows.some(row => row.startsWith(`${lane} `))),
+						plainLanes.rows.join("\n"),
+					);
+					await pickView(STAGE_VIEW);
 					const back = await until(() => {
 						const screen = sample();
-						return screen?.lanes === true ? screen : undefined;
-					}, 20_000, "the lane view back after the second /storm view");
+						return screen?.lanes === true && !(screen.rows[1] ?? "").startsWith(TRUNK_LABEL) ? screen : undefined;
+					}, 20_000, "the stage back after picking 레인 뷰 + 동물");
 					check("switching it on again restores the picture at its own size", back.status === first.status && back.blankUnder === 0 && [origin, api, ui].every(lane => back.rows.some(row => isLaneRow(row, lane))), `${back.status} vs ${first.status}`);
 
 					// The user's two inputs: the unstarted lane leaves the plan, the unmet one is retried.
