@@ -13,8 +13,6 @@ import { speedText, tierLabel, usd, visible } from "../view/render.ts";
 /** Which model of a role an edit writes: the first one, or the one tried after it. */
 export type TeamSlot = "primary" | "fallback";
 
-/** Row value of the native picker entry in a model list. */
-export const OMP_PICKER = "omp-picker";
 /** Row value of "the model's own default effort" in an effort list. */
 export const MODEL_DEFAULT_EFFORT = "model-default";
 
@@ -95,8 +93,21 @@ function roleCandidates(recs: readonly RoleRecommendation[], config: StormConfig
 }
 
 /**
- * The model list for one slot: Storm's candidates (★ on the recommendation, with tier, reference cost, speed and
- * score), then omp's own picker when the host has it. A model already in the other slot is left out.
+ * Storm's recommendation for one slot, which the full model picker stars: the role's chosen candidate for the primary,
+ * its recommended fallback for the fallback unless that is the primary already.
+ */
+export function recommendedFor(recs: readonly RoleRecommendation[], config: StormConfig, id: RoleId, slot: TeamSlot): string | undefined {
+	const rec = recs.find((r) => r.role.id === id);
+	if (slot === "primary") return rec?.candidates[rec.chosenIndex]?.selector;
+	const primary = config.roles[id]?.models[0];
+	const fallback = rec?.fallback?.selector;
+	return fallback !== undefined && (primary === undefined || parseModelEntry(primary).selector !== fallback) ? fallback : undefined;
+}
+
+/**
+ * The model list for one slot on a host that cannot draw the full model picker: Storm's candidates (★ on the
+ * recommendation, with tier, reference cost, speed and score) and the models the role has now. A model already in the
+ * other slot is left out.
  */
 export function modelRows(
 	recs: readonly RoleRecommendation[],
@@ -104,7 +115,6 @@ export function modelRows(
 	id: RoleId,
 	slot: TeamSlot,
 	catalog: readonly ModelInfo[],
-	nativePicker: boolean,
 ): UiChoiceRow[] {
 	const rec = recs.find((r) => r.role.id === id);
 	const chosen = rec?.candidates[rec.chosenIndex]?.selector;
@@ -126,7 +136,6 @@ export function modelRows(
 		const label = `${star}${name}${shared ? ` (${option.selector})` : ""}`;
 		rows.push({ value: option.selector, label: visible(label), description: visible(`${option.selector} · ${facts.join(" · ")}`) });
 	}
-	if (nativePicker) rows.push({ value: OMP_PICKER, label: "OMP에서 다른 모델 선택", description: "omp의 모델 목록에서 고릅니다" });
 	return rows;
 }
 

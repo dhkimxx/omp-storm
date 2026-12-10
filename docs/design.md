@@ -395,7 +395,7 @@ Storm 현황 화면의 `/storm reconcile` 안내는 통합을 지원하는 호�
 - **메뉴는 지금 할 일을 앞에 둔다.** 실행 중 `/storm` 메뉴는 `전체 현황`과 `워커 찾기`를 위에 두고, `레인 뷰`는 `/storm view`와 같은 토글을 부른다.
   실행이 없을 때 `끝나지 않은 실행 이어 가기`는 이어 갈 후보가 실제로 있을 때만 나온다(골라도 거절만 돌아올 줄은 두지 않는다). 모델 점검·수정, 팀 다시 설정, 이전 승인으로
   되돌리기, 실행이 없을 때의 초기화는 `설정`에 모은다. 직접 입력한 `/storm setup`·`models`·`reset`·`adjust`·`reconcile`은 그대로 받고, 자동 완성은
-  `status`·`agents`·`auto`·`view`만 제안한다.
+  `status`·`stop`·`agents`·`auto`·`view`와 `setup`을 제안한다(`setup`은 승인 창만 열고 아무것도 바로 바꾸지 않는다).
 
 코드: [레인 뷰 렌더러](../src/view/lane/frame.ts), [타임라인](../src/view/lane/timeline.ts),
 [효과 설계표](../src/view/lane/effects/README.md), [위젯](../src/view/live.ts). 그림은

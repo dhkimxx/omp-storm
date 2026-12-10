@@ -150,9 +150,10 @@ export interface UiPort {
 	 * Selects an available tool-capable chat model and its supported effort for one Storm role slot, without changing
 	 * the omp session or its settings. `current` is this slot's canonical selector and known effort (not the session's
 	 * model state): the picker opens on it and shows its effort. Resolves undefined on cancel; a pick without `effort`
-	 * means the model default (a bare selector). TUI only; Esc cancels.
+	 * means the model default (a bare selector). `recommended` is Storm's choice for the slot: starred in the list, and
+	 * highlighted first when the slot has no model yet. TUI only; Esc cancels.
 	 */
-	pickModel?(title: string, current?: { selector: string; effort?: Effort }): Promise<StormModelPick | undefined>;
+	pickModel?(title: string, current?: { selector: string; effort?: Effort }, options?: { recommended?: string }): Promise<StormModelPick | undefined>;
 }
 
 // ── Catalog ─────────────────────────────────────────────────────────────────────────────────

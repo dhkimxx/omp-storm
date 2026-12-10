@@ -716,21 +716,31 @@ async function main(): Promise<void> {
 					JSON.stringify(offered),
 				);
 				if (offered.includes(FULL_VIEW)) check("a clipped proposal withholds approval", !offered.includes(APPROVE));
-				// 모델 바꾸기 opens the role list; the role's menu lists Storm's models, and each model its own effort.
+				// 모델 바꾸기 opens the role list; the role's 모델 바꾸기 opens omp's whole model list at once (Storm's choice
+				// starred, no shortlist in between), and a model picked at Auto asks its effort next.
 				let mark = await answer(tui, typed, CHANGE_MODELS);
 				mark = await pickMenu(tui, mark, "바꿀 역할을 고르세요", row => row.startsWith("탐색"), "탐색");
 				mark = await pickMenu(tui, mark, "탐색", row => row.startsWith(CHANGE_MODELS), CHANGE_MODELS);
-				const models = await richMenuRows(tui, mark, "탐색 · 모델을 고르세요");
-				check("the first role lists Storm's recommendation first and omp's picker last", models[0]?.startsWith("★") === true && models.at(-1)?.startsWith("OMP에서") === true, JSON.stringify(models));
-				const edit = models[1];
-				if (edit === undefined) throw new Error(`the recommendation lists no second candidate: ${models.join(", ")}`);
-				const chosen = /[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/.exec(edit)?.[0];
-				if (chosen === undefined) throw new Error(`the model row names no selector: ${edit}`);
-				mark = await pickMenu(tui, mark, "탐색 · 모델을 고르세요", row => row === edit, edit);
-				const efforts = await richMenuRows(tui, mark, `${chosen} · effort를 고르세요`);
-				const alternative = efforts.find(row => effortLabel(row) !== undefined && effortLabel(row) !== effortLabel(efforts[0] ?? "")) ?? efforts[0];
-				if (alternative === undefined) throw new Error(`the chosen model offers no effort: ${JSON.stringify(efforts)}`);
-				mark = await pickMenu(tui, mark, `${chosen} · effort를 고르세요`, row => row === alternative, alternative);
+				await tui.shows("Storm 모델 선택", mark);
+				const starred = await tui.seen(mark, () => tui.screen().viewport.find(row => row.includes("★ 추천")), "Storm's recommendation starred in the picker", 15_000);
+				const recommended = /[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/.exec(starred)?.[0];
+				check(
+					"the role's model change opens the full list with Storm's choice starred and no shortlist",
+					recommended !== undefined && !tui.text(mark).includes("모델을 고르세요") && tui.screen().viewport.some(row => row.includes("fake2/")) && tui.screen().viewport.some(row => row.includes("fake/")),
+					tui.screen().viewport.join("\n"),
+				);
+				// Another catalog model than Storm's choice, found by typing; the outside model stays for the next step.
+				const chosen = ["fake/general-b", "fake2/general-e", "fake/premium-c", "fake/cheap-a"].find(selector => selector !== recommended)!;
+				await tui.press(chosen, text => text.includes(chosen) && pickerLevel(text) === "auto", `the picker to find ${chosen} at its default`);
+				mark = tui.send(KEY.enter);
+				const next = await tui.seen(mark, text => (text.includes(`${chosen} · effort를 고르세요`) ? "effort" : text.includes("바꿀 역할을 고르세요") ? "roles" : undefined), "the effort list or the role list after the pick", 15_000);
+				let alternative: string | undefined;
+				if (next === "effort") {
+					const efforts = await richMenuRows(tui, mark, `${chosen} · effort를 고르세요`);
+					alternative = efforts.find(row => effortLabel(row) !== undefined && effortLabel(row) !== effortLabel(efforts[0] ?? "")) ?? efforts[0];
+					if (alternative === undefined) throw new Error(`the chosen model offers no effort: ${JSON.stringify(efforts)}`);
+					mark = await pickMenu(tui, mark, `${chosen} · effort를 고르세요`, row => row === alternative, alternative);
+				}
 				mark = await pickMenu(tui, mark, "바꿀 역할을 고르세요", row => row.startsWith(DONE), DONE);
 				await tui.selector(mark);
 				check("editing the recommendation in setup still requires approval", !existsSync(files.configFile));
@@ -742,8 +752,8 @@ async function main(): Promise<void> {
 				check(
 					"the approved team keeps the chosen model and its effort",
 					parseModelEntry(files.config().roles.explorer?.models[0] ?? "").selector === chosen &&
-						parseModelEntry(files.config().roles.explorer?.models[0] ?? "").effort === effortLabel(alternative),
-					`${files.config().roles.explorer?.models[0]} expected=${chosen}:${effortLabel(alternative)}`,
+						parseModelEntry(files.config().roles.explorer?.models[0] ?? "").effort === (alternative === undefined ? undefined : effortLabel(alternative)),
+					`${files.config().roles.explorer?.models[0]} expected=${chosen}:${alternative === undefined ? "-" : effortLabel(alternative)}`,
 				);
 				if (files.storeDir() === undefined) throw new Error("the approval store is missing");
 				const deadline = Date.now() + 15_000;
@@ -776,7 +786,7 @@ async function main(): Promise<void> {
 	);
 
 	await suite.step(
-		"setup: role pages with the native model picker and effort",
+		"setup: role pages open the full model picker with its effort",
 		async () => {
 			if (ownedSession === undefined) throw new Error("the TUI fixture session was not created");
 			const files = new StormFiles(env, ownedSession.id);
@@ -786,9 +796,10 @@ async function main(): Promise<void> {
 			await session(async (tui, files) => {
 				let mark = await answer(tui, await tui.submit("/storm setup"), CHANGE_MODELS);
 				mark = await pickMenu(tui, mark, "바꿀 역할을 고르세요", row => row.startsWith("탐색"), "탐색");
+				// The role menu's 모델 바꾸기 opens omp's full model list at once: no shortlist in between.
 				mark = await pickMenu(tui, mark, "탐색", row => row.startsWith(CHANGE_MODELS), CHANGE_MODELS);
-				mark = await pickMenu(tui, mark, "탐색 · 모델을 고르세요", row => row.startsWith("OMP에서"), "OMP에서 다른 모델 선택");
 				await tui.shows("Storm 모델 선택", mark);
+				check("the full picker opens without a shortlist", !tui.text(mark).includes("모델을 고르세요"), tui.text(mark).slice(-400));
 				await tui.press(OUTSIDE, text => text.includes(OUTSIDE) && pickerLevel(text) === "auto", "the native picker to find the outside model at its default");
 				await stepEffort(tui, "off");
 				await tui.press(KEY.enter, text => text.includes("Off는 Storm effort가 아닙니다"), "Off to be refused without leaving the native picker");
@@ -884,7 +895,7 @@ async function main(): Promise<void> {
 				roleRows.some(row => row.startsWith("탐색") && row.includes(OUTSIDE) && row.includes("low")),
 				JSON.stringify(roleRows),
 			);
-			// One role's model list, then its effort list: no interview and no slot list.
+			// One role's model picker, opened on the model it runs on at its effort: no interview, no slot list, no shortlist.
 			const pickRole = async (from: number): Promise<number> => {
 				const role = await pickMenu(tui, from, "바꿀 역할을 고르세요", row => row.startsWith("탐색"), "탐색");
 				const menu = await richMenuRows(tui, role, "탐색");
@@ -895,21 +906,22 @@ async function main(): Promise<void> {
 				);
 				return pickMenu(tui, role, "탐색", row => row.startsWith(CHANGE_MODELS), CHANGE_MODELS);
 			};
-			const openEfforts = async (from: number): Promise<{ mark: number; rows: string[] }> => {
-				const mark = await pickMenu(tui, from, "탐색 · 모델을 고르세요", row => row.includes(OUTSIDE), "the model the role runs on");
-				return { mark, rows: await richMenuRows(tui, mark, `fake/${OUTSIDE} · effort를 고르세요`) };
+			const openPicker = async (from: number): Promise<number> => {
+				await tui.seen(from, text => (text.includes("Storm 모델 선택") && text.includes(OUTSIDE) && pickerLevel(text) === "low" ? true : undefined), "the picker on the role's model at its effort", 15_000);
+				return from;
 			};
-			const first = await openEfforts(await pickRole(roles));
-			check(
-				"the effort list opens on the model's own levels with the current effort first",
-				effortLabel(first.rows[0] ?? "") === "low" && first.rows.some(row => effortLabel(row) === "high") && first.rows.at(-1)?.startsWith("모델 기본값") === true,
-				JSON.stringify(first.rows),
-			);
+			const first = await openPicker(await pickRole(roles));
+			check("the picker opens on the role's model, marked current, at the effort it runs with", tui.text(first).includes("(현재)") && !tui.text(first).includes("모델을 고르세요"), tui.text(first).slice(-400));
+			await tui.press(KEY.right, text => pickerLevel(text) === "high", "the picker to step to high");
 			const escaped = tui.send("\x1b");
 			await richMenuRows(tui, escaped, "바꿀 역할을 고르세요");
 			check("Escape returns to role selection without writing the pending effort", files.configBytes() === bytes && files.approvals().length === approvals);
-			const second = await openEfforts(await pickRole(escaped));
-			const edited = await pickMenu(tui, second.mark, `fake/${OUTSIDE} · effort를 고르세요`, row => effortLabel(row) === "high", "high effort");
+			await openPicker(await pickRole(escaped));
+			await stepEffort(tui, "high");
+			// The picker carries the model and its effort together: no effort list follows.
+			const edited = tui.send(KEY.enter);
+			await richMenuRows(tui, edited, "바꿀 역할을 고르세요");
+			check("a pick with its effort asks nothing more", !tui.text(edited).includes("effort를 고르세요"), tui.text(edited).slice(-400));
 			const reviewMark = await pickMenu(tui, edited, "바꿀 역할을 고르세요", row => row.startsWith(DONE), DONE);
 			await tui.selector(reviewMark);
 			const diff = tui.text(reviewMark);
