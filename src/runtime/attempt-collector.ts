@@ -458,7 +458,8 @@ function rawContentText(value: unknown): string | undefined {
 
 /*
  * Native result framing. OMP 19 renders a settled task job's result as the `task-summary.md` envelope
- * (`<task-result id agent status duration>` … `<output>`/`<preview>` … `</task-result>`) followed by the
+ * (`<task-result id agent status duration>` … `<output>`/`<preview>` … `</task-result>`; since 19.3 also `model` and,
+ * after a model fallback, `fallback` before `duration`) followed by the
  * `task-follow-up.md` hint line, and an `async-result` notice wraps one or more such results in `async-result.md`
  * (`<system-notice>`, a per-job `── Job <id> (<label>) ──` header when batched, optional `Agent:` / `Structured
  * output:` suffixes). The child's own output inside `<output>` is escaped only for harness tags, so it can contain any
@@ -477,7 +478,11 @@ const FOLLOW_UP_HINTS = [
 ] as const;
 /** OMP's `escapeHarnessTags`: applied to every label/result rendered into the notice. */
 const HARNESS_TAG_START = /<(?=\s*\/?\s*(?:irc|tangent-notice|system-[a-z][a-z-]*)(?![\w-]))/gi;
-const TASK_RESULT_OPEN = /^<task-result id="([^"\n]*)" agent="[^"\n]*" status="[^"\n]*" duration="[^"\n]*">\n/;
+/**
+ * The host's open tag: `id` first, then its other attributes. Which ones follow is the host's to grow (19.3 added
+ * `model` and `fallback`), so any well-formed `name="value"` is accepted; only the `id` identifies the job.
+ */
+const TASK_RESULT_OPEN = /^<task-result id="([^"\n]*)"(?: [a-z][a-z-]*="[^"\n]*")*>\n/;
 const TASK_RESULT_CLOSE = "</task-result>";
 /** `formatResultOutputFallback` for a child that produced nothing. */
 const NO_OUTPUT = /^\(no output\)(?: after \d+ req)?$/;

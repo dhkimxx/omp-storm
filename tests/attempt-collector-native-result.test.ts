@@ -89,6 +89,14 @@ const REVIEW_NOTICE =
 	`<system-notice>\nBackground job Rev0 has completed.\nResume your work using the result below.\n${wrapped("Rev0", "storm-reviewer", REVIEW_OUTPUT, "87ms")}\n\n` +
 	"Structured output: schema valid\n- full payload at agent://Rev0, fields via agent://Rev0/<field>[/<index>/…]\n</system-notice>";
 
+/**
+ * OMP 19.3+ `task-summary.md`: `model` (and `fallback` after a model fallback) sit before `duration`, and `<output>`
+ * follows the open tag directly. Shape captured from a pinned 19.4.10 session; the text is a stand-in.
+ */
+const wrapped19 = (id: string, agent: string, output: string, extra = ""): string =>
+	`<task-result id="${id}" agent="${agent}" status="completed" model="openai-codex/gpt-6.2-sol:high"${extra} duration="3m1s">\n<output>\n${output}\n</output>\n</task-result>\n\n` +
+	`${id} is now idle — message it via \`write agent://${id}\` to follow up; transcript at history://${id}`;
+
 /** `async-result.md` batch rendering for task jobs (header label = job label). */
 const batchNotice = (rows: readonly { id: string; result: string }[]): string =>
 	`<system-notice>\n${rows.length} background jobs have completed. Resume your work using the results below.\n\n` +
@@ -147,6 +155,15 @@ describe("nativeJobOutput on captured OMP 19 result strings", () => {
 		expect(nativeJobOutput(W0_RESULT, "W0")?.preview).toBe(false);
 	});
 
+	test("the OMP 19.3+ open tag with model and fallback attributes yields the child's output", () => {
+		expect(textOf(wrapped19("W0", "storm-implementer", "The total is 42 (report.json:2)"), "W0")).toBe("The total is 42 (report.json:2)");
+		expect(textOf(wrapped19("W0", "storm-implementer", "The total is 42 (report.json:2)", ' fallback="true"'), "W0")).toBe("The total is 42 (report.json:2)");
+		expect(textOf(wrapped19("W0", "storm-implementer", "answer"), "W1")).toBeUndefined();
+		// Attributes stay well-formed: an unquoted value or a stray token is not an envelope.
+		expect(textOf('<task-result id="W0" model=x duration="1s">\n<output>\nanswer\n</output>\n</task-result>', "W0")).toBeUndefined();
+		expect(textOf('<task-result id="W0" status="completed" junk>\n<output>\nanswer\n</output>\n</task-result>', "W0")).toBeUndefined();
+	});
+
 	test("malformed, truncated, foreign or empty envelopes fail closed", () => {
 		// The async follow-up formatter cuts results over 12k chars mid-envelope.
 		expect(textOf(`${W0_RESULT.slice(0, 120)}\n\n[Output truncated. Showing first 5,000 characters.]`, "W0")).toBeUndefined();
@@ -178,6 +195,24 @@ describe("async-result notices settle each correlated job with its own output", 
 		expect(bySpawn(settlements, "T5C0").citations).toEqual([{ path: "e2e-answers.txt", line: 1 }]);
 		expect(bySpawn(settlements, "T5A10").reportText).toBe("OK");
 		expect(bySpawn(settlements, "T5A10").citations).toEqual([]);
+		collector.stop();
+	});
+
+	test("an OMP 19.3+ single-job notice (model attribute) settles with the child's whole answer, not an empty one", async () => {
+		const { collector, settlements } = setup();
+		await admit(collector, "L3");
+		const answer = "knowledge/index.md:24 lists the measured models.\n\n| model | tok/s |\n|---|---|\n| a | 1.0 |";
+		await collector.observeMessage({
+			runId: "run-1",
+			parentId: "Main",
+			observedAt: 1_100,
+			message: {
+				customType: "async-result",
+				content: `<system-notice>\nBackground job L3 has completed.\nResume your work using the result below.\n${wrapped19("L3", "storm-implementer", answer)}\n</system-notice>`,
+				details: { jobs: [asyncJob("L3")] },
+			},
+		});
+		expect(bySpawn(settlements, "L3").reportText).toBe(flat(answer));
 		collector.stop();
 	});
 
@@ -329,6 +364,20 @@ describe("native wait rows settle each correlated job with its own output", () =
 		expect(bySpawn(settlements, "W0").reportText).toBe("The tracked_delta is -7 (e2e-answers.txt:1)");
 		expect(bySpawn(settlements, "W0").citations).toEqual([{ path: "e2e-answers.txt", line: 1 }]);
 		expect(bySpawn(settlements, "W1").reportText).toBe("OK");
+		collector.stop();
+	});
+
+	test("an OMP 19.3+ wait row (model and fallback attributes) settles with the child's answer", async () => {
+		const { collector, settlements } = setup();
+		await admit(collector, "W0");
+		await collector.observeWaitResult({
+			runId: "run-1",
+			parentId: "Main",
+			observedAt: 1_200,
+			details: { op: "wait", jobs: [waitRow("W0", { resultText: wrapped19("W0", "storm-implementer", "The tracked_delta is -7 (e2e-answers.txt:1)", ' fallback="true"') })] },
+		});
+		expect(bySpawn(settlements, "W0").reportText).toBe("The tracked_delta is -7 (e2e-answers.txt:1)");
+		expect(bySpawn(settlements, "W0").citations).toEqual([{ path: "e2e-answers.txt", line: 1 }]);
 		collector.stop();
 	});
 
