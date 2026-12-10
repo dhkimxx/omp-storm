@@ -67,7 +67,7 @@ import { readQuotaMarks } from "./runtime/state-files.ts";
 import { trialViews } from "./runtime/views.ts";
 import { assertSessionStoreSafe, sessionStateDir, sessionStoreDir } from "./session-scope.ts";
 import { advancedSettingsForm, type FormRetry, readAdvancedSettings, recommendationNotes } from "./setup/form.ts";
-import { effortRows, entryFor, fallbackWarnings, modelRows, OMP_PICKER, roleActionRows, roleRows, suggestedEffort, type TeamSlot, withModel, withoutFallback, withoutRole, withRole } from "./setup/team-draft.ts";
+import { effortRows, entryFor, fallbackWarnings, modelRows, recommendedFor, roleActionRows, roleRows, suggestedEffort, type TeamSlot, withModel, withoutFallback, withoutRole, withRole } from "./setup/team-draft.ts";
 import { applySlotPick, entryForPick, modelSlotRows, slotCurrent } from "./setup/model-draft.ts";
 import { entryEffort, type ModelEntry, parseModelEntry } from "./selector.ts";
 import { isApproved, loadProjectState, type ProjectEnv, type ProjectState } from "./state.ts";
@@ -467,22 +467,36 @@ interface EditorTools {
 }
 
 /**
- * One model for a role slot, then that model's effort at once: Storm's candidates (★ the recommendation) and, where
- * the host has it, omp's own picker. Only efforts the model supports are offered. Undefined when the user backed out.
+ * One model for a role slot, then that model's effort at once. Where the host draws it, omp's full model list opens
+ * straight away, searchable, with Storm's recommendation starred; it picks the model and its effort together. A host
+ * without it gets Storm's candidates (★ the recommendation) as a list. Only efforts the model supports are offered.
+ * Undefined when the user backed out.
  */
 async function chooseModel(env: FlowEnv, ui: UiPort, draft: StormConfig, id: RoleId, slot: TeamSlot, tools: EditorTools): Promise<ModelEntry | undefined> {
 	const title = `${roleTitle(id)} · ${slot === "primary" ? "모델" : "폴백"}`;
-	const rows = modelRows(tools.recs, draft, id, slot, tools.catalog, ui.pickModel !== undefined);
+	if (ui.pickModel !== undefined) {
+		const recommended = recommendedFor(tools.recs, draft, id, slot);
+		const current = slotCurrent(draft.roles[id], slot === "primary" ? 0 : 1);
+		const pick = await ui.pickModel(title, current, recommended === undefined ? {} : { recommended });
+		if (stopIfStale(env, ui) || !pick) return undefined;
+		const made = entryForPick(pick, title);
+		if ("error" in made) {
+			ui.notify(made.error, "warning");
+			return undefined;
+		}
+		// The sheet picks the model and its effort together; only a pick left on Auto asks for the effort next.
+		if (pick.effort !== undefined) return made.entry;
+		return chooseEffort(env, ui, draft, id, pick.model.selector, pick.model.efforts, tools);
+	}
+	const rows = modelRows(tools.recs, draft, id, slot, tools.catalog);
 	if (!rows.length) {
 		ui.notify(`${roleTitle(id)}: 고를 수 있는 모델이 없습니다. omp에서 Provider에 로그인했는지 확인하세요.`, "warning");
 		return undefined;
 	}
 	const value = await selectChoiceRow(ui, `${title}${josa(title, "을/를")} 고르세요`, rows);
 	if (stopIfStale(env, ui) || value === undefined) return undefined;
-	let selector = value;
 	const listed = tools.catalog.find((model) => model.selector === value);
-	let efforts: readonly Effort[] = listed?.efforts ?? [];
-	if (value !== OMP_PICKER && listed === undefined) {
+	if (listed === undefined) {
 		// A model of the team that the catalog does not list now: its levels are unknown, so it keeps the entry it has.
 		const role = draft.roles[id];
 		const kept = role?.models.find((entry) => parseModelEntry(entry).selector === value);
@@ -491,19 +505,19 @@ async function chooseModel(env: FlowEnv, ui: UiPort, draft: StormConfig, id: Rol
 			return effort ? { selector: value, effort } : { selector: value };
 		}
 	}
-	if (value === OMP_PICKER) {
-		const pick = await ui.pickModel?.(title, slotCurrent(draft.roles[id], slot === "primary" ? 0 : 1));
-		if (stopIfStale(env, ui) || !pick) return undefined;
-		const made = entryForPick(pick, title);
-		if ("error" in made) {
-			ui.notify(made.error, "warning");
-			return undefined;
-		}
-		// omp's sheet picks the model and its effort together; only a pick left on Auto asks for the effort next.
-		if (pick.effort !== undefined) return made.entry;
-		selector = pick.model.selector;
-		efforts = pick.model.efforts;
-	}
+	return chooseEffort(env, ui, draft, id, value, listed?.efforts ?? [], tools);
+}
+
+/** The effort for a model just picked: the levels it supports, the suggested one first, then its default. */
+async function chooseEffort(
+	env: FlowEnv,
+	ui: UiPort,
+	draft: StormConfig,
+	id: RoleId,
+	selector: string,
+	efforts: readonly Effort[],
+	tools: EditorTools,
+): Promise<ModelEntry | undefined> {
 	if (!efforts.length) return { selector };
 	const suggested = suggestedEffort(tools.recs, draft, id, selector, efforts);
 	const effort = await selectChoiceRow(ui, `${visible(selector)} · effort를 고르세요`, effortRows(efforts, suggested));

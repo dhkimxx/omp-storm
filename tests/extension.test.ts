@@ -4383,12 +4383,14 @@ describe("native ask decisions", () => {
 	});
 });
 
-test("/storm offers only the everyday shortcuts, status first; the retired adopt command is gone", () => {
+test("/storm offers the everyday shortcuts and setup, status first; the retired adopt command is gone", () => {
 	const omp = fakeOmp(project);
-	expect((omp.completions("") ?? []).map(entry => entry.value)).toEqual(["status", "stop", "agents", "auto", "view"]);
-	expect(omp.completions("s")?.map(entry => entry.value)).toEqual(["status", "stop"]);
-	// The exact commands the hub leads to are not suggested, not even by their own full word.
-	for (const prefix of ["models", "setup", "reset", "adjust", "reconcile", "adopt"]) expect(omp.completions(prefix)).toBeNull();
+	expect((omp.completions("") ?? []).map(entry => entry.value)).toEqual(["status", "stop", "agents", "auto", "view", "setup"]);
+	expect(omp.completions("s")?.map(entry => entry.value)).toEqual(["status", "stop", "setup"]);
+	expect(omp.completions("se")?.map(entry => entry.value)).toEqual(["setup"]);
+	expect(omp.completions("se")?.[0]?.description).toMatch(/[가-힣]/);
+	// The other exact commands the hub leads to are not suggested, not even by their own full word.
+	for (const prefix of ["models", "reset", "adjust", "reconcile", "adopt"]) expect(omp.completions(prefix)).toBeNull();
 });
 
 test("models, setup, reset, adjust and reconcile typed in full stay exact commands: no classifier turn, no run", async () => {

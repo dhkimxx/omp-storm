@@ -52,7 +52,7 @@ interface Opened {
 async function open(
 	models: ReadonlyArray<Record<string, unknown>>,
 	current?: { selector: string; effort?: Effort },
-	view: { columns?: number; rows?: number; registryError?: unknown } = {},
+	view: { columns?: number; rows?: number; registryError?: unknown; recommended?: string } = {},
 ): Promise<Opened> {
 	let factory: Parameters<ExtensionContext["ui"]["custom"]>[0] | undefined;
 	let options: unknown;
@@ -69,7 +69,7 @@ async function open(
 			},
 		},
 	} as unknown as ExtensionContext;
-	void pickStormModel(ctx, "탐색 · 주 모델", current);
+	void pickStormModel(ctx, "탐색 · 주 모델", current, view.recommended === undefined ? {} : { recommended: view.recommended });
 	if (factory === undefined) throw new Error("the picker did not open a view");
 	const mounted = await mountOverlay<StormModelPick | undefined>(factory as never, {
 		columns: view.columns ?? 100,
@@ -111,6 +111,24 @@ describe("model picker", () => {
 		expect(await cancelled.view.result).toBeUndefined();
 		expect(cancelled.view.closed()).toBe(true);
 		cancelled.view.dispose();
+	});
+
+	test("Storm's recommendation is starred; it takes the opening highlight only when the slot has no model of its own", async () => {
+		const fresh = await open([INSIDE, OUTSIDE, OTHER], undefined, { recommended: "example/outside" });
+		expect(props(fresh).order).toEqual(["example/inside", "example/outside", "other/elsewhere"]);
+		expect(props(fresh).selected).toBe("example/outside");
+		const starred = fresh.view.text().split("\n").filter(line => line.includes("★ 추천"));
+		expect(starred).toHaveLength(1);
+		expect(starred[0]).toContain("example/outside");
+		// Typing still moves the highlight to the best match.
+		fresh.view.type("else");
+		expect(props(fresh).selected).toBe("other/elsewhere");
+		fresh.view.dispose();
+
+		const held = await open([INSIDE, OUTSIDE, OTHER], { selector: "other/elsewhere" }, { recommended: "example/outside" });
+		expect(props(held).selected).toBe("other/elsewhere");
+		expect(held.view.text()).toContain("★ 추천");
+		held.view.dispose();
 	});
 
 	test("duplicate selectors are offered once", async () => {

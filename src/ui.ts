@@ -97,7 +97,7 @@ export function createUiPort(pi: ExtensionAPI, ctx: ExtensionContext): UiPort {
 		// Always transcript-only. A closeout's styling is persisted only when it matches the text it styles; the plain
 		// content stays the whole record for RPC, ACP and any renderer that cannot use the details.
 		record: (title, markdown, style) => transcript(title, markdown, closeoutDetails(markdown, style)),
-		...(drawsComponents ? { pickModel: (title: string, current?: { selector: string; effort?: Effort }) => pickStormModel(ctx, title, current) } : {}),
+		...(drawsComponents ? { pickModel: (title: string, current?: { selector: string; effort?: Effort }, options?: { recommended?: string }) => pickStormModel(ctx, title, current, options) } : {}),
 		...(formDialog
 			? {
 					form: async (html: string) => {

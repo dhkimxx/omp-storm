@@ -37,6 +37,8 @@ export const EMPTY_CATALOG_TEXT = "사용 가능한 모델이 없습니다";
 export const NO_MATCH_TEXT = "일치하는 모델이 없습니다";
 const HINT_TEXT = "↑/↓ 이동 · ⏎ 선택 · ⇥ 공급자 · ←/→ effort · ⎋ 취소";
 const HINT_SEARCH = "입력으로 검색";
+/** The mark on Storm's recommendation for the slot. */
+const RECOMMENDED_TEXT = "★ 추천";
 const ALL_LABEL = "전체";
 /** Why a model without an effort ladder has a frozen level. */
 const FROZEN_TEXT = "no thinking";
@@ -245,15 +247,21 @@ function typedText(key: KeyEvent): string | undefined {
 	return key.text;
 }
 
+/** What the picker marks beyond the slot's own model: Storm's recommendation for the slot, starred in the list. */
+export interface PickOptions {
+	readonly recommended?: string;
+}
+
 export async function pickStormModel(
 	ctx: ExtensionContext,
 	title: string,
 	current?: { selector: string; effort?: Effort },
+	options: PickOptions = {},
 ): Promise<StormModelPick | undefined> {
 	const entries = availableEntries(ctx.modelRegistry);
 	const catalogError = registryError(ctx.modelRegistry);
 	// An empty catalog still opens: the sheet says there is nothing to choose, and Esc closes it.
-	return ctx.ui.custom<StormModelPick | undefined>((ui, _theme, _keys, done) => build(ui, entries, catalogError, title, current, done), {
+	return ctx.ui.custom<StormModelPick | undefined>((ui, _theme, _keys, done) => build(ui, entries, catalogError, title, current, options, done), {
 		overlay: true,
 	});
 }
@@ -266,6 +274,7 @@ function build(
 	catalogError: string | undefined,
 	title: string,
 	current: { selector: string; effort?: Effort } | undefined,
+	options: PickOptions,
 	done: (pick: StormModelPick | undefined) => void,
 ) {
 	const byId = new Map(entries.map(entry => [entry.info.selector, entry] as const));
@@ -289,13 +298,16 @@ function build(
 	const listedIds = (): string[] => matches().map(match => match.entry.info.selector);
 	const isListed = (id: string | null): id is string => id !== null && matches().some(match => match.entry.info.selector === id);
 
-	/** Where the highlight goes after the list changed: stay when possible, else the current model, else the best match. */
+	/**
+	 * Where the highlight goes after the list changed: stay when possible; with no query, the slot's model, else Storm's
+	 * recommendation; else the best match.
+	 */
 	const retarget = (reset: boolean): void => {
 		const ids = matches().map(match => match.entry.info.selector);
 		const before = selected.peek();
 		if (!reset && before !== null && ids.includes(before)) return;
-		const target = query.peek().trim() === "" && current !== undefined && ids.includes(current.selector) ? current.selector : ids[0];
-		selected.set(target ?? null);
+		const opening = query.peek().trim() === "" ? [current?.selector, options.recommended].find(id => id !== undefined && ids.includes(id)) : undefined;
+		selected.set(opening ?? ids[0] ?? null);
 	};
 	retarget(true);
 
@@ -584,6 +596,7 @@ function build(
 			}
 			if (from < info.selector.length) text.push(span(info.selector.slice(from)));
 			if (info.selector === current?.selector) text.push(span(" (현재)", "muted"));
+			if (info.selector === options.recommended) text.push(span(` ${RECOMMENDED_TEXT}`, "accent"));
 			const facts = [info.name !== info.id ? info.name : undefined, info.contextWindow !== null ? compactTokens(info.contextWindow) : undefined, info.pricingKnown ? `${dollars(info.cost.input)}/${dollars(info.cost.output)}` : undefined].filter(
 				(part): part is string => part !== undefined,
 			);

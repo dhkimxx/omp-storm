@@ -6,7 +6,7 @@ import {
 	fallbackWarnings,
 	MODEL_DEFAULT_EFFORT,
 	modelRows,
-	OMP_PICKER,
+	recommendedFor,
 	roleActionRows,
 	roleChoiceText,
 	roleRows,
@@ -49,20 +49,28 @@ describe("model and effort lists", () => {
 	const recommended = [rec("implementer", [cand("pa/best", { effort: "high" }), cand("pb/next")], cand("pc/far"))];
 	const catalog = [model("pa/best"), model("pb/next", { efforts: ["low", "high"] }), model("pc/far")];
 
-	test("Storm's candidates come first with ★ on the recommendation, then the model in use; the other slot's model is left out", () => {
+	test("without the full picker: Storm's candidates first with ★ on the recommendation, then the model in use; the other slot's model is left out", () => {
 		const team: StormConfig = { ...TEAM, roles: { ...TEAM.roles, implementer: { agent: "storm-implementer", models: ["pb/next:low", "z/old"] } } };
-		const primary = modelRows(recommended, team, "implementer", "primary", catalog, true);
-		expect(values(primary)).toEqual(["pa/best", "pb/next", "pc/far", OMP_PICKER]);
+		const primary = modelRows(recommended, team, "implementer", "primary", catalog);
+		expect(values(primary)).toEqual(["pa/best", "pb/next", "pc/far"]);
 		expect(primary[0]!.label).toBe("★ BEST");
 		expect(primary[0]!.description).toContain("pa/best · ");
-		const fallback = modelRows(recommended, team, "implementer", "fallback", catalog, false);
+		const fallback = modelRows(recommended, team, "implementer", "fallback", catalog);
 		expect(values(fallback)).toEqual(["pa/best", "pc/far", "z/old"]);
 		expect(fallback.at(-1)!.description).toContain("지금 팀의 모델");
 	});
 
 	test("two routes of one model are told apart by their selector", () => {
 		const twins = [rec("implementer", [cand("pa/same", { label: "Same" }), cand("pb/same", { label: "Same" })])];
-		expect(labels(modelRows(twins, TEAM, "implementer", "primary", [], false))).toEqual(["★ Same (pa/same)", "Same (pb/same)", "a/i"]);
+		expect(labels(modelRows(twins, TEAM, "implementer", "primary", []))).toEqual(["★ Same (pa/same)", "Same (pb/same)", "a/i"]);
+	});
+
+	test("the full picker stars Storm's choice for the slot: the chosen candidate, or the fallback unless it is the primary", () => {
+		expect(recommendedFor(recommended, TEAM, "implementer", "primary")).toBe("pa/best");
+		expect(recommendedFor(recommended, TEAM, "implementer", "fallback")).toBe("pc/far");
+		const onFar: StormConfig = { ...TEAM, roles: { ...TEAM.roles, implementer: { agent: "storm-implementer", models: ["pc/far:high"] } } };
+		expect(recommendedFor(recommended, onFar, "implementer", "fallback")).toBeUndefined();
+		expect(recommendedFor(recommended, TEAM, "explorer", "primary")).toBeUndefined();
 	});
 
 	test("the effort list is the model's own levels, the suggested one first and the model default last", () => {

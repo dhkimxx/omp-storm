@@ -394,33 +394,50 @@ describe("team editor", () => {
 		expect(saved.status === "ok" && saved.config.roles.reviewer?.models[0]).toStartWith("pa/alpha-big");
 	});
 
-	test("a native pick with an effort asks nothing more; one left on Auto asks the effort next", async () => {
+	test("where the host draws it, the full model picker opens at once, starring Storm's choice; a pick with an effort asks nothing more", async () => {
 		await approve(TEAM);
-		const decided = scriptedUi([SETTINGS, EDIT_MODELS, "구현", ROLE_MODEL, labelWith("OMP"), DONE, APPROVE]);
-		decided.ui.pickModel = async () => ({ model: model("c/j", { efforts: ["low", "high"] }), effort: "high" });
+		const decided = scriptedUi([SETTINGS, EDIT_MODELS, "구현", ROLE_MODEL, DONE, APPROVE]);
+		const calls: Array<{ title: string; current?: { selector: string; effort?: string }; options?: { recommended?: string } }> = [];
+		decided.ui.pickModel = async (title, current, options) => {
+			calls.push({ title, ...(current ? { current } : {}), ...(options ? { options } : {}) });
+			return { model: model("c/j", { efforts: ["low", "high"] }), effort: "high" };
+		};
 		await hubFlow(env, decided.ui);
-		expect(decided.selects[4]?.options.at(-1)).toBe("OMP에서 다른 모델 선택");
-		// Model list, then straight back to the role list.
-		expect(decided.selects[5]?.options).toEqual([...ROLE_LIST, DONE]);
+		// No shortlist in between: the role menu opens the picker on the slot's model, then back to the role list.
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.title).toBe("구현 · 모델");
+		expect(calls[0]?.current).toEqual({ selector: "a/i" });
+		expect(calls[0]?.options?.recommended).toBeString();
+		expect(decided.selects.some(select => select.title.includes("모델을 고르세요"))).toBe(false);
+		expect(decided.selects[4]?.options).toEqual([...ROLE_LIST, DONE]);
 		let saved = (await load()).config;
 		expect(saved.status === "ok" && saved.config.roles.implementer?.models).toEqual(["c/j:high"]);
 
-		const auto = scriptedUi([SETTINGS, EDIT_MODELS, "구현", ROLE_MODEL, labelWith("OMP"), "low", DONE, APPROVE]);
+		const auto = scriptedUi([SETTINGS, EDIT_MODELS, "구현", ROLE_MODEL, "low", DONE, APPROVE]);
 		auto.ui.pickModel = async () => ({ model: model("c/k", { efforts: ["low", "high"] }) });
 		await hubFlow(env, auto.ui);
-		expect(auto.selects[5]?.options).toEqual(expect.arrayContaining(["low", "high", "모델 기본값"]));
+		// A pick left on Auto asks the effort next.
+		expect(auto.selects[4]?.options).toEqual(expect.arrayContaining(["low", "high", "모델 기본값"]));
+		saved = (await load()).config;
+		expect(saved.status === "ok" && saved.config.roles.implementer?.models).toEqual(["c/k:low"]);
+
+		// Esc in the picker changes nothing and goes back to the role list.
+		const cancelled = scriptedUi([SETTINGS, EDIT_MODELS, "구현", ROLE_MODEL, DONE]);
+		cancelled.ui.pickModel = async () => undefined;
+		await hubFlow(env, cancelled.ui);
+		expect(cancelled.selects[4]?.options).toEqual([...ROLE_LIST, DONE]);
 		saved = (await load()).config;
 		expect(saved.status === "ok" && saved.config.roles.implementer?.models).toEqual(["c/k:low"]);
 	});
 
 	test("a native pick that repeats the primary as the fallback, or does not fit, is explained and changes nothing", async () => {
 		await approve(TEAM);
-		const same = scriptedUi([SETTINGS, EDIT_MODELS, "탐색", "폴백 바꾸기", labelWith("OMP"), DONE]);
+		const same = scriptedUi([SETTINGS, EDIT_MODELS, "탐색", "폴백 바꾸기", DONE]);
 		same.ui.pickModel = async () => ({ model: model("a/x"), effort: "low" });
 		await hubFlow(env, same.ui);
 		expect(same.notices.some(n => n.level === "warning" && n.text.includes("주 모델과 다른"))).toBe(true);
 
-		const unfit = scriptedUi([SETTINGS, EDIT_MODELS, "구현", ROLE_MODEL, labelWith("OMP"), DONE]);
+		const unfit = scriptedUi([SETTINGS, EDIT_MODELS, "구현", ROLE_MODEL, DONE]);
 		unfit.ui.pickModel = async () => ({ model: model("c/j", { supportsTools: false }), effort: "low" });
 		await hubFlow(env, unfit.ui);
 		expect(unfit.notices.some(n => n.level === "warning" && n.text.includes("도구 호출"))).toBe(true);
@@ -706,7 +723,7 @@ describe("automatic delegation", () => {
 		// No candidate clears the roles' context floor, so there is no recommended team: the editor fills the required role.
 		const small = { ...row("pz", "tiny", 0.1, 30), contextWindow: 64_000 };
 		const tiny = { ...env, registry: { getAll: () => [small], getAvailable: () => [small] } };
-		const g = scriptedUi([CHANGE_MODELS, "구현", "모델 고르기", labelWith("OMP"), DONE, APPROVE]);
+		const g = scriptedUi([CHANGE_MODELS, "구현", "모델 고르기", DONE, APPROVE]);
 		g.ui.pickModel = async () => ({ model: model("pz/tiny", { contextWindow: 64_000 }), effort: "low" });
 		await setupFlow(tiny, g.ui);
 		expect(g.selects[0]?.options).toEqual([CHANGE_MODELS, CANCEL]);

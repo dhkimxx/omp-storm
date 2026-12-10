@@ -311,9 +311,10 @@ const PLUGIN_AGENTS_DIR = fileURLToPath(new URL("../agents/", import.meta.url));
 /**
  * The everyday words offered as completions after `/storm ` (only after the space, so `/storm` + Enter still opens
  * the hub): read-only `status` first in case Enter takes the top candidate, then this session's own report and
- * switches. The list only suggests and never parses: `models`, `setup`, `reset`, `adjust` and `reconcile` stay exact
- * commands in the handler, typed in full or reached from the hub, so an old word never becomes a request. Approval
- * and rollback have none: `/storm` opens the approval screen by itself, and rollback is a menu item.
+ * switches, then `setup`, the team setup that only opens its approval card. The list only suggests and never parses:
+ * `models`, `reset`, `adjust` and `reconcile` stay exact commands in the handler, typed in full or reached from the
+ * hub, so an old word never becomes a request. Approval and rollback have none: `/storm` opens the approval screen by
+ * itself, and rollback is a menu item.
  */
 const SHORTCUTS = [
 	{ value: "status", label: "status", description: "현황만 보기(메뉴 없음)" },
@@ -321,6 +322,7 @@ const SHORTCUTS = [
 	{ value: "agents", label: "agents", description: "워커 목록(레인, 허브에서 보이는 이름)" },
 	{ value: "auto", label: "auto", description: "자동 위임 켜기/끄기(이 세션)" },
 	{ value: "view", label: "view", description: "레인 뷰 켜기/끄기(이 세션)" },
+	{ value: "setup", label: "setup", description: "팀 다시 설정(추천 팀 · 모델 바꾸기 · 승인)" },
 ] as const;
 /** How long the hub waits on the journal for its recovery guide; a slower or failed read is no guide, never an error. */
 const RECOVERY_GUIDE_READ_MS = 2_000;
