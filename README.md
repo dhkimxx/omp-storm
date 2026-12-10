@@ -94,6 +94,6 @@ OMP 터미널의 실행 중 입력창에서 바로 요청할 수 있습니다.
 | `/storm view` | 이 세션의 실행 중 레인 뷰 켜기·끄기(메뉴의 `레인 뷰`와 같음) |
 | `/storm <요청>` | 자동 위임과 관계없이 명시적으로 요청 보내기 |
 
-`/storm ` 뒤의 자동 완성은 `status`·`agents`·`auto`·`view`만 제안합니다. `setup`·`models`·`reset`은 `설정`에 모였고, 직접 입력해도 그대로 동작합니다.
+`/storm ` 뒤의 자동 완성은 `status`·`stop`·`agents`·`auto`·`view`·`setup`을 제안합니다. `models`·`reset`은 `설정`에 모였고, 직접 입력해도 그대로 동작합니다.
 
 [자세한 사용법·문제 해결](docs/usage.md) · [설계·개발](docs/design.md) · [변경 기록](CHANGELOG.md)
