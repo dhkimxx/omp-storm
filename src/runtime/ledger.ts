@@ -31,6 +31,8 @@ export interface LedgerRun {
 	evalCostBySource: Record<string, number>;
 	/** Sessions in which an eval cell used `completion()` or `judge()` and the cost was not yet read back. */
 	evalUnread: Set<string>;
+	/** `web_search` calls of this run's agents by the provider and model omp reported (`provider/model`, or `unknown`). */
+	webSearches?: Record<string, number>;
 	warned: boolean;
 	exceeded: boolean;
 	/** A cancelling run keeps its ledger until owned work stops, but must not admit new spawns. */
@@ -404,6 +406,40 @@ export function recordEvalCost(runId: string, sessionKey: string, totalUsd: numb
 	return recordCost(runId, EVAL_COST_SELECTOR, totalUsd - before);
 }
 
+/** The most distinct provider/model labels one run keeps; later ones count under `other`. */
+export const WEB_SEARCH_LABELS_MAX = 16;
+
+/**
+ * Counts one `web_search` call of the run under the provider and model omp reported for it. The model is the user's omp
+ * `web` role, not a team model: the count discloses where the searches went, and approves or refuses nothing.
+ */
+export function noteWebSearch(runId: string, label: string): void {
+	const run = runs.get(runId);
+	if (run === undefined) return;
+	const counts = (run.webSearches ??= {});
+	const key = Object.hasOwn(counts, label) || Object.keys(counts).length < WEB_SEARCH_LABELS_MAX ? label : "other";
+	counts[key] = (counts[key] ?? 0) + 1;
+}
+
+/** One label part as Storm shows it: the characters of a provider or model id only, within a bound. */
+function labelPart(value: string): string {
+	return value.replace(/[^A-Za-z0-9._:/@+-]/gu, "").slice(0, 80);
+}
+
+/**
+ * The provider and model a `web_search` result names (`details.response`, omp 19.2.1 `web/search/index.ts`), as
+ * `provider/model`, or `unknown` when the result names no provider: a changed host shape is counted, never guessed.
+ */
+export function webSearchLabel(details: unknown): string {
+	const response = typeof details === "object" && details !== null ? (details as { response?: unknown }).response : undefined;
+	if (typeof response !== "object" || response === null) return "unknown";
+	const { provider, model } = response as { provider?: unknown; model?: unknown };
+	const head = typeof provider === "string" ? labelPart(provider) : "";
+	if (head === "" || head === "none") return "unknown";
+	const tail = typeof model === "string" ? labelPart(model) : "";
+	return tail === "" ? head : `${head}/${tail}`;
+}
+
 /** What the run's total leaves out or took from outside the plan; undefined when there is nothing to say. */
 export function spendNote(run: LedgerRun | undefined): RunSpendNote | undefined {
 	if (run === undefined) return undefined;
@@ -413,6 +449,7 @@ export function spendNote(run: LedgerRun | undefined): RunSpendNote | undefined 
 		note.evalUnread = run.evalUnread.size;
 	}
 	if (run.evalCostUsd > 0) note.evalUsd = run.evalCostUsd;
+	if (run.webSearches !== undefined && Object.keys(run.webSearches).length > 0) note.webSearches = { ...run.webSearches };
 	if (run.treeCostUsd > 0) note.treeUsd = run.treeCostUsd;
 	if (run.paid !== undefined) {
 		if (run.paid.pending > 0) {

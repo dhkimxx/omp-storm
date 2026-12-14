@@ -396,9 +396,12 @@ function lastCapture(text: string, pattern: RegExp): string | undefined {
  * `results: [{ "id": "…", "receipt": "…", "citation": "…", …` and the round instruction's `results: [{"id": "…", …`.
  */
 const SCOPE_TEMPLATE = /"id":\s*"([A-Za-z0-9._:-]{1,64})",\s*"receipt":\s*"([0-9a-f]{32})",\s*"citation":\s*"([^"\n]{1,300})"/gu;
-/** The packet `answerReviewPacket` writes (src/runtime/answer-review.ts), up to its closing template. */
+/**
+ * The packet `answerReviewPacket` writes (src/runtime/answer-review.ts), up to its closing template. The fence's boundary
+ * is random per packet, so the closing marker is matched by a back-reference to the opening one.
+ */
 const PACKET =
-	/Answer review for result `([^`\n]{1,64})` \(receipt ([0-9a-f]{32})\)\.\n[^\n]*\nCited source: ([^\n]{1,300})\. Read it yourself[^\n]*\nAnswer as submitted:\n<<<\n([\s\S]*?)\n>>>\nIn your final yield add results: \[[^\n]*\]\./gu;
+	/Answer review for result `([^`\n]{1,64})` \(receipt ([0-9a-f]{32})\)\.\n[^\n]*\nCited source: ([^\n]{1,300})\. Read it yourself[^\n]*\nAnswer as submitted:\n[^\n]*\n<<<(answer-[0-9a-f]{12,32})\n([\s\S]*?)\n\4>>>\nIn your final yield add results: \[[^\n]*\]\./gu;
 
 /** Every scoped template in `text`, oldest first. */
 function scopesIn(text: string): ReviewScope[] {
@@ -411,7 +414,7 @@ function packetsIn(text: string): Array<ReviewPacket & { block: string }> {
 		id: match[1] ?? "",
 		receipt: match[2] ?? "",
 		citation: match[3] ?? "",
-		answer: match[4] ?? "",
+		answer: match[5] ?? "",
 		block: match[0],
 	}));
 }

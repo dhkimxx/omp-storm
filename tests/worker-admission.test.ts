@@ -274,6 +274,16 @@ describe("worker admission records", () => {
 		expect(await resolve({ childCwd: moved })).toMatchObject({ kind: "denied" });
 	});
 
+	test("an isolated read lane's record keeps its read rule through the claim", async () => {
+		await admit({ policy: { kind: "private", reason: "격리 체크아웃의 읽기 레인", read: true } });
+		const read = await readWorkerAdmission({ agentDir, artifactRoot: artifacts, parentId, childId });
+		if (read.kind !== "record") throw new Error("no record");
+		expect(read.record.policy).toEqual({ kind: "private", paths: [], reason: "격리 체크아웃의 읽기 레인", read: true });
+		const privateDir = join(tmp, "read-checkout");
+		await mkdir(privateDir);
+		expect(await resolve({ childCwd: privateDir })).toMatchObject({ kind: "authorized", record: { policy: { kind: "private", read: true } } });
+	});
+
 	test("the child's settled turn closes the attempt it claimed, so the same session cannot write again until a follow-up reopens it", async () => {
 		await admit({ lane: "L1" });
 		expect(await resolve()).toMatchObject({ kind: "authorized" });

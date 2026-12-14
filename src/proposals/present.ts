@@ -7,6 +7,9 @@ import { STORM_MARK } from "../view/appearance.ts";
 import { renderConfigDiff, renderTeamSummary, shadowLines, visible } from "../view/render.ts";
 import type { InfoLine, InfoSpan, Proposal, ShadowInfo, StormConfig, UiPort } from "../types.ts";
 
+/** The head of the approval card's web search line, and of its part in a compact card's folded line. */
+export const WEB_SEARCH_HEAD = "웹 검색";
+
 export const APPROVE = "승인";
 export const CANCEL = "취소";
 
@@ -30,6 +33,11 @@ export interface ApprovalView {
 	notesInfo?: readonly InfoLine[];
 	/** The start check for this config (`preflightApprovalText`): after the warnings, before the team. */
 	preflight?: string;
+	/**
+	 * Where `web_search` goes (`preflightWebSearch`), which the approval does not cover: its own line after the start
+	 * check, or on a compact first card a part of the folded settings line, so that card keeps its 40 rows.
+	 */
+	webSearch?: string;
 	/**
 	 * A new team (no `current`) as its summary: every model and effort, each setting that differs from the default and
 	 * one line with every default value, without the notes. Nothing the hash covers is left out of it.
@@ -93,19 +101,26 @@ export function renderApproval(
 		push("");
 	}
 	// The start check reads after what "승인" covers (disclosures, definitions, warnings) and before the team itself.
-	if (view.preflight) {
-		push(view.preflight);
+	const compact = view.compact === true && current === undefined;
+	const webLine = view.webSearch === undefined || compact ? undefined : `- ${WEB_SEARCH_HEAD}: ${visible(view.webSearch)}`;
+	if (view.preflight || webLine !== undefined) {
+		if (view.preflight) push(view.preflight);
+		if (webLine !== undefined) {
+			annotate([{ text: webLine, tone: "muted" }]);
+			push(webLine);
+		}
 		push("");
 	}
 	// The mark is the heading of what is being approved, so it follows every disclosure and warning above and adds
 	// no row of its own: a small terminal cuts from the end, never from these disclosures.
-	const compact = view.compact === true && current === undefined;
 	const title = summary ? `${STORM_MARK} · ${summary}` : STORM_MARK;
 	annotate([{ text: title, tone: "accent" }]);
 	push(`### ${title}`);
 	push("");
 	const diffInfo: InfoLine[] = [];
-	const diff = compact ? renderTeamSummary(next, info ? diffInfo : undefined) : renderConfigDiff(current, next, info ? diffInfo : undefined);
+	const diff = compact
+		? renderTeamSummary(next, info ? diffInfo : undefined, view.webSearch === undefined ? [] : [`${WEB_SEARCH_HEAD} ${visible(view.webSearch)}`])
+		: renderConfigDiff(current, next, info ? diffInfo : undefined);
 	// The brand heading already names the team; the short card spends no row on a second heading.
 	if (!compact) {
 		annotate([{ text: current ? "변경" : "팀 설정", tone: "accent" }]);

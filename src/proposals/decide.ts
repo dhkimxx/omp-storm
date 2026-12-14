@@ -75,6 +75,8 @@ export async function decideProposal(
 		warnings?: readonly string[];
 		context?: string;
 		preflight?: string;
+		/** Where `web_search` goes (`preflightWebSearch`): outside the approval, shown beside it. */
+		webSearch?: string;
 		notes?: string;
 		notesInfo?: readonly InfoLine[];
 		extraOptions?: readonly string[];
@@ -103,6 +105,7 @@ export async function decideProposal(
 		warnings: [...checked.warnings, ...(opts.warnings ?? [])],
 		...(opts.context ? { context: opts.context } : {}),
 		...(opts.preflight ? { preflight: opts.preflight } : {}),
+		...(opts.webSearch ? { webSearch: opts.webSearch } : {}),
 		...(opts.notes ? { notes: opts.notes } : {}),
 		...(opts.notesInfo ? { notesInfo: opts.notesInfo } : {}),
 		...(opts.extraOptions ? { extraOptions: opts.extraOptions } : {}),

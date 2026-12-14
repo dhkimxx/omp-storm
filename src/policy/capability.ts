@@ -29,6 +29,8 @@ export const READ_ONLY_TOOLS: Readonly<Record<string, true>> = {
 	history: true,
 	proc: true,
 	out: true,
+	// Storm's own git query (`src/tool/git-tool.ts`): typed fields, a fixed argv without a shell, no index or tree write.
+	storm_git: true,
 };
 
 /**
@@ -123,7 +125,12 @@ export type LanePolicy =
 	 * `shell` reserves nothing.
 	 */
 	| { kind: "read"; reason: string; shell?: true }
-	| { kind: "private"; reason: string }
+	/**
+	 * `read` marks a read-intent lane placed in its own checkout: it runs beside other lanes like any private worker, but
+	 * at the tool boundary it keeps the read lane's rule (read tools and `bash` only; no path write, no `eval`). Absent,
+	 * the worker may write inside its checkout.
+	 */
+	| { kind: "private"; reason: string; read?: true }
 	| { kind: "paths"; paths: string[]; reason: string }
 	| { kind: "unknown"; reason: string }
 	| { kind: "blocked"; reason: string };
@@ -221,7 +228,11 @@ export function authorityCovers(authority: WriteAuthority, policy: LanePolicy): 
  */
 export function lanePolicy(input: LanePolicyInput): LanePolicy {
 	const { lane, tools } = input;
-	if (input.isolated) return { kind: "private", reason: "격리 체크아웃의 사적 산출물" };
+	if (input.isolated) {
+		// A read-intent lane keeps its intent in its own checkout: isolation decides where it runs, not what it may do.
+		if (lane !== undefined && readOnlyIntent(lane)) return isolatedReadPolicy(lane, tools);
+		return { kind: "private", reason: "격리 체크아웃의 사적 산출물" };
+	}
 	if (lane === undefined) return { kind: "unknown", reason: "계획에 없는 작업이라 쓰기 범위를 알 수 없습니다" };
 	if (readOnlyIntent(lane)) {
 		const capability = toolCapability(tools);
@@ -243,6 +254,34 @@ export function lanePolicy(input: LanePolicyInput): LanePolicy {
 	if (capability.exec) return { kind: "unknown", reason: WHY_EXEC_WRITER };
 	if ((lane.files?.length ?? 0) === 0) return { kind: "unknown", reason: WHY_UNDECLARED_WRITER };
 	return { kind: "paths", paths: [...new Set(lane.files ?? [])].sort(), reason: "경로 지정 도구만 있는 수동 공유 쓰기" };
+}
+
+/**
+ * Tools an isolated read lane's definition may list beyond the read-only ones: the shell, which the lane may use in its
+ * own checkout, and the path-write tools and `eval`, which the worker's tool boundary refuses there. Any other tool
+ * (`lsp`, MCP, an extension's) has effects no boundary rule can bound, so such a definition is refused for the lane.
+ */
+function isolatedReadExtra(name: string): boolean {
+	return READ_SHELL_TOOLS[name] === true || PATH_WRITE_TOOLS[name] === true || name === "eval";
+}
+
+/** The policy of a read-intent lane in its own checkout: private placement, read lane rule at the tool boundary. */
+function isolatedReadPolicy(lane: PlanLane, tools: readonly string[] | undefined): LanePolicy {
+	const other = tools === undefined ? undefined : tools.map(raw => raw.trim()).filter(name => name !== "" && READ_ONLY_TOOLS[name] !== true && !isolatedReadExtra(name));
+	if (other === undefined || other.length > 0) {
+		return {
+			kind: "blocked",
+			reason: `'${lane.name}' 레인은 격리 체크아웃의 읽기 레인인데 이 에이전트에 읽기·셸 밖의 도구가 있어 경계에서 막을 수 없습니다(${other === undefined ? "도구 목록 없음=호스트 기본 전체" : other.join(", ")}). ${CAPABILITY_CHECK_READ}`,
+		};
+	}
+	return { kind: "private", reason: "격리 체크아웃의 읽기 레인", read: true };
+}
+
+/** Whether a policy lets its worker use `tool`: the read rule of a read lane or an isolated read lane, or any tool otherwise. */
+export function readLaneAllows(policy: LanePolicy, tool: string): boolean {
+	if (policy.kind === "private" && policy.read === true) return readOnlyTool(tool) || READ_SHELL_TOOLS[tool] === true;
+	if (policy.kind === "read") return readOnlyTool(tool) || (policy.shell === true && READ_SHELL_TOOLS[tool] === true);
+	return true;
 }
 
 /** The effective tool list: a project/user shadow wins over the plugin definition, as omp discovery does. */

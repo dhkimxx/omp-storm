@@ -1210,6 +1210,8 @@ export interface RunSpendNote {
 	paidUnresolved?: number;
 	/** The native paid-attempt proof faulted; the total is a floor and no further provider send is admitted. */
 	paidFaulted?: true;
+	/** `web_search` calls by the provider/model omp reported (`unknown` when it reported none): the user's omp `web` role, not a team model. */
+	webSearches?: Record<string, number>;
 }
 
 /** Facts that cannot be faithfully rebuilt from today's session settings. */

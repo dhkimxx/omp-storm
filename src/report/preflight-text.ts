@@ -24,3 +24,11 @@ export function preflightApprovalText(report: PreflightReport): string {
 	if (report.blocked > 0) lines.push(`- ${PREFLIGHT_HANDS_OFF}`);
 	return lines.join("\n");
 }
+
+/**
+ * Where `web_search` goes, for the approval card: the approval does not cover it, but the user should see it before
+ * approving (docs/pre-plan-exploration.md §3.3). The card places it; undefined when the host did not read it.
+ */
+export function preflightWebSearch(report: PreflightReport): string | undefined {
+	return report.items.find(item => item.key === "web-search")?.detail;
+}

@@ -34,6 +34,8 @@ import {
 	liveToolCallTimeoutMs,
 	observeDirectorIsolation,
 	readExplicitSettings,
+	scopedSettings,
+	webSearchRoute,
 } from "./discovery/settings.ts";
 import { approvedIntegrationDefinition, bindGuardedIsolation, guardedDispatch, supportsGuardedIsolation } from "./discovery/integration-host.ts";
 import {
@@ -71,6 +73,7 @@ import {
 	effectiveAgentTools,
 	lanePolicy,
 	pathWriteTool,
+	readLaneAllows,
 	readOnlyTool,
 	reviewLane,
 	shellReader,
@@ -79,6 +82,7 @@ import {
 	type LanePolicy,
 } from "./policy/capability.ts";
 import { directorRead, noteChildRead } from "./policy/reads.ts";
+import { createGitTool } from "./tool/git-tool.ts";
 import {
 	activeAgents,
 	blockedSpawn,
@@ -141,7 +145,7 @@ import { lastRunEndAt, noteRunNotice, noteRunRan, noteRunSpawn, noteRunStopped, 
 import { RefusedCalls, refusedTaskInput, refusedTaskResult } from "./runtime/task-refusal.ts";
 import { batchWriteNeed, broadcastBlock, CALL_INTERRUPTED, isolationApplies, isolationOff, noteLaneAgentEnd, noteLaneAgentStart, onLaneReservationEnd, replanConflict, spawnKeyMismatchReason, type LaneReadinessView, type ReservationEnd, type RunLanes, type TaskIsolationHost } from "./runtime/lanes.ts";
 import { hostJobRows } from "./runtime/host-jobs.ts";
-import { bindLedgerChild, anyLedgerRun, getLedgerRun, ledgerRunForChild, ledgerRunForLineage, ledgerRunForTree, paidNativeAccounting, recordCost, type LedgerRun } from "./runtime/ledger.ts";
+import { bindLedgerChild, anyLedgerRun, getLedgerRun, ledgerRunForChild, ledgerRunForLineage, ledgerRunForTree, noteWebSearch, paidNativeAccounting, recordCost, webSearchLabel, type LedgerRun } from "./runtime/ledger.ts";
 import { mayMakeSideCalls, settleSideSpend } from "./runtime/side-spend.ts";
 import {
 	admitUserTurn,
@@ -1409,6 +1413,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		workerThreads: liveTaskWorkerThreads,
 		credentials: selectors => probeCredentialsDetailed(selectors, credentialLookup(ctx)),
 		integration: integrationCapable,
+		webSearch: () => webSearchRoute(scopedSettings()),
 	});
 
 	/** Profile dir for the persisted worker admission bridge; a host failure is a closed failure, not a fallback. */
@@ -1457,7 +1462,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				// An old record has no `shell`: it reads as a plain reader, which refuses the shell (fails safe).
 				return { kind: "read", reason: record.policy.reason, ...(record.policy.shell === true ? { shell: true as const } : {}) };
 			case "private":
-				return { kind: "private", reason: record.policy.reason };
+				// An old record has no `read`: it was admitted as a private writer and keeps that meaning.
+				return { kind: "private", reason: record.policy.reason, ...(record.policy.read === true ? { read: true as const } : {}) };
 			case "unknown":
 				return { kind: "unknown", reason: record.policy.reason };
 			case "blocked":
@@ -4312,6 +4318,14 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				// A read lane approved with a shell (a review lane or any other) may also run commands (`bash`) and nothing else
 				// beyond reading: no path write, no eval. Its lane is ordered like a shared writer where it is placed, so no other
 				// writer runs with it.
+				// An isolated read lane runs in its own checkout but keeps the same rule: read tools and the shell only (G1 for its
+				// intent: its result is an answer, never a change).
+				if (policy.kind === "private" && policy.read === true && !readLaneAllows(policy, event.toolName)) {
+					return {
+						block: true,
+						reason: `[storm:lane-capability] ${whoTopic} 읽기와 셸 실행만 승인되어 '${event.toolName}' 도구를 쓸 수 없습니다. 파일은 고치지 말고, 읽기·검색·검증 명령만 쓰세요.`,
+					};
+				}
 				if (policy.kind === "read" && !readOnlyTool(event.toolName) && !(shellReader(policy) && event.toolName === "bash")) {
 					return {
 						block: true,
@@ -5773,6 +5787,15 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	// inner handler, whose failure path drops it) and, for a message to a worker whose records Storm has cleaned and that
 	// omp failed to deliver, why it failed and where the result still is. omp adds `additionalContext` to any tool's result.
 	pi.on("tool_result", async (event, ctx) => {
+		// Where this run's searches went: the provider and model omp reports, counted for the status (not a team model).
+		if (event.toolName === "web_search" && !event.isError) {
+			try {
+				const searchRun = ctx.agent.kind === "main" ? runs.runId() : childLedger(ctx)?.runId;
+				if (searchRun !== undefined) noteWebSearch(searchRun, webSearchLabel(event.details));
+			} catch {
+				// A count is a disclosure; it never fails the call.
+			}
+		}
 		// The host's result of a director path edit: after a switch of conversation this is the one sign that the call ended (it
 		// comes with an aborted call's error too). Noted before anything awaits.
 		if (ctx.agent.kind === "main") {
@@ -6192,13 +6215,17 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	pi.on("session_branch", async (_event, ctx) => conversationChanged(ctx, true));
 
 	const tool = createStormTool(pi.zod, toolHost);
+	// Storm's read-only git query rides with the storm tool in the main session; a worker gets it from its tool list.
+	const gitTool = createGitTool(pi.zod);
+	const stormTools = [tool.name, gitTool.name];
 	const activateTool = async (): Promise<void> => {
 		const active = pi.getActiveTools();
-		if (!active.includes(tool.name)) await pi.setActiveTools([...active, tool.name]);
+		const missing = stormTools.filter(name => !active.includes(name));
+		if (missing.length > 0) await pi.setActiveTools([...active, ...missing]);
 	};
 	const deactivateTool = async (): Promise<void> => {
 		const active = pi.getActiveTools();
-		if (active.includes(tool.name)) await pi.setActiveTools(active.filter(name => name !== tool.name));
+		if (stormTools.some(name => active.includes(name))) await pi.setActiveTools(active.filter(name => !stormTools.includes(name)));
 	};
 	/**
 	 * The user-authorized way into a manual run, shared by /storm <request> and a closeout direction pick. It reads
@@ -6483,6 +6510,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 	});
 
 	pi.registerTool(tool);
+	pi.registerTool(gitTool);
 	registerReportRenderer(pi);
 
 	pi.registerCommand("storm", {

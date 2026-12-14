@@ -163,6 +163,19 @@ function unicodeEscape(code: number): string {
 	return `${unicodeEscape(0xd800 + (rest >> 10))}${unicodeEscape(0xdc00 + (rest & 0x3ff))}`;
 }
 
+/**
+ * Multi-line text with every character that can hide or fake structure written as its `\uXXXX` escape: the invisible and
+ * bidirectional ranges above and the C0 controls other than tab, line feed and carriage return. Lines stay lines, so a
+ * reader still sees the text's own layout; nothing else changes.
+ */
+export function escapeInvisible(text: string): string {
+	return Array.from(text, char => {
+		const code = char.codePointAt(0) ?? 0;
+		const control = code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d;
+		return control || INVISIBLE_RANGES.some(([from, to]) => code >= from && code <= to) ? unicodeEscape(code) : char;
+	}).join("");
+}
+
 /** One field as a JSON string literal that cannot carry a newline, a control character or a raw bracket header in any bracket or width form. */
 function quote(value: string): string {
 	return Array.from(JSON.stringify(value), char => {

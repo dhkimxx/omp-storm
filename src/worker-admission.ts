@@ -52,6 +52,11 @@ export interface WorkerAdmissionPolicy {
 	 * which then reads as a plain reader: the shell is refused, never granted by a missing field.
 	 */
 	shell?: true;
+	/**
+	 * A read-intent lane in its own checkout (`private`): read tools and the shell only. Absent in every record written
+	 * before it existed, which was admitted as a private writer.
+	 */
+	read?: true;
 }
 
 /** The exact authority one admitted worker may exercise on the target. */
@@ -698,6 +703,7 @@ function isPolicy(value: unknown): value is WorkerAdmissionPolicy {
 	if (typeof value.reason !== "string" || value.reason.length > 2_000) return false;
 	if (!Array.isArray(value.paths) || value.paths.length > MAX_PATHS) return false;
 	if (value.shell !== undefined && value.shell !== true) return false;
+	if (value.read !== undefined && (value.read !== true || value.kind !== "private")) return false;
 	return value.paths.every(item => typeof item === "string" && item.length <= MAX_PATH && normalizeScopePath(item) === item);
 }
 
@@ -820,7 +826,7 @@ function policyOf(policy: LanePolicy): WorkerAdmissionPolicy {
 			: [];
 	if (policy.kind === "paths" && paths.length === 0) throw new Error("경로 레인의 쓰기 범위가 비어 있습니다");
 	if (paths.length > MAX_PATHS || paths.some(item => item.length > MAX_PATH)) throw new Error("쓰기 범위가 너무 큽니다");
-	return { kind: policy.kind, paths, reason: policy.reason.slice(0, 2_000), ...(policy.kind === "read" && policy.shell === true ? { shell: true as const } : {}) };
+	return { kind: policy.kind, paths, reason: policy.reason.slice(0, 2_000), ...(policy.kind === "read" && policy.shell === true ? { shell: true as const } : {}), ...(policy.kind === "private" && policy.read === true ? { read: true as const } : {}) };
 }
 
 async function readRecordFile(file: string, maxBytes = MAX_ADMISSION_BYTES): Promise<{ kind: "missing" } | { kind: "invalid"; reason: string } | { kind: "value"; value: unknown }> {

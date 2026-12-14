@@ -6,7 +6,7 @@
  */
 import type { SessionModeState } from "@oh-my-pi/pi-coding-agent";
 import { shortHash } from "../config/canonical.ts";
-import type { IsolationPolicySnapshot } from "../discovery/settings.ts";
+import type { IsolationPolicySnapshot, WebSearchRoute } from "../discovery/settings.ts";
 import { isolationPolicyProblem } from "../discovery/settings.ts";
 import type { CredentialProbe } from "../policy/model-check.ts";
 import { teamSelectors } from "../policy/model-check.ts";
@@ -58,6 +58,8 @@ export interface PreflightInput {
 	explicit?: ExplicitSettings;
 	/** `process.platform` by default; picks the backend the command names. */
 	platform?: string;
+	/** Where omp sends `web_search`; absent = not read (no line). */
+	webSearch?: WebSearchRoute;
 }
 
 /** Concurrent subagent runs omp 19.2.1 keeps on the main thread before, with `task.workerThreads` above 0, it may place more on pool threads. */
@@ -72,6 +74,7 @@ export const PREFLIGHT_LABEL = {
 	mode: "omp 모드",
 	pool: "풀 스레드 (task.workerThreads)",
 	budget: "실행 예산",
+	webSearch: "웹 검색",
 } as const;
 
 export const PREFLIGHT_COMMAND = {
@@ -234,6 +237,22 @@ function budgetItem(config: StormConfig): PreflightItem {
 	return { key: "budget", status: "ok", label: PREFLIGHT_LABEL.budget, detail: `실행당 $${budget.perRunUsd}` };
 }
 
+/** The longest role value shown; a longer one is cut with an ellipsis. */
+const WEB_ROLE_SHOWN_CHARS = 80;
+
+/**
+ * Where `web_search` goes, as a notice: the user's omp `web` role picks the provider, outside the team's approval, and
+ * its cost counts toward the run's total. Never a block: Storm refuses no search (docs/design.md, G2).
+ */
+export function webSearchItem(route: WebSearchRoute): PreflightItem {
+	const base = { key: "web-search", status: "notice" as const, label: PREFLIGHT_LABEL.webSearch };
+	if (route.enabled === false) return { ...base, detail: "omp에서 꺼져 있습니다(web_search.enabled=false). 워커와 감독 모두 검색하지 않습니다." };
+	const role = route.role === undefined ? undefined : route.role.replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ");
+	const shown = role === undefined ? undefined : role.length > WEB_ROLE_SHOWN_CHARS ? `${role.slice(0, WEB_ROLE_SHOWN_CHARS - 1)}…` : role;
+	const where = !route.read ? "omp web 역할(읽지 못함)" : `omp web 역할(${shown ?? "기본 순서"})`;
+	return { ...base, detail: `${where} · 팀 승인 밖, 비용은 합계에 셈` };
+}
+
 /** The report for one set of inputs. Pure: it reads nothing and changes nothing. */
 export function preflightReport(input: PreflightInput): PreflightReport {
 	const items: PreflightItem[] = [];
@@ -248,6 +267,7 @@ export function preflightReport(input: PreflightInput): PreflightReport {
 	items.push(poolItem(input.maxConcurrency, input.workerThreads));
 	if (config !== undefined) {
 		items.push(budgetItem(config));
+		if (input.webSearch !== undefined) items.push(webSearchItem(input.webSearch));
 		if (input.explicit !== undefined) {
 			for (const advice of ompSettingsAdvice(config, input.explicit)) {
 				items.push({ key: advice.key, status: "notice", label: advice.key, detail: advice.message, ...(advice.command ? { command: advice.command } : {}) });
@@ -265,6 +285,8 @@ export interface PreflightHost {
 	workerThreads(): number | undefined;
 	credentials(selectors: readonly string[]): Promise<CredentialProbe>;
 	integration: boolean;
+	/** Where omp sends `web_search`; a host without it shows no line. */
+	webSearch?(): WebSearchRoute;
 }
 
 /** Reads the host now and returns the report for `state` (or for `proposed`, inside an approval dialog). */
@@ -281,6 +303,7 @@ export async function gatherPreflight(
 	const modes = host.modes();
 	const maxConcurrency = host.maxConcurrency();
 	const workerThreads = host.workerThreads();
+	const webSearch = host.webSearch?.();
 	return preflightReport({
 		state,
 		...(opts.proposed ? { proposed: opts.proposed } : {}),
@@ -291,5 +314,6 @@ export async function gatherPreflight(
 		...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
 		...(workerThreads !== undefined ? { workerThreads } : {}),
 		...(opts.explicit ? { explicit: opts.explicit } : {}),
+		...(webSearch !== undefined ? { webSearch } : {}),
 	});
 }
