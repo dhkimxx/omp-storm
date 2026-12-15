@@ -83,8 +83,8 @@ import {
 } from "./policy/capability.ts";
 import { directorRead, noteChildRead } from "./policy/reads.ts";
 import { createGitTool } from "./tool/git-tool.ts";
-import { captureSource, SEALED_TOOLS } from "./runtime/source-capture.ts";
-import { EXTERNAL_REVIEWER_REASON, EXTERNAL_REVIEWER_SHELL_REFUSAL } from "./runtime/answer-review.ts";
+import { captureSource, maySeal } from "./runtime/source-capture.ts";
+import { EXTERNAL_REVIEWER_REFUSAL, externalReviewerFrom, externalReviewerPolicy, externalReviewerRefuses } from "./runtime/answer-review.ts";
 import {
 	activeAgents,
 	blockedSpawn,
@@ -407,6 +407,12 @@ interface AgentAuthority {
 const agentAuthorities = new Map<string, AgentAuthority>();
 /** New reviewer items (`runId\0handle`) that carry answers standing on outside text: admitted without a shell. */
 const shelllessReviewers = new Set<string>();
+/** Why a reviewer item carrying outside-text answers did not start: the run that handed them out is no longer open. */
+const EXTERNAL_REVIEWER_ORPHANED =
+	"외부 출처 답을 실은 리뷰어 task인데 그 답을 넘긴 실행이 이미 닫혀, 셸 없는 읽기 자리로 시작할 수 없어 시작하지 않았습니다(기록 규칙).";
+/** Why a reviewer for outside-text answers could not start: its frozen policy cannot narrow to reading only. */
+const EXTERNAL_REVIEWER_UNAVAILABLE =
+	"외부 출처 답은 셸 없이 읽기만 하는 리뷰어가 판정해야 하는데, 이 리뷰어 정의는 읽기와 셸 밖의 도구를 가져 그렇게 시작할 수 없습니다(기록 규칙). 리뷰어 정의의 도구를 읽기·검색과 셸로 줄이거나, 그 답은 판정 없이 둡니다.";
 /** Workers already told their run has no room for another seal (`runId\0agentId`). */
 const sealFullTold = new Set<string>();
 /** Which spawn decision reserved a worker slot: a late refusal releases only the slot its own decision holds. */
@@ -2569,6 +2575,16 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		// The admitted run is fixed for this spawn: a later start in the same tree must not receive its record.
 		const captured = ctx.agent.kind === "main" ? getLedgerRun(runs.runId()) : childLedger(ctx);
 		const capturedRunId = captured?.runId;
+		// A reviewer item whose task carries outside-text answers must start without a shell in the run that handed them
+		// out. If that run is no longer the open one, nothing here would narrow it: it does not start.
+		if (ctx.agent.kind === "main" && event.spawnKey !== undefined) {
+			const handle = `\0${event.spawnKey}`;
+			const orphan = [...shelllessReviewers].find(key => key.endsWith(handle) && key !== `${capturedRunId ?? ""}${handle}`);
+			if (orphan !== undefined) {
+				shelllessReviewers.delete(orphan);
+				return { block: true, reason: `[storm:lane-capability] ${EXTERNAL_REVIEWER_ORPHANED}` };
+			}
+		}
 		// A refusal frees only what this decision's own placement and reservations made. The lanes and the placement
 		// identity are read now, before anything awaits: the current run or a newer call may own the same name later.
 		const lanesAtEntry = runs.runLanes();
@@ -2873,13 +2889,15 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 						if (admission.isolated !== undefined) record.isolated = admission.isolated;
 						admittedPolicy = admission.policy;
 						admittedHold = admission.hold;
-						// A reviewer item that carries answers standing on outside text runs without a shell (record rule).
+						// A reviewer item that carries answers standing on outside text only reads: no shell, no outbound read
+						// (record rule). Its frozen policy narrows to that, in the shared tree or in an isolated team's checkout.
 						const shellless = `${current.runId}\0${event.spawnKey ?? ""}`;
 						if (shelllessReviewers.delete(shellless)) {
-							if (admittedPolicy?.kind !== "read") {
-								return ledgerBlock(`외부 출처 답을 실은 리뷰어를 셸 없는 읽기 자리로 시작하지 못했습니다(기록 규칙). 격리 없이 리뷰어 task를 다시 보내세요.`, current, now);
+							const narrowed = externalReviewerFrom(admittedPolicy);
+							if (narrowed === undefined) {
+								return ledgerBlock(EXTERNAL_REVIEWER_UNAVAILABLE, current, now);
 							}
-							admittedPolicy = { kind: "read", reason: EXTERNAL_REVIEWER_REASON };
+							admittedPolicy = narrowed;
 						}
 						// A1-3: the host's isolation facts are read after the section, before the admission is stored.
 						privatePlacement = admission.authority?.kind === "private";
@@ -4335,14 +4353,14 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				// writer runs with it.
 				// An isolated read lane runs in its own checkout but keeps the same rule: read tools and the shell only (G1 for its
 				// intent: its result is an answer, never a change).
+				if (externalReviewerPolicy(policy) && externalReviewerRefuses(event.toolName, event.input)) {
+					return { block: true, reason: `[storm:lane-capability] ${whoTopic} ${EXTERNAL_REVIEWER_REFUSAL}` };
+				}
 				if (policy.kind === "private" && policy.read === true && !readLaneAllows(policy, event.toolName)) {
 					return {
 						block: true,
 						reason: `[storm:lane-capability] ${whoTopic} 읽기와 셸 실행만 승인되어 '${event.toolName}' 도구를 쓸 수 없습니다. 파일은 고치지 말고, 읽기·검색·검증 명령만 쓰세요.`,
 					};
-				}
-				if (policy.kind === "read" && policy.reason === EXTERNAL_REVIEWER_REASON && event.toolName === "bash") {
-					return { block: true, reason: `[storm:lane-capability] ${whoTopic} ${EXTERNAL_REVIEWER_SHELL_REFUSAL}` };
 				}
 				if (policy.kind === "read" && !readOnlyTool(event.toolName) && !(shellReader(policy) && event.toolName === "bash")) {
 					return {
@@ -4918,6 +4936,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 				// A reused agent must keep the enforced capability of the lane it is entering now; an authority frozen
 				// for an earlier run is never reused as this run's lane policy.
 				if (authority === undefined || authority.runId !== runId) {
+					// A reviewer once admitted for outside-text answers has read that text: it never gets a shell back.
+					const wasExternal = externalReviewerPolicy(authority?.policy);
 					const state = await stateCache.get(runEnv(run));
 					const currentConfig = state.config.status === "ok" ? state.config.config : config;
 					const computed = await authorityFor({
@@ -4930,6 +4950,11 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 					});
 					if (!computed.ok) return { block: true, reason: `[storm:lane-capability] ${computed.reason}` };
 					authority = { ...computed.authority, runId: run.runId };
+					if (wasExternal) {
+						const narrowed = externalReviewerFrom(authority.policy);
+						if (narrowed === undefined) return { block: true, reason: `[storm:lane-capability] ${EXTERNAL_REVIEWER_UNAVAILABLE}` };
+						authority = { ...authority, policy: narrowed };
+					}
 					agentAuthorities.set(workerKey, authority);
 				}
 			} else if (unplanned && authority === undefined) {
@@ -5113,7 +5138,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			const attachCall = typeof event.toolCallId === "string" ? event.toolCallId : "";
 			// Answers that stand on outside text go only to a reviewer admitted without a shell, never on this follow-up otherwise.
 			const policy = agentAuthorities.get(authorityKey(artifactsOf(ctx), followAgent.id))?.policy;
-			const packets = runs.takeReviewAttachment(attachCall, policy?.kind === "read" && policy.shell !== true ? "none" : "has");
+			const packets = runs.takeReviewAttachment(attachCall, externalReviewerPolicy(policy) ? "none" : "has");
 			if (packets !== undefined) content = `${content.trimEnd()}\n\n${packets.text}`;
 		}
 		// A1-5: the lane's name is the director's key, not the host's handle. A follow-up addressed to the lane is sent
@@ -5745,7 +5770,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			// The review gate reads what the team changed; a file-changing call that failed changed nothing.
 			if (!event.isError && directorFileChange(event.toolName, event.input) !== undefined) noteAgentChange(ctx.agent.id, now, ledger.sessionDir);
 			// What a planned worker saw from outside the tree is sealed for its answer to cite (pre-plan exploration §4).
-			if (SEALED_TOOLS.has(event.toolName)) return sealWorkerSource(event, ctx, ledger);
+			if (maySeal(event)) return sealWorkerSource(event, ctx, ledger);
 			return undefined;
 		}
 		const runId = runs.runId();

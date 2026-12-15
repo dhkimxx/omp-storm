@@ -17,7 +17,7 @@
  */
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { EXTERNAL_REVIEWER_SHELL_REFUSAL } from "../../src/runtime/answer-review.ts";
+import { EXTERNAL_REVIEWER_REFUSAL } from "../../src/runtime/answer-review.ts";
 import { EXTERNAL_REVIEW_ROUTE } from "../../src/runtime/rounds.ts";
 import { contractPlan, requiredResult } from "./contract-fixture.ts";
 import { cancelAll, LlmCursor, prepare, startFakeLlm, type Step, Suite } from "./harness.ts";
@@ -119,7 +119,7 @@ async function main(): Promise<void> {
 			const packet = kids.map(entry => entry.lastUser).find(text => text.includes("Cited source: source://")) ?? "";
 			check("the reviewer's packet names the sealed web page and the snapshot rule, not the page's text", packet.includes("a web page snapshot") && packet.includes("Judge only against this sealed snapshot") && packet.includes(join("state", "sources", run.runId)) && !packet.includes("retry: 3"), packet.slice(0, 1500));
 			const answers = kids.map(entry => entry.lastTool).filter(Boolean);
-			check("the reviewer's command was refused under the record rule and did not run", answers.some(text => text.includes("[storm:lane-capability]") && text.includes(EXTERNAL_REVIEWER_SHELL_REFUSAL.slice(0, 40))) && !existsSync(marker), JSON.stringify(answers.map(text => text.slice(0, 160))).slice(0, 1200));
+			check("the reviewer's command was refused under the record rule and did not run", answers.some(text => text.includes("[storm:lane-capability]") && text.includes(EXTERNAL_REVIEWER_REFUSAL.slice(0, 40))) && !existsSync(marker), JSON.stringify(answers.map(text => text.slice(0, 160))).slice(0, 1200));
 			const row = run.results?.find(item => item.id === "web-prose");
 			check("the answer is accepted by the scoped review", row?.state === "accepted" && row.origin === "review", `${JSON.stringify(row ?? null).slice(0, 600)} reviewerEntries=${reviewer.length}`);
 			check("the reviewer was placed once (its shell refusal above shows it runs as a reader)", run.spawns.filter(spawn => spawn.agent === "storm-reviewer" && spawn.outcome === "routed").length === 1, JSON.stringify(run.spawns.map(spawn => [spawn.agent, spawn.outcome, spawn.code])));

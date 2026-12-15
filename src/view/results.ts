@@ -125,7 +125,7 @@ function sealedRef(result: RunResult): string | undefined {
 	if (kind === undefined) return undefined;
 	const where = bounded(source.where, 120);
 	const at = typeof source.capturedAt === "string" ? minuteText(source.capturedAt) : undefined;
-	return [kind, where === "" ? undefined : where, at === undefined ? undefined : `${at} 봉인`, source.truncated === true ? "앞부분만 봉인" : "잘림 없음"]
+	return [kind, where === "" ? undefined : where, at === undefined ? undefined : `${at} 봉인`, source.truncated === true ? "앞부분만 봉인" : source.truncated === false ? "잘림 없음" : undefined]
 		.filter((part): part is string => part !== undefined)
 		.join(" · ");
 }

@@ -267,6 +267,33 @@ describe("shared reviewable artifact", () => {
 });
 
 describe("answer anchor", () => {
+	test("an address whose quoted form is long still travels with the proof", async () => {
+		const session = await realpath(await mkdtemp(path.join(os.tmpdir(), "storm-import-session-")));
+		dirs.push(session);
+		const runId = "run-20261214-long";
+		// Brackets stay as they are in a URL path and are escaped when quoted: the shown field grows past 200 characters.
+		const url = `https://docs.example.com/guide/${"(x)".repeat(40)}`;
+		const sealed = await sealSource({
+			sessionDir: session, runId, lane: "work", agentId: "worker-1", toolCallId: "call-1", kind: "web",
+			body: "Guide\nvalue: 42\n", truncated: false, origin: { url, finalUrl: url },
+		});
+		if (sealed.kind !== "sealed") throw new Error("not sealed");
+		const result: PlanLaneResult = { id: "answer-1", kind: "answer", criterion: "report the value", origin: "https://docs.example.com/guide" };
+		const evaluation = await evaluateSettledResults({
+			lane: "work", attemptId: ATTEMPT, results: [result], shared: { root },
+			answer: { text: `value: 42 (source://${sealed.meta.id}:2)`, citations: [{ path: `source://${sealed.meta.id}`, line: 2 }] },
+			sources: sourceReader(session, runId, "worker-1"),
+		});
+		if (!evaluation.ok) throw new Error(evaluation.reason);
+		const item = evaluation.report.results[0] as ResultEvidenceItem;
+		expect(item.state).toBe("accepted");
+		const where = item.citation?.source?.where ?? "";
+		expect(where.length).toBeGreaterThan(200);
+		const row = storedRow(result, item);
+		expect(row.proof?.item.citation?.source?.where).toBe(where);
+		expect(await revalidateCheckpointProof({ row, result, root, sources: sourceReader(session, runId) })).toEqual({ ok: true });
+	});
+
 	test("a sealed anchor is re-checked in the run's store, never fetched again, and reopens when the seal is gone or changed", async () => {
 		const session = await realpath(await mkdtemp(path.join(os.tmpdir(), "storm-import-session-")));
 		dirs.push(session);
@@ -288,7 +315,7 @@ describe("answer anchor", () => {
 		expect(item.state).toBe("accepted");
 		const row = storedRow(result, item);
 		// The shown summary travels with the proof; the body never does.
-		expect(row.proof?.item.citation).toMatchObject({ path: `source://${sealed.meta.id}`, line: 2, source: { kind: "web", where: "https://docs.example.com/guide", truncated: false } });
+		expect(row.proof?.item.citation).toMatchObject({ path: `source://${sealed.meta.id}`, line: 2, source: { kind: "web", where: '"https://docs.example.com/guide"', truncated: false } });
 		const sources = sourceReader(session, runId);
 		expect(await revalidateCheckpointProof({ row, result, root, sources })).toEqual({ ok: true });
 		// Without the run's store there is nothing to re-check: the row reopens rather than trusting the record.

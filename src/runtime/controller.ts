@@ -3495,7 +3495,8 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 					typeof old.contentVersion === "string" && PROOF_DIGEST.test(old.contentVersion)) {
 					let valid: { ok: boolean; reason?: string } = job === undefined
 						? await revalidateCheckpointProof({ row: old, result, root: own.root,
-							sources: sourceReader(own.sessionDir, previous.runId),
+							// The earlier run's store as written (another process may have issued it); what passes is carried and issued anew.
+							sources: sourceReader(own.sessionDir, previous.runId, undefined, { anyWriter: true }),
 							...(artifactsDir === undefined ? {} : { artifactsDir }),
 							...(forReview ? { forReview: true as const } : {}),
 							isolated: lane.isolationReason !== undefined || own.config.isolation === "isolated" })
@@ -3835,17 +3836,15 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	#takeAnswerReviewBatch(external: boolean): ReviewAttachment | undefined {
 		const own = this.#own;
 		if (own === undefined) return undefined;
-		const batch = answerBatches(this.#pendingAnswerPackets(own).filter(packet => external || !packet.external))[0];
+		// A batch is all outside-text answers or none: a task that may carry them takes them first, and alone, so a
+		// local answer never rides to a reviewer without a shell and the round's batch count holds.
+		const pending = this.#pendingAnswerPackets(own);
+		const outside = external ? pending.filter(packet => packet.external) : [];
+		const batch = answerBatches(outside.length > 0 ? outside : pending.filter(packet => !packet.external))[0];
 		if (batch === undefined) return undefined;
 		const handed = (own.answerHandout ??= new Set<string>());
 		for (const packet of batch) handed.add(packet.receipt);
 		return { text: [ANSWER_BATCH_HEAD, ...batch.map(packet => packet.packet)].join("\n\n"), external: batch.some(packet => packet.external) };
-	}
-
-	/** Answers that wait for a reviewer without a shell: a new reviewer task takes them, never a follow-up to a shell reviewer. */
-	externalReviewsPending(): number {
-		const own = this.#own;
-		return own === undefined ? 0 : this.#pendingAnswerPackets(own).filter(packet => packet.external).length;
 	}
 
 	/**

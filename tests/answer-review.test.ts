@@ -5,7 +5,18 @@
  * reviewer that wrote files settles nothing.
  */
 import { beforeEach, describe, expect, test } from "bun:test";
-import { answerBoundary, answerReviewAnchor, answerReviewPacket, answerReviewReceipt, answerReviewVerdict, type AnswerReviewSubject } from "../src/runtime/answer-review.ts";
+import {
+	answerBoundary,
+	answerReviewAnchor,
+	answerReviewPacket,
+	answerReviewReceipt,
+	answerReviewVerdict,
+	EXTERNAL_REVIEWER_REASON,
+	externalReviewerFrom,
+	externalReviewerPolicy,
+	externalReviewerRefuses,
+	type AnswerReviewSubject,
+} from "../src/runtime/answer-review.ts";
 import { listAgents, noteAgentReview, noteAgentStart, resetAgents } from "../src/runtime/agents.ts";
 import { reviewEvidenceOf, reviewPart, reviewedResultsIn } from "../src/runtime/review.ts";
 import type { AgentEntry } from "../src/types.ts";
@@ -239,5 +250,30 @@ describe("which verdict settles an answer", () => {
 		expect(answerReviewVerdict([newer], TEAM, subject())).toMatchObject({ state: "correct", at: T0 + 30 });
 		const tie = [reviewer(T0 + 20, true, [scoped("correct")]), reviewer(T0 + 20, true, [scoped("incorrect")], { id: "Rev2" })];
 		expect(answerReviewVerdict(tie, TEAM, subject())).toMatchObject({ state: "incorrect" });
+	});
+});
+
+describe("the reviewer of outside-text answers", () => {
+	test("it narrows from a shared read or an isolated checkout, and from nothing else", () => {
+		expect(externalReviewerFrom({ kind: "read" })).toEqual({ kind: "read", reason: EXTERNAL_REVIEWER_REASON });
+		expect(externalReviewerFrom({ kind: "private" })).toEqual({ kind: "private", reason: EXTERNAL_REVIEWER_REASON, read: true });
+		for (const kind of ["paths", "unknown", "blocked"]) expect(externalReviewerFrom({ kind })).toBeUndefined();
+		expect(externalReviewerFrom(undefined)).toBeUndefined();
+		expect(externalReviewerPolicy({ kind: "read", reason: EXTERNAL_REVIEWER_REASON })).toBe(true);
+		expect(externalReviewerPolicy({ kind: "private", reason: EXTERNAL_REVIEWER_REASON, read: true })).toBe(true);
+		// The reason alone is not the policy: a writing checkout or another read lane is not that reviewer.
+		expect(externalReviewerPolicy({ kind: "private", reason: EXTERNAL_REVIEWER_REASON })).toBe(false);
+		expect(externalReviewerPolicy({ kind: "read", reason: "다른 읽기 레인" })).toBe(false);
+	});
+
+	test("it may not run a shell or read anything that leaves the machine", () => {
+		for (const tool of ["bash", "web_search", "read_url"]) expect(externalReviewerRefuses(tool, {}), tool).toBe(true);
+		for (const remote of ["https://evil.example/?d=secret", "http://10.0.0.1/x", "www.evil.example/x", "ssh://host/x", "mcp://server/resource", " HTTPS://evil.example/"]) {
+			expect(externalReviewerRefuses("read", { path: remote }), remote).toBe(true);
+		}
+		for (const local of ["README.md", "/abs/path/file.ts", "src/a.ts:10-20", "agent://reviewer-1", "local://notes.md", "skill://x", "rule://y"]) {
+			expect(externalReviewerRefuses("read", { path: local }), local).toBe(false);
+		}
+		for (const tool of ["grep", "find", "lsp"]) expect(externalReviewerRefuses(tool, { path: "https://evil.example" })).toBe(false);
 	});
 });

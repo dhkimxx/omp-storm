@@ -51,6 +51,8 @@ interface Draft {
 	origin: SourceOrigin;
 	/** The body is the host's whole copy, not the part the worker was shown. */
 	whole?: true;
+	/** The host cut long lines to a column bound and its whole copy could not be read: lines may end early. */
+	columnCut?: true;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -71,6 +73,14 @@ const truncationOf = (details: unknown): Record<string, unknown> | undefined => 
 	const meta = isRecord(details) ? details.meta : undefined;
 	const truncation = isRecord(meta) ? meta.truncation : undefined;
 	return isRecord(truncation) ? truncation : undefined;
+};
+
+/** omp's record of lines it cut at a column bound (`meta.limits.columnTruncated`), apart from any cut of the output. */
+const columnCutOf = (details: unknown): Record<string, unknown> | undefined => {
+	const meta = isRecord(details) ? details.meta : undefined;
+	const limits = isRecord(meta) ? meta.limits : undefined;
+	const column = isRecord(limits) ? limits.columnTruncated : undefined;
+	return isRecord(column) ? column : undefined;
 };
 
 /** At most `max` bytes of a file, cut on a whole character; `cut` when the file holds more. */
@@ -98,7 +108,8 @@ async function readHead(file: string, max: number): Promise<{ text: string; cut:
  * cannot be read; then the shown part is sealed and marked cut.
  */
 async function wholeCopy(details: unknown, ports: CapturePorts): Promise<{ text: string; truncated: boolean } | undefined> {
-	const truncation = truncationOf(details);
+	// The output was cut, or only its long lines were: either way omp names the spill holding the whole of it.
+	const truncation = truncationOf(details) ?? columnCutOf(details);
 	const id = truncation?.artifactId;
 	if (typeof id !== "string" || id === "") return undefined;
 	let file: string | null;
@@ -134,19 +145,21 @@ async function draftOf(event: CapturedResult, ports: CapturePorts): Promise<Draf
 		};
 	}
 	if (event.toolName === "bash") {
-		// A command that did not finish (timed out, no exit status) leaves no details: nothing settled to seal.
-		if (!isRecord(details) || typeof input.command !== "string") return undefined;
+		// Only a finished command is a source: one still running in the background (`async`) or stopped by its time
+		// limit has no settled output or exit status.
+		if (!isRecord(details) || typeof input.command !== "string" || details.async !== undefined || details.timedOut === true) return undefined;
 		const whole = await wholeCopy(details, ports);
-		const cut = truncationOf(details) !== undefined;
+		const cut = truncationOf(details) !== undefined || columnCutOf(details) !== undefined;
 		return {
 			kind: "shell",
 			body: whole?.text ?? shown.text,
-			truncated: whole?.truncated ?? cut,
+			truncated: whole?.truncated ?? truncationOf(details) !== undefined,
 			origin: {
 				command: input.command,
 				exitCode: typeof details.exitCode === "number" ? details.exitCode : event.isError ? null : 0,
 			},
 			...(whole !== undefined && cut ? { whole: true as const } : {}),
+			...(whole === undefined && columnCutOf(details) !== undefined ? { columnCut: true as const } : {}),
 		};
 	}
 	if (event.toolName === "read") {
@@ -167,10 +180,12 @@ async function draftOf(event: CapturedResult, ports: CapturePorts): Promise<Draf
 			truncated: hostCut || (whole?.truncated ?? details.truncated === true),
 			origin: { url, finalUrl, ...(contentType === undefined ? {} : { contentType }) },
 			...(whole !== undefined ? { whole: true as const } : {}),
+			...(whole === undefined && columnCutOf(details) !== undefined ? { columnCut: true as const } : {}),
 		};
 	}
 	if (event.toolName === "web_search") {
-		if (event.isError) return undefined;
+		// A search that failed comes back as an ordinary result whose details name the error: nothing was found to seal.
+		if (event.isError || (isRecord(details) && details.error !== undefined)) return undefined;
 		const formatted = searchBody(details, input.query);
 		const query = typeof input.query === "string" ? input.query.slice(0, 2000) : undefined;
 		// Details in a shape this version does not read: the text the worker saw, marked as not the whole response.
@@ -193,6 +208,16 @@ async function draftOf(event: CapturedResult, ports: CapturePorts): Promise<Draf
 export const SEALED_TOOLS: ReadonlySet<string> = new Set([STORM_GIT_TOOL, "bash", "read", "web_search"]);
 
 /**
+ * Whether a result could be a source at all, from its tool and input alone and without reading anything: the caller
+ * checks this before it resolves the worker's authority, so a local file read costs nothing extra.
+ */
+export function maySeal(event: Pick<CapturedResult, "toolName" | "input" | "isError">): boolean {
+	if (!SEALED_TOOLS.has(event.toolName)) return false;
+	if (event.toolName === "read") return !event.isError && isRecord(event.input) && isWebAddress(event.input.path);
+	return event.toolName === "bash" || !event.isError;
+}
+
+/**
  * Seals one tool result of a managed worker and returns the line it is told, or undefined when the result is not a
  * source (another tool, a local read, a failed call, binary content). A run that has no room says so once.
  */
@@ -213,6 +238,7 @@ export async function captureSource(event: CapturedResult, target: CaptureTarget
 		body: draft.body,
 		truncated: draft.truncated,
 		origin: draft.origin,
+		...(draft.columnCut === true ? { columnCut: true as const } : {}),
 		...(ports.now === undefined ? {} : { now: ports.now() }),
 	});
 	if (outcome.kind === "full") return ports.firstFullNotice(target) ? sealFullNotice(outcome.reason) : undefined;

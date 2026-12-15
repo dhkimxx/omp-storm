@@ -43,7 +43,7 @@ import {
 } from "./result-evidence.ts";
 import { ATTEMPT_ID_MAX_CHARS } from "./attempt-report.ts";
 import { locateResult, projectAcceptedResult } from "./result-location.ts";
-import { parseSourceRef, SOURCE_KINDS, type SourceKind, type SourceReader } from "./sources.ts";
+import { parseSourceRef, SOURCE_KINDS, SOURCE_WHERE_MAX, type SourceKind, type SourceReader } from "./sources.ts";
 
 /** The bounded proof one row keeps: the S1 item and, for an isolated artifact, its host-bound source. */
 export interface ResultProof {
@@ -116,7 +116,7 @@ function citedSource(value: unknown): CitedSource | undefined {
 	if (!isRecord(value)) return undefined;
 	if (typeof value.kind !== "string" || !(SOURCE_KINDS as readonly string[]).includes(value.kind)) return undefined;
 	if (typeof value.capturedAt !== "string" || value.capturedAt.length > 40 || !Number.isFinite(Date.parse(value.capturedAt))) return undefined;
-	if (typeof value.where !== "string" || value.where.length > 200 || UNSAFE_LINE.test(value.where)) return undefined;
+	if (typeof value.where !== "string" || value.where.length > SOURCE_WHERE_MAX || UNSAFE_LINE.test(value.where)) return undefined;
 	if (typeof value.truncated !== "boolean") return undefined;
 	return { kind: value.kind as SourceKind, capturedAt: value.capturedAt, where: value.where, truncated: value.truncated };
 }

@@ -843,7 +843,6 @@ describe("answers on sealed sources through the run", () => {
 	test("a web answer without an origin goes only to a new reviewer task, never a shell reviewer's follow-up", async () => {
 		const { h, agents, runId, anchor } = await sealedAnswer("web", limitResult());
 		expect(row(h, "limit")?.state).toBe("reviewable");
-		expect(h.controller.externalReviewsPending()).toBe(1);
 		expect(h.controller.takeReviewAttachment("follow-1", "has")).toBeUndefined();
 		const attached = h.controller.takeReviewAttachment("task-1", "new");
 		expect(attached?.external).toBe(true);
@@ -898,13 +897,48 @@ describe("answers on sealed sources through the run", () => {
 		await h.controller.finish("interrupted");
 	});
 
+	test("outside-text and local answers never share a batch: a new task takes the outside ones alone", async () => {
+		const agents: AgentEntry[] = [];
+		const h = fakeSession({ root, agents, tree, now: () => SUBMITTED });
+		const runId = await h.start({ task: "t", rounds: 2 });
+		const plan = planFor([
+			{ name: "read", kind: "explore", role: "explorer", goal: "Find the documented limit", results: [limitResult()] },
+			{ name: "history", kind: "explore", role: "explorer", goal: "Find the retry count", results: [{ id: "retry", kind: "answer", criterion: "states the retry count" }] },
+		], { explorer: 2 });
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const webKey = await admit(h, plan, agents, "read");
+		const web = await sealSource({
+			sessionDir: h.sessionDir, runId, lane: "read", agentId: webKey, toolCallId: "call-1", kind: "web",
+			body: "Guide\nlimit: 42\n", truncated: false, origin: { url: "https://docs.example.com/guide", finalUrl: "https://docs.example.com/guide" },
+		});
+		if (web.kind !== "sealed") throw new Error("not sealed");
+		await answerAttempt(h, runId, "read", webKey, "a1", `The guide sets the limit at forty-two (source://${web.meta.id}:2)`, [{ path: `source://${web.meta.id}`, line: 2 }]);
+		const gitKey = await admit(h, plan, agents, "history");
+		const git = await sealSource({
+			sessionDir: h.sessionDir, runId, lane: "history", agentId: gitKey, toolCallId: "call-2", kind: "git",
+			body: "Log\nretries: 3\n", truncated: false, origin: { argv: ["log"], exitCode: 0 },
+		});
+		if (git.kind !== "sealed") throw new Error("not sealed");
+		await answerAttempt(h, runId, "history", gitKey, "a2", `The history keeps three retries (source://${git.meta.id}:2)`, [{ path: `source://${git.meta.id}`, line: 2 }]);
+		expect(row(h, "limit")?.state).toBe("reviewable");
+		expect(row(h, "retry")?.state).toBe("reviewable");
+		const outside = h.controller.takeReviewAttachment("task-1", "new");
+		expect(outside?.external).toBe(true);
+		expect(outside?.text).toContain("a web page snapshot");
+		expect(outside?.text).not.toContain("a git query output");
+		const local = h.controller.takeReviewAttachment("follow-1", "has");
+		expect(local?.external).toBe(false);
+		expect(local?.text).toContain("a git query output");
+		expect(local?.text).not.toContain("a web page snapshot");
+		await h.controller.finish("interrupted");
+	});
+
 	test("a git answer is local: a shell reviewer's follow-up takes it", async () => {
 		const { h } = await sealedAnswer("git", limitResult({ criterion: "states the limit in prose" }));
 		// A typed match on a git seal is accepted by machine; prose goes to the ordinary reviewer.
 		expect(row(h, "limit")?.state).toBe("accepted");
 		await h.controller.finish("interrupted");
 		const prose = await sealedAnswerProse();
-		expect(prose.h.controller.externalReviewsPending()).toBe(0);
 		const attached = prose.h.controller.takeReviewAttachment("follow-1", "has");
 		expect(attached).toMatchObject({ external: false });
 		expect(attached?.text).toContain("a git query output");
@@ -933,7 +967,7 @@ describe("answers on sealed sources through the run", () => {
 		const result = limitResult({ origin: "https://docs.example.com/guide" });
 		const { h, runId: oldRunId } = await sealedAnswer("web", result);
 		const accepted = row(h, "limit");
-		expect(accepted).toMatchObject({ state: "accepted", proof: { item: { citation: { source: { kind: "web", where: "https://docs.example.com/guide" } } } } });
+		expect(accepted).toMatchObject({ state: "accepted", proof: { item: { citation: { source: { kind: "web", where: '"https://docs.example.com/guide"' } } } } });
 		const old = await h.controller.finish("interrupted");
 		await noteResumePointer(h.sessionDir, { repoId: h.repo.repoId, root: h.repo.root }, old!);
 		const runId = await h.start({ task: "carry on", resumeOf: oldRunId, rounds: 1 });

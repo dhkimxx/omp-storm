@@ -1299,6 +1299,8 @@ interface VerifiedCitation {
 	 * does not hold.
 	 */
 	machine: boolean;
+	/** A cited quote a cut seal may hold only past its end: not confirmed, so only a reviewer may judge it. */
+	unkept?: true;
 }
 
 /** Whether a sealed web page lies under `origin`: both the address asked for and the one the page came from. */
@@ -1308,6 +1310,8 @@ function originHolds(origin: string, meta: SourceMeta | undefined): boolean {
 
 /** Which seals may accept by machine on a match; the rest are judged by a reviewer (docs/pre-plan-exploration.md §4.3). */
 function machineSource(meta: SourceMeta, origin: string | undefined): boolean {
+	// Lines the host cut at a column bound may end early, wherever they are: none is matched by machine.
+	if (meta.columnCut === true) return false;
 	if (meta.kind === "git") return true;
 	return meta.kind === "web" && origin !== undefined && originHolds(origin, meta);
 }
@@ -1469,10 +1473,19 @@ async function evaluateAnswer(
 			const content = read.content;
 			let machine = machineSource(read.meta, result.origin);
 			let excerpt: string | undefined;
+			let unkeptQuote = false;
+			// The seal's lines; a final newline ends the last line rather than opening an empty one.
+			const rows = content.split("\n");
+			const endsWhole = content.endsWith("\n");
+			if (endsWhole) rows.pop();
 			if (citation.line !== undefined) {
-				const line = content.split("\n")[citation.line - 1];
-				if (line === undefined) {
-					// Past the end of a cut seal the line was never kept: not confirmed, so only a reviewer may judge it.
+				const index = citation.line - 1;
+				// A cut seal keeps only the head of its last line unless the cut fell right after a newline.
+				const partial = read.meta.truncated && !endsWhole && index === rows.length - 1;
+				const line = rows[index];
+				if (line === undefined || partial) {
+					// Past the end of a cut seal, or in its cut last line, the line was never kept whole: not confirmed,
+					// so only a reviewer may judge it. Past the end of a whole seal there is no such line.
 					if (!read.meta.truncated) continue;
 					truncatedSource = true;
 					machine = false;
@@ -1481,8 +1494,15 @@ async function evaluateAnswer(
 					excerpt = citation.quote ?? line;
 				}
 			} else if (citation.quote !== undefined) {
-				if (!content.includes(citation.quote)) continue;
-				excerpt = citation.quote;
+				if (!content.includes(citation.quote)) {
+					// A cut seal may have held the quote past its end, as with a cited line there.
+					if (!read.meta.truncated) continue;
+					truncatedSource = true;
+					machine = false;
+					unkeptQuote = true;
+				} else {
+					excerpt = citation.quote;
+				}
 			}
 			if (read.meta.truncated) truncatedSource = true;
 			verified.push({
@@ -1494,6 +1514,7 @@ async function evaluateAnswer(
 				...(excerpt === undefined ? {} : { excerpt }),
 				source: read.meta,
 				machine,
+				...(unkeptQuote ? { unkept: true as const } : {}),
 			});
 			continue;
 		}
@@ -1505,12 +1526,17 @@ async function evaluateAnswer(
 		const content = state.content.toString("utf8");
 		if (state.truncated) truncatedSource = true;
 		let excerpt: string | undefined;
+		let machine = true;
 		if (citation.line !== undefined) {
 			const lines = content.split("\n");
 			const line = lines[citation.line - 1];
 			if (line === undefined) continue;
-			if (citation.quote !== undefined && !line.includes(citation.quote)) continue;
-			excerpt = citation.quote ?? line;
+			// The read bound may end inside the file's last kept line: that line is only a head, so a reviewer judges it.
+			if (state.truncated && citation.line === lines.length) machine = false;
+			else {
+				if (citation.quote !== undefined && !line.includes(citation.quote)) continue;
+				excerpt = citation.quote ?? line;
+			}
 		} else if (citation.quote !== undefined) {
 			if (!content.includes(citation.quote)) continue;
 			excerpt = citation.quote;
@@ -1522,7 +1548,7 @@ async function evaluateAnswer(
 			truncated: state.truncated,
 			digest: state.digest,
 			...(excerpt === undefined ? {} : { excerpt }),
-			machine: true,
+			machine,
 		});
 	}
 
@@ -1570,13 +1596,17 @@ async function evaluateAnswer(
 		return { state: "unmet", reason: "요구 주소(origin) 아래에서 봉인한 웹 출처를 인용하지 않았습니다.", digest };
 	}
 	// A cited line a cut seal does not hold: the citation stands only for a reviewer.
-	const unkept = (citation: VerifiedCitation): boolean => citation.line !== undefined && citation.excerpt === undefined;
+	const unkept = (citation: VerifiedCitation): boolean => citation.unkept === true || (citation.line !== undefined && citation.excerpt === undefined);
 	// A match on a seal that may not accept by machine still stands for the reviewer, with this reason.
 	const external = (citation: VerifiedCitation): ItemOutcome => ({
 		state: "reviewable",
 		reason: unkept(citation)
-			? "인용한 줄이 잘린 출처의 봉인 범위 밖입니다. 리뷰어가 판정합니다."
-			: citation.source?.kind === "web"
+			? citation.source === undefined
+				? "인용한 줄이 파일 읽기 한도에서 잘려 끝까지 확인하지 못했습니다. 리뷰어가 판정합니다."
+				: "인용한 줄이 잘린 출처의 봉인 범위 밖입니다. 리뷰어가 판정합니다."
+			: citation.source?.columnCut === true
+				? "호스트가 긴 줄을 잘라 보여 준 출처라 기계로 인정하지 않습니다. 리뷰어가 봉인한 출처로 판정합니다."
+				: citation.source?.kind === "web"
 				? "웹 출처는 결과에 origin이 있고 그 아래 주소일 때만 기계로 인정합니다. 리뷰어가 봉인한 스냅샷으로 판정합니다."
 				: "검색 결과와 명령 출력은 기계로 인정하지 않습니다. 리뷰어가 봉인한 출처로 판정합니다.",
 		digest,

@@ -216,7 +216,11 @@ export function originCovers(origin: string, address: string | undefined): boole
 	}
 	if (href === origin) return true;
 	if (!href.startsWith(origin)) return false;
-	return origin.endsWith("/") || ["/", "?", "#"].includes(href[origin.length] ?? "");
+	if (!origin.endsWith("/") && !["/", "?", "#"].includes(href[origin.length] ?? "")) return false;
+	// An encoded slash, backslash or dot in the path below the origin is one a server may decode into a step out of
+	// it (`/docs/..%2fadmin`): such an address is not counted as under the origin.
+	const rest = href.slice(origin.length).split(/[?#]/u)[0] ?? "";
+	return !/%(?:2f|5c|2e)/iu.test(rest);
 }
 
 /**

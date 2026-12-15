@@ -25,7 +25,7 @@ import { promises as fs } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { basename, isAbsolute, relative, sep } from "node:path";
 import { RESULT_EVIDENCE_LIMITS, type AnswerCitation } from "./result-evidence.ts";
-import { parseSourceRef, SOURCE_ID_RE, sourceRef } from "./sources.ts";
+import { parseSourceRef, SOURCE_ID_RE, SOURCE_SCHEME, sourceRef } from "./sources.ts";
 import {
 	UNKNOWN_HOST_VERSION,
 	asyncAttemptId,
@@ -787,7 +787,9 @@ const CITED = /(?:^|[\s(`"'<])((?:(?:[A-Za-z]:[\\/]|\/)[^:#\s`"'()\[\]{}<>]+|(?:
  * A sealed source cited in answer text: `source://<id>:<line>` or a range anchored at its first line, also as a
  * Markdown link target. A bare `source://<id>` names no line and is not a text citation.
  */
-const SOURCE_CITED = /(?:^|[\s(`"'<\[])source:\/\/(s[0-9a-f]{10}):(\d{1,7})(?:-(\d{1,7}))?(?![0-9A-Za-z_:-]|\.\d)/g;
+const SOURCE_CITED = /(?:^|[\s(`"'<\[*「『（])source:\/\/(s[0-9a-f]{10}):(\d{1,7})(?:-(\d{1,7}))?(?![0-9A-Za-z_:-]|\.\d)/g;
+/** A structured `source` (or `path`) that carries its line: `source://<id>:<line>` or a range from that line. */
+const SOURCE_WITH_LINE = /^source:\/\/(s[0-9a-f]{10}):(\d{1,7})(?:-\d{1,7})?$/u;
 
 /** A structured citation's `source`: the bare id or the whole `source://<id>`. */
 function citedSource(value: unknown): string | undefined {
@@ -860,7 +862,11 @@ export function answerCitations(structured: unknown, text: string | undefined, o
 	if (record(structured) && Array.isArray(structured.citations)) {
 		for (const candidate of structured.citations) {
 			if (!record(candidate)) continue;
-			if (candidate.source !== undefined) add(undefined, candidate.line, candidate.quote, candidate.source);
+			// A sealed source may come as `source`, or as a `path` written in the `source://` form.
+			const sealed = candidate.source ?? (typeof candidate.path === "string" && candidate.path.startsWith(SOURCE_SCHEME) ? candidate.path : undefined);
+			const inline = typeof sealed === "string" ? SOURCE_WITH_LINE.exec(sealed) : null;
+			if (inline !== null) add(undefined, candidate.line ?? Number(inline[2]), candidate.quote, `${SOURCE_SCHEME}${inline[1]}`);
+			else if (sealed !== undefined) add(undefined, candidate.line, candidate.quote, sealed);
 			else add(candidate.path, candidate.line, candidate.quote);
 		}
 	}
