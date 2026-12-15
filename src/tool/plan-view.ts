@@ -34,6 +34,7 @@ function resultSpec(spec: PlanLaneResult): string {
 	if (spec.path !== undefined) parts.push(`경로 ${spec.path}`);
 	if (spec.contains !== undefined) parts.push(`포함 ${quote(spec.contains)}`);
 	if (spec.check !== undefined) parts.push(`검사 ${spec.check}`);
+	if (spec.origin !== undefined) parts.push(`출처 주소 ${spec.origin}`);
 	return `  · ${parts.join(" · ")}`;
 }
 

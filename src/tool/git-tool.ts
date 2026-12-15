@@ -244,6 +244,20 @@ export interface GitQueryResult {
 	exitCode: number | null;
 	/** What ran, without the safety prefix; absent when the query was refused before running. */
 	line?: string;
+	/** The arguments after `git` and its safety prefix; absent when the query was refused before running. */
+	args?: string[];
+	/** Only the head of the output is shown. */
+	cut?: boolean;
+}
+
+/** Lines before the git output in a successful result: the query line and the exit/size line. */
+export const GIT_HEADER_LINES = 2;
+
+/** The git output of a successful result's text, without its header lines; line 1 is git's first line. */
+export function gitOutputBody(text: string): string {
+	const lines = text.split("\n").slice(GIT_HEADER_LINES);
+	const body = lines.join("\n");
+	return body === "(출력 없음)" ? "" : `${body}\n`;
 }
 
 /** Runs one query in `root` and renders the result for the model. Never throws. */
@@ -278,7 +292,7 @@ export async function runGitQuery(root: string, query: GitQuery, signal?: AbortS
 		? `출력 ${kib(result.stdout.totalBytes)} 중 앞부분만 보입니다(최대 ${kib(GIT_QUERY_LIMITS.outputBytes)}·${GIT_QUERY_LIMITS.outputLines}줄). 범위를 좁혀 다시 조회하세요.`
 		: `출력 ${kib(result.stdout.totalBytes)}`;
 	const body = shown.text === "" ? "(출력 없음)" : shown.text.replace(/\n$/u, "");
-	return { ok: true, text: `[storm_git] ${line}\n종료 코드 0 · ${size}\n${body}`, exitCode: 0, line };
+	return { ok: true, text: `[storm_git] ${line}\n종료 코드 0 · ${size}\n${body}`, exitCode: 0, line, args: [...built.args], cut };
 }
 
 type Zod = ExtensionAPI["zod"];
@@ -289,6 +303,9 @@ export interface GitToolDetails {
 	ok: boolean;
 	exitCode: number | null;
 	line?: string;
+	/** What ran after `git` (no safety prefix): a sealed source's origin. */
+	args?: string[];
+	cut?: boolean;
 }
 
 const DESCRIPTION = `Read-only git query that Storm runs without a shell: status, log, show, diff, blame. It never changes the work tree or the index. Fill the fields; there are no raw arguments.
@@ -336,7 +353,14 @@ export function createGitTool(z: Zod): ToolDefinition<GitToolSchema, GitToolDeta
 			const result = await runGitQuery(ctx.cwd, params, signal);
 			return {
 				content: [{ type: "text", text: result.text }],
-				details: { command: params.command, ok: result.ok, exitCode: result.exitCode, ...(result.line === undefined ? {} : { line: result.line }) },
+				details: {
+					command: params.command,
+					ok: result.ok,
+					exitCode: result.exitCode,
+					...(result.line === undefined ? {} : { line: result.line }),
+					...(result.args === undefined ? {} : { args: result.args }),
+					...(result.cut === true ? { cut: true } : {}),
+				},
 			};
 		},
 	};

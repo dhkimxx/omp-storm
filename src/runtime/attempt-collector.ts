@@ -25,6 +25,7 @@ import { promises as fs } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { basename, isAbsolute, relative, sep } from "node:path";
 import { RESULT_EVIDENCE_LIMITS, type AnswerCitation } from "./result-evidence.ts";
+import { parseSourceRef, SOURCE_ID_RE, sourceRef } from "./sources.ts";
 import {
 	UNKNOWN_HOST_VERSION,
 	asyncAttemptId,
@@ -782,6 +783,19 @@ const MAX_CITED_LINE = 10_000_000;
  */
 const CITED = /(?:^|[\s(`"'<])((?:(?:[A-Za-z]:[\\/]|\/)[^:#\s`"'()\[\]{}<>]+|(?:(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+(?:\.[A-Za-z0-9]+)?|(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.[A-Za-z0-9]+)))(?:#L(\d{1,7})(?:-L?(\d{1,7}))?(?![0-9A-Za-z_:-]|\.\d)|:(\d{1,7})(?:-(\d{1,7})(?![0-9A-Za-z_:-]|\.\d)|:\d+(?![0-9A-Za-z_:-]|\.\d)|(?=:[^\r\n])|(?![0-9A-Za-z_:-]|\.\d)))/g;
 
+/**
+ * A sealed source cited in answer text: `source://<id>:<line>` or a range anchored at its first line, also as a
+ * Markdown link target. A bare `source://<id>` names no line and is not a text citation.
+ */
+const SOURCE_CITED = /(?:^|[\s(`"'<\[])source:\/\/(s[0-9a-f]{10}):(\d{1,7})(?:-(\d{1,7}))?(?![0-9A-Za-z_:-]|\.\d)/g;
+
+/** A structured citation's `source`: the bare id or the whole `source://<id>`. */
+function citedSource(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const id = parseSourceRef(value) ?? (SOURCE_ID_RE.test(value) ? value : undefined);
+	return id === undefined ? undefined : sourceRef(id);
+}
+
 /** What the caller can establish about a model-supplied citation path. */
 export interface AnswerCitationOptions {
 	/**
@@ -824,9 +838,10 @@ export function normalizeAnswerText(text: string, options: AnswerCitationOptions
 export function answerCitations(structured: unknown, text: string | undefined, options: AnswerCitationOptions = {}): AnswerCitation[] {
 	const out: AnswerCitation[] = [];
 	const seen = new Set<string>();
-	const add = (pathValue: unknown, lineValue: unknown, quoteValue?: unknown): void => {
+	const add = (pathValue: unknown, lineValue: unknown, quoteValue?: unknown, sourceValue?: unknown): void => {
 		if (out.length >= RESULT_EVIDENCE_LIMITS.citations) return;
-		const path = citationPath(pathValue, options.root);
+		// A sealed source is its own kind of citation: never read as a work-tree path, and a malformed one is no citation.
+		const path = sourceValue !== undefined ? citedSource(sourceValue) : citationPath(pathValue, options.root);
 		if (path === undefined) return;
 		// An explicit coordinate that cannot be read makes the whole candidate not a citation. It never falls back to a
 		// path-only check, which would accept a different question's answer.
@@ -844,7 +859,9 @@ export function answerCitations(structured: unknown, text: string | undefined, o
 
 	if (record(structured) && Array.isArray(structured.citations)) {
 		for (const candidate of structured.citations) {
-			if (record(candidate)) add(candidate.path, candidate.line, candidate.quote);
+			if (!record(candidate)) continue;
+			if (candidate.source !== undefined) add(undefined, candidate.line, candidate.quote, candidate.source);
+			else add(candidate.path, candidate.line, candidate.quote);
 		}
 	}
 
@@ -858,6 +875,14 @@ export function answerCitations(structured: unknown, text: string | undefined, o
 			if (!Number.isSafeInteger(start) || start <= 0 || start > MAX_CITED_LINE) continue;
 			if (end !== undefined && (!Number.isSafeInteger(end) || end < start || end > MAX_CITED_LINE)) continue;
 			add(match[1], start);
+			if (out.length >= RESULT_EVIDENCE_LIMITS.citations) break;
+		}
+		for (const match of text.matchAll(SOURCE_CITED)) {
+			const start = Number(match[2]);
+			const end = match[3] === undefined ? undefined : Number(match[3]);
+			if (!Number.isSafeInteger(start) || start <= 0 || start > MAX_CITED_LINE) continue;
+			if (end !== undefined && (!Number.isSafeInteger(end) || end < start || end > MAX_CITED_LINE)) continue;
+			add(undefined, start, undefined, match[1]);
 			if (out.length >= RESULT_EVIDENCE_LIMITS.citations) break;
 		}
 	}

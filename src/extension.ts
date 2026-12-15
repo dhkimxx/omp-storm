@@ -83,6 +83,8 @@ import {
 } from "./policy/capability.ts";
 import { directorRead, noteChildRead } from "./policy/reads.ts";
 import { createGitTool } from "./tool/git-tool.ts";
+import { captureSource, SEALED_TOOLS } from "./runtime/source-capture.ts";
+import { EXTERNAL_REVIEWER_REASON, EXTERNAL_REVIEWER_SHELL_REFUSAL } from "./runtime/answer-review.ts";
 import {
 	activeAgents,
 	blockedSpawn,
@@ -403,6 +405,10 @@ interface AgentAuthority {
 
 /** Workers admitted by this process's Storm runs (same native id across follow-ups), scoped by artifact tree. */
 const agentAuthorities = new Map<string, AgentAuthority>();
+/** New reviewer items (`runId\0handle`) that carry answers standing on outside text: admitted without a shell. */
+const shelllessReviewers = new Set<string>();
+/** Workers already told their run has no room for another seal (`runId\0agentId`). */
+const sealFullTold = new Set<string>();
 /** Which spawn decision reserved a worker slot: a late refusal releases only the slot its own decision holds. */
 const slotOwners = new WeakMap<WorkerSlot, symbol>();
 
@@ -739,13 +745,13 @@ function approvedReviewer(config: StormConfig | undefined): string | undefined {
  * The approved reviewer's own task items get the next unassigned batches of exact evidence and receipts
  * (see `RunController.takeReviewAttachment`). No other worker gets the packet; other task items stay unchanged.
  */
-function withAnswerReviewTask(input: Record<string, unknown>, reviewer: string | undefined, nextBatch: () => string | undefined): Record<string, unknown> {
+function withAnswerReviewTask(input: Record<string, unknown>, reviewer: string | undefined, nextBatch: (name: string | undefined) => string | undefined): Record<string, unknown> {
 	if (reviewer === undefined) return input;
 	const add = (item: unknown): unknown => {
 		if (typeof item !== "object" || item === null || Array.isArray(item)) return item;
 		const entry = item as Record<string, unknown>;
 		if (entry.agent !== reviewer || typeof entry.task !== "string" || entry.task.trim() === "") return item;
-		const packets = nextBatch();
+		const packets = nextBatch(typeof entry.name === "string" && entry.name !== "" ? entry.name : undefined);
 		return packets === undefined ? item : { ...entry, task: `${entry.task.trimEnd()}\n\n${packets}` };
 	};
 	if (Array.isArray(input.tasks)) {
@@ -2867,6 +2873,14 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 						if (admission.isolated !== undefined) record.isolated = admission.isolated;
 						admittedPolicy = admission.policy;
 						admittedHold = admission.hold;
+						// A reviewer item that carries answers standing on outside text runs without a shell (record rule).
+						const shellless = `${current.runId}\0${event.spawnKey ?? ""}`;
+						if (shelllessReviewers.delete(shellless)) {
+							if (admittedPolicy?.kind !== "read") {
+								return ledgerBlock(`외부 출처 답을 실은 리뷰어를 셸 없는 읽기 자리로 시작하지 못했습니다(기록 규칙). 격리 없이 리뷰어 task를 다시 보내세요.`, current, now);
+							}
+							admittedPolicy = { kind: "read", reason: EXTERNAL_REVIEWER_REASON };
+						}
 						// A1-3: the host's isolation facts are read after the section, before the admission is stored.
 						privatePlacement = admission.authority?.kind === "private";
 					}
@@ -3603,6 +3617,7 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		const placed = lanes?.runId === runId ? lanes.releaseCall(callId, running) : [];
 		for (const name of new Set([...placed, ...handles])) {
 			if (!running.has(name) && workerSlot(runId, name) !== undefined) releaseWorkerSlot(runId, name);
+			shelllessReviewers.delete(`${runId}\0${name}`);
 		}
 	};
 
@@ -4326,6 +4341,9 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 						reason: `[storm:lane-capability] ${whoTopic} 읽기와 셸 실행만 승인되어 '${event.toolName}' 도구를 쓸 수 없습니다. 파일은 고치지 말고, 읽기·검색·검증 명령만 쓰세요.`,
 					};
 				}
+				if (policy.kind === "read" && policy.reason === EXTERNAL_REVIEWER_REASON && event.toolName === "bash") {
+					return { block: true, reason: `[storm:lane-capability] ${whoTopic} ${EXTERNAL_REVIEWER_SHELL_REFUSAL}` };
+				}
 				if (policy.kind === "read" && !readOnlyTool(event.toolName) && !(shellReader(policy) && event.toolName === "bash")) {
 					return {
 						block: true,
@@ -4730,7 +4748,13 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			// The approved reviewer gets Storm's tree review task for this round and the exact submissions it must judge
 			// with its own task, not only an id or hash. The call id lets a failed call return the task.
 			const taskCall = typeof event.toolCallId === "string" ? event.toolCallId : "";
-			const finalInput = withAnswerReviewTask(placed.input, approvedReviewer(config), () => runs.takeReviewAttachment(taskCall));
+			const finalInput = withAnswerReviewTask(placed.input, approvedReviewer(config), name => {
+				// A new reviewer item may take answers that stand on outside text only when its handle is known: the spawn
+				// hook then admits that handle without a shell.
+				const attached = runs.takeReviewAttachment(taskCall, name === undefined ? "has" : "new");
+				if (attached?.external === true && name !== undefined) shelllessReviewers.add(`${runId}\0${name}`);
+				return attached?.text;
+			});
 			// Arm the exact director Settings observation after placement, still before omp resolves policy/adopts the
 			// items. The spawn hook reads this same observation; a change through the hook (ABA included) refuses the
 			// launch. Without the bound integration runtime the row's existing 0.29 behavior is unchanged.
@@ -5087,8 +5111,10 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		// one message, so a resumed reviewer session judges exact submissions too. A progress note stays a quiet note.
 		if (content !== undefined && !progress && followAgent !== undefined && followAgent.name === approvedReviewer(config)) {
 			const attachCall = typeof event.toolCallId === "string" ? event.toolCallId : "";
-			const packets = runs.takeReviewAttachment(attachCall);
-			if (packets !== undefined) content = `${content.trimEnd()}\n\n${packets}`;
+			// Answers that stand on outside text go only to a reviewer admitted without a shell, never on this follow-up otherwise.
+			const policy = agentAuthorities.get(authorityKey(artifactsOf(ctx), followAgent.id))?.policy;
+			const packets = runs.takeReviewAttachment(attachCall, policy?.kind === "read" && policy.shell !== true ? "none" : "has");
+			if (packets !== undefined) content = `${content.trimEnd()}\n\n${packets.text}`;
 		}
 		// A1-5: the lane's name is the director's key, not the host's handle. A follow-up addressed to the lane is sent
 		// to the exact worker this run placed for it; the query (a quiet `?progress`) and any control segments stay.
@@ -5651,6 +5677,34 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 		await settleSideSpend(runId, sessionFileOf(ctx), run.startedAt, call === undefined ? false : mayMakeSideCalls(call.toolName, call.input, call.isError), call === undefined);
 	};
 
+	/**
+	 * Seals one result of a worker bound to a planned lane of this open run and tells it what to cite. An unplanned
+	 * helper, a worker of another run and the director seal nothing; a seal that fails never fails the call.
+	 */
+	const sealWorkerSource = async (event: ToolResultEvent, ctx: ExtensionContext, ledger: LedgerRun): Promise<ToolResultEventResult | undefined> => {
+		try {
+			const resolved = await childWorkerAuthority(ctx);
+			if (resolved.kind !== "authorized") return undefined;
+			const { lane, runId } = resolved.authority;
+			if (lane === undefined || runId !== ledger.runId) return undefined;
+			const notice = await captureSource(
+				{ toolName: event.toolName, toolCallId: event.toolCallId, input: event.input, content: event.content, details: event.details, isError: event.isError },
+				{ sessionDir: ledger.sessionDir, runId: ledger.runId, lane, agentId: ctx.agent.id },
+				{
+					artifactPath: id => ctx.sessionManager.getArtifactPath(id),
+					firstFullNotice: target => {
+						const key = `${target.runId}\0${target.agentId}`;
+						if (sealFullTold.has(key)) return false;
+						sealFullTold.add(key);
+						return true;
+					},
+				},
+			);
+			return notice === undefined ? undefined : { additionalContext: notice };
+		} catch {
+			return undefined;
+		}
+	};
 	const onToolResult = async (event: ToolResultEvent, ctx: ExtensionContext): Promise<ToolResultEventResult | undefined> => {
 		runs.ingestPaidSpend();
 		// A call Storm refused ran into omp's own rejection (task-refusal.ts): its result becomes Storm's reason. The call
@@ -5690,6 +5744,8 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			}
 			// The review gate reads what the team changed; a file-changing call that failed changed nothing.
 			if (!event.isError && directorFileChange(event.toolName, event.input) !== undefined) noteAgentChange(ctx.agent.id, now, ledger.sessionDir);
+			// What a planned worker saw from outside the tree is sealed for its answer to cite (pre-plan exploration §4).
+			if (SEALED_TOOLS.has(event.toolName)) return sealWorkerSource(event, ctx, ledger);
 			return undefined;
 		}
 		const runId = runs.runId();

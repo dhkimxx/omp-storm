@@ -1832,7 +1832,7 @@ async function sessionApprovals(sessionDir: string): Promise<{ records: number; 
 
 /** Entries of the session store and its state dir that reset lists by name; anything else is "그 밖의 작업 파일". */
 const SESSION_LISTED: readonly string[] = ["config.json", "auto-delegation.json", "approvals", "state"];
-const STATE_LISTED: readonly string[] = ["runs", "runs.jsonl", "trials.json", "quota-marks.json", "resume.json"];
+const STATE_LISTED: readonly string[] = ["runs", "runs.jsonl", "trials.json", "quota-marks.json", "resume.json", "sources"];
 
 /** The small state markers present in this session, by what the user knows them as. */
 async function sessionMarkers(sessionDir: string): Promise<{ markers: string[]; other: boolean }> {
@@ -1842,6 +1842,7 @@ async function sessionMarkers(sessionDir: string): Promise<{ markers: string[]; 
 		...(inState.includes("trials.json") ? ["시험 사용 카운터"] : []),
 		...(inState.includes("quota-marks.json") ? ["쿼터 소진 표시"] : []),
 		...(inState.includes("resume.json") ? ["이어 가기 표시"] : []),
+		...(inState.includes("sources") ? ["봉인한 출처"] : []),
 	];
 	const other = top.some(name => !SESSION_LISTED.includes(name)) || inState.some(name => !STATE_LISTED.includes(name));
 	return { markers, other };

@@ -157,6 +157,11 @@ function stormParams(z: Zod): StormToolSchema {
 												.string()
 												.optional()
 												.describe("approved check name"),
+											origin: z
+												.string()
+												.max(MAX_RESULT_PATH)
+												.optional()
+												.describe("answer: http(s) prefix of the sealed web page to cite"),
 										})
 										.strict(),
 								)

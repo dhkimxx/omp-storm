@@ -24,7 +24,7 @@ import * as fs from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import * as path from "node:path";
 import { withJosa } from "../josa.ts";
-import { MAX_RESULT_CONTAINS, MAX_RESULT_CRITERION, RESULT_ID_RE } from "../plan/validate.ts";
+import { MAX_RESULT_CONTAINS, MAX_RESULT_CRITERION, normalizeResultOrigin, RESULT_ID_RE } from "../plan/validate.ts";
 import type { LaneResultKind, PlanLaneResult, RunResult, RunResultState } from "../types.ts";
 import {
 	type ArtifactEvidenceSource,
@@ -667,6 +667,9 @@ function resultProblem(result: unknown, limits: ReadEvidenceLimits): string | un
 	}
 	if (result.check !== undefined && (typeof result.check !== "string" || result.check === "")) {
 		return "결과 check 값이 올바르지 않습니다.";
+	}
+	if (result.origin !== undefined && (result.kind !== "answer" || result.path !== undefined || normalizeResultOrigin(result.origin) !== result.origin)) {
+		return "결과 origin 값이 올바르지 않습니다.";
 	}
 	return undefined;
 }

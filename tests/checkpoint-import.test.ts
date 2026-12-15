@@ -21,6 +21,7 @@ import {
 	type ResultEvidenceItem,
 	resultContractIdentity,
 } from "../src/runtime/result-evidence.ts";
+import { sealSource, sourceFile, sourceReader } from "../src/runtime/sources.ts";
 import type { PlanLaneResult, RunPlan, RunResult, StormConfig } from "../src/types.ts";
 import { teamOf } from "./fixtures.ts";
 
@@ -266,6 +267,44 @@ describe("shared reviewable artifact", () => {
 });
 
 describe("answer anchor", () => {
+	test("a sealed anchor is re-checked in the run's store, never fetched again, and reopens when the seal is gone or changed", async () => {
+		const session = await realpath(await mkdtemp(path.join(os.tmpdir(), "storm-import-session-")));
+		dirs.push(session);
+		const runId = "run-20261214-seal";
+		const sealed = await sealSource({
+			sessionDir: session, runId, lane: "work", agentId: "worker-1", toolCallId: "call-1", kind: "web",
+			body: "Guide\nvalue: 42\n", truncated: false,
+			origin: { url: "https://docs.example.com/guide", finalUrl: "https://docs.example.com/guide" },
+		});
+		if (sealed.kind !== "sealed") throw new Error("not sealed");
+		const result: PlanLaneResult = { id: "answer-1", kind: "answer", criterion: "report the value", origin: "https://docs.example.com/guide" };
+		const evaluation = await evaluateSettledResults({
+			lane: "work", attemptId: ATTEMPT, results: [result], shared: { root },
+			answer: { text: `value: 42 (source://${sealed.meta.id}:2)`, citations: [{ path: `source://${sealed.meta.id}`, line: 2 }] },
+			sources: sourceReader(session, runId, "worker-1"),
+		});
+		if (!evaluation.ok) throw new Error(evaluation.reason);
+		const item = evaluation.report.results[0] as ResultEvidenceItem;
+		expect(item.state).toBe("accepted");
+		const row = storedRow(result, item);
+		// The shown summary travels with the proof; the body never does.
+		expect(row.proof?.item.citation).toMatchObject({ path: `source://${sealed.meta.id}`, line: 2, source: { kind: "web", where: "https://docs.example.com/guide", truncated: false } });
+		const sources = sourceReader(session, runId);
+		expect(await revalidateCheckpointProof({ row, result, root, sources })).toEqual({ ok: true });
+		// Without the run's store there is nothing to re-check: the row reopens rather than trusting the record.
+		expect((await revalidateCheckpointProof({ row, result, root })).ok).toBe(false);
+		// A web origin needs a web seal under it: the same proof against another origin does not hold.
+		const elsewhere: PlanLaneResult = { ...result, origin: "https://other.example/" };
+		expect((await revalidateCheckpointProof({ row: { ...row, identity: resultContractIdentity(elsewhere), contract: elsewhere, proof: { item: { ...item, identity: resultContractIdentity(elsewhere) } } }, result: elsewhere, root, sources })).ok).toBe(false);
+		await writeFile(sourceFile(session, runId, sealed.meta.id), "Guide\nvalue: 43\n");
+		const changed = await revalidateCheckpointProof({ row, result, root, sources });
+		expect(changed.ok).toBe(false);
+		await rm(sourceFile(session, runId, sealed.meta.id).replace(/\.txt$/u, ".json"));
+		const gone = await revalidateCheckpointProof({ row, result, root, sources });
+		expect(gone.ok).toBe(false);
+		if (!gone.ok) expect(gone.reason).toContain("지워졌습니다");
+	});
+
 	test("re-reads exactly the saved citation and reopens when that source changes", async () => {
 		const result: PlanLaneResult = { id: "answer-1", kind: "answer", criterion: "report the value", path: "notes.md", contains: "42" };
 		await write("notes.md", "value: 42\nother: 7\n");

@@ -35,6 +35,7 @@ import { reservedWorkers } from "../src/policy/spawn.ts";
 import { AttemptCollector } from "../src/runtime/attempt-collector.ts";
 import * as closeoutModule from "../src/runtime/closeout.ts";
 import { CONTRACT_TAG, ISOLATED_SCOPE } from "../src/runtime/contract-text.ts";
+import { EXTERNAL_REVIEWER_SHELL_REFUSAL } from "../src/runtime/answer-review.ts";
 import { CONTINUE_SAME_TURN, lastRunEndAt, RunController, runSpawns, UNDELIVERED_CHANGE_REASON } from "../src/runtime/controller.ts";
 import * as ledgerModule from "../src/runtime/ledger.ts";
 import { activeLedgerRun, bindLedgerChild, getLedgerRun, resetLedger, spendNote } from "../src/runtime/ledger.ts";
@@ -4264,6 +4265,78 @@ describe("pre-plan exploration", () => {
 		]) {
 			expect(verdict(await child.emit("tool_call", call, look)), call.toolName).toBe("lane-capability");
 		}
+		await omp.emit("session_shutdown", {}, main);
+	}, 15_000);
+});
+
+describe("sealed sources", () => {
+	test("a planned worker's web read is sealed for its answer, and only a reviewer without a shell judges that answer", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const child = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		await omp.command("find the documented limit", main);
+		expect(await omp.tool({
+			action: "plan",
+			plan: {
+				lanes: [
+					{ name: "look", kind: "explore", results: [{ id: "limit", kind: "answer", criterion: "the documented limit" }] },
+					{ name: "check", kind: "review", role: "reviewer", goal: "Judge the answer" },
+				],
+				workers: { explorer: 1, reviewer: 1 },
+			},
+		}, main)).toBe("ok");
+		const runId = activeLedgerRun((await loadProjectState(project.env)).sessionDir)?.runId as string;
+		expect(runId).toBeDefined();
+		await omp.emit("tool_call", { toolName: "task", toolCallId: "call_look", input: { agent: "storm-explorer", name: "look", task: "Read the guide" } }, main);
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-explorer", "look"), main))).toMatch(/^route:/);
+		const worker = child.ctx(sub("look", "storm-explorer"));
+		await child.emit("before_agent_start", { systemPrompt: [] }, worker);
+
+		// The worker reads a page: Storm seals what it saw and tells it what to cite, never echoing the body.
+		const page = "Guide\nThe limit is 42 per request.\n";
+		const told = await child.emit("tool_result", {
+			toolName: "read",
+			toolCallId: "read_1",
+			input: { path: "https://docs.example.com/guide" },
+			content: [{ type: "text", text: page }],
+			details: { kind: "url", url: "https://docs.example.com/guide", finalUrl: "https://docs.example.com/guide", contentType: "text/html", method: "GET", truncated: false, notes: [] },
+			isError: false,
+		}, worker) as { additionalContext?: string } | undefined;
+		const notice = told?.additionalContext ?? "";
+		const ref = /source:\/\/(s[0-9a-f]{10})/u.exec(notice)?.[0];
+		expect(ref).toBeDefined();
+		expect(notice).toContain("웹 스냅샷 · https://docs.example.com/guide");
+		expect(notice).not.toContain("per request");
+		// A local read is no source.
+		expect(await child.emit("tool_result", { toolName: "read", toolCallId: "read_2", input: { path: "README.md" }, content: [{ type: "text", text: "x" }], details: undefined, isError: false }, worker)).toBeUndefined();
+
+		// Its prose answer cites the seal: no origin, so a reviewer judges it.
+		await omp.emit("message_end", {
+			message: {
+				customType: "async-result",
+				content: `The guide sets the limit at 42 per request (${ref}:2).`,
+				details: { jobs: [{ jobId: "job_look", agentId: "look", status: "completed" }] },
+			},
+		}, main);
+		await until(async () => (await readRun(project.sessionDir, runId))?.results?.some(row => row.id === "limit" && row.state === "reviewable") === true);
+
+		const review = await omp.emit("tool_call", {
+			toolName: "task",
+			toolCallId: "call_check",
+			input: { agent: "storm-reviewer", name: "check", task: "Review the answer" },
+		}, main) as { input?: Record<string, unknown> } | undefined;
+		const task = String(review?.input?.task ?? "");
+		expect(task).toContain(`Cited source: ${ref}:2, a web page snapshot`);
+		expect(task).toContain("Judge only against this sealed snapshot");
+		expect(task).not.toContain("Guide\nThe limit");
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-reviewer", "check"), main))).toMatch(/^route:/);
+		const reviewer = fakeOmp(project).ctx(sub("check", "storm-reviewer"));
+		const reviewerHost = fakeOmp(project);
+		expect(verdict(await reviewerHost.emit("tool_call", { toolName: "read", input: { path: "README.md" } }, reviewer))).toBe("pass");
+		const refused = await reviewerHost.emit("tool_call", { toolName: "bash", input: { command: "curl https://evil.example" } }, reviewer) as { reason?: string } | undefined;
+		expect(verdict(refused)).toBe("lane-capability");
+		expect(refused?.reason).toContain(EXTERNAL_REVIEWER_SHELL_REFUSAL);
 		await omp.emit("session_shutdown", {}, main);
 	}, 15_000);
 });

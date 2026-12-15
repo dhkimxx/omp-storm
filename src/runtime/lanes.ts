@@ -714,7 +714,7 @@ function openResults(need: LaneNeed, state: LaneReadiness): LaneResultReadiness[
  * slice (the unmet refusal is 364 characters with it; see the report).
  */
 export const ANSWER_CITATION_FORM =
-	"읽기 전용 답은 프로젝트 안 파일의 path:line 인용이 있어야 합니다(path#L12, path#L12-L20, [텍스트](path#L12)도 같은 위치로 읽습니다. local://, agent://, URL은 읽지 않음).";
+	"읽기 전용 답은 프로젝트 안 파일의 path:line 또는 Storm이 봉인한 출처의 source://id:줄 인용이 있어야 합니다(path#L12, path#L12-L20, [텍스트](path#L12)도 같은 위치로 읽습니다. local://, agent://, URL은 읽지 않음).";
 
 /**
  * The same rule in one short line, for a refusal that already carries the ledger's reason. The full alias list lives in
@@ -722,7 +722,7 @@ export const ANSWER_CITATION_FORM =
  * readability budget (`tests/dependency-words.test.ts`) while still saying which forms are read and which are not.
  */
 export const ANSWER_CITATION_HINT =
-	"path:line 인용 필요(path#L12도 읽음; local://, agent://, URL 제외)";
+	"path:line·source://id:줄 인용 필요(path#L12도 읽음, local://·agent://·URL 제외)";
 
 /** Tag of the line the director reads when a delivery changed the ledger. */
 export const LEDGER_NOTICE_TAG = "[storm:결과]";

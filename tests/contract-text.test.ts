@@ -685,7 +685,7 @@ describe("the answer line against the real evaluator", () => {
 
 	test("the block states each of these promises and nothing the evaluator does not do", () => {
 		const text = laneContractText(lane({ results: [{ id: "q", kind: "answer", criterion: "c", path: "src/b.ts", contains: "limit: 42" }] }), { isolated: false }) as string;
-		for (const phrase of ["path:line", "다시 읽고", "리뷰어가 판정", "인정되지 않습니다", "그 경로를 인용", "숫자·true/false 값이 어긋나면"]) expect(text).toContain(phrase);
+		for (const phrase of ["path:line", "다시 읽고", "리뷰어가 판정", "인정되지 않습니다", "path가 있으면 그 경로를", "숫자·true/false 값이 어긋나면"]) expect(text).toContain(phrase);
 		// It never claims a bare value or prose is accepted on the strength of the report sentence alone.
 		expect(text).not.toContain("보고 문장으로 인정");
 	});

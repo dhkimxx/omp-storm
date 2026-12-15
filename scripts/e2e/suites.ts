@@ -56,6 +56,7 @@ export const E2E_SUITES: readonly E2eSuite[] = [
 	{ name: "integration", script: "integration.ts", env: { INTEGRATION_REQUIRE_GATES: "1" }, group: "qa", note: "0.30.0 isolated capture, candidates, write and judgment release gates" },
 	{ name: "hardening-pins", script: "hardening-pins.ts", group: "e2e-guarantees", note: "the approved model and effort are what runs" },
 	{ name: "read-shell", script: "read-shell.ts", group: "e2e-guarantees", note: "a read lane with a shell runs like a writer" },
+	{ name: "sealed-sources", script: "sealed-sources.ts", group: "e2e-guarantees", note: "a web page a worker read is sealed and judged as sealed" },
 	{ name: "wait-evidence", script: "wait-evidence.ts", group: "qa", note: "native wait delivery and the result channel" },
 	{ name: "result-direction", script: "result-direction.ts", group: "qa", note: "the result direction the plan approved" },
 	{ name: "proof-channel", script: "proof-channel.ts", group: "qa", note: "the parent-observed proof channel" },

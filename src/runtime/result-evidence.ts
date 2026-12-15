@@ -28,10 +28,11 @@ import type { FileHandle } from "node:fs/promises";
 import * as path from "node:path";
 import { MAX_CHECK_NAME_LENGTH } from "../config/schema.ts";
 import { withJosa } from "../josa.ts";
-import { MAX_RESULT_ID, MAX_RESULT_PATH, parseLaneResults } from "../plan/validate.ts";
+import { MAX_RESULT_ID, MAX_RESULT_PATH, originCovers, parseLaneResults } from "../plan/validate.ts";
 import type { ApprovalRecord, ConfigLoad, LaneResultKind, PlanLaneResult, StormConfig } from "../types.ts";
 import { ATTEMPT_REF } from "./attempt-report.ts";
 import { checkGate, type CheckEvidence, type CheckReport, type CheckStatus } from "./checks.ts";
+import { parseSourceRef, sourceWhere, type SourceKind, type SourceMeta, type SourceReader } from "./sources.ts";
 
 export type { LaneResultKind, PlanLaneResult };
 
@@ -187,6 +188,16 @@ export interface ResultCitationView {
 	line?: number;
 	/** sha256 of the bounded cited file content; independent of the attempt/time. */
 	digest?: string;
+	/** A sealed source (`path` is `source://<id>`): what status and review show of it. Never its body. */
+	source?: CitedSource;
+}
+
+/** What is shown of a cited seal: its kind, when it was sealed, where it came from (cleaned or quoted) and whether it is cut. */
+export interface CitedSource {
+	kind: SourceKind;
+	capturedAt: string;
+	where: string;
+	truncated: boolean;
 }
 
 /** One declared file's before/after fact for a pathless change over `lane.files`. */
@@ -271,6 +282,11 @@ export interface EvaluateResultsInput {
 	 * isolated change has no parent-tree judgment. A path not listed here can never satisfy that result.
 	 */
 	integratedChange?: Readonly<Record<string, readonly string[]>>;
+	/**
+	 * Reads a `source://<id>` an answer cites: this run's seals that the answering worker wrote, nothing else. Without
+	 * it no sealed source is a citation.
+	 */
+	sources?: SourceReader;
 	/** Cancels between bounded reads; a cancelled evaluation never reports `complete`. */
 	signal?: AbortSignal;
 	limits?: Partial<ResultEvidenceLimits>;
@@ -372,6 +388,8 @@ export function resultContractIdentity(result: LaneResult): string {
 			result.path ?? null,
 			result.contains ?? null,
 			result.check ?? null,
+			// Added after the first schema: a result without an origin keeps the identity it always had.
+			...(result.origin === undefined ? [] : [result.origin]),
 		]),
 	);
 }
@@ -1273,6 +1291,25 @@ interface VerifiedCitation {
 	digest: string;
 	/** The cited line or quote; absent for a path-only citation, which cannot support a factual answer by itself. */
 	excerpt?: string;
+	/** A sealed source's metadata; absent for a work-tree file. */
+	source?: SourceMeta;
+	/**
+	 * Whether a match on this citation may accept by machine: a work-tree file, a git seal, or a web seal under the
+	 * result's `origin`. Search results and command output only ever go to a reviewer, and so does a line a cut seal
+	 * does not hold.
+	 */
+	machine: boolean;
+}
+
+/** Whether a sealed web page lies under `origin`: both the address asked for and the one the page came from. */
+function originHolds(origin: string, meta: SourceMeta | undefined): boolean {
+	return meta?.kind === "web" && originCovers(origin, meta.origin.url) && originCovers(origin, meta.origin.finalUrl);
+}
+
+/** Which seals may accept by machine on a match; the rest are judged by a reviewer (docs/pre-plan-exploration.md §4.3). */
+function machineSource(meta: SourceMeta, origin: string | undefined): boolean {
+	if (meta.kind === "git") return true;
+	return meta.kind === "web" && origin !== undefined && originHolds(origin, meta);
 }
 
 function signedNumber(sign: string | undefined, digits: string): string {
@@ -1325,13 +1362,16 @@ function typedValueOf(text: string): { key?: string; value: Scalar } | undefined
 	return typedPairOf(text);
 }
 
+/** One reference in a trailing list: a work-tree file (with its line) or a sealed source's line or range. */
+const REFERENCE_ITEM = String.raw`(?:[A-Za-z0-9_./-]+\.[A-Za-z0-9]+(?::\d+)?|source://s[0-9a-f]{10}:\d+(?:-\d+)?)`;
 /**
  * A trailing `(file.ext:line)` reference list is the answer's citation, not its content. R13's aliases are rewritten
  * to that form before the evaluator (`normalizeAnswerText`), except a Markdown link keeps its label: `[source](p:1)` is
  * stripped too, bare or inside the parentheses, so an answer with it states exactly what the same answer with `p:1` does.
+ * A sealed source's `source://<id>:<line>` is the same kind of reference.
  */
 const TRAILING_REFERENCE = new RegExp(
-	String.raw`(?:\s*\((?:\[[^\]]*\]\([A-Za-z0-9_./-]+\.[A-Za-z0-9]+(?::\d+)?\)|[A-Za-z0-9_./-]+\.[A-Za-z0-9]+(?::\d+)?(?:\s*,\s*[A-Za-z0-9_./-]+\.[A-Za-z0-9]+(?::\d+)?)*)\)|\s*\[[^\]]*\]\([A-Za-z0-9_./-]+\.[A-Za-z0-9]+(?::\d+)?\))\s*([.。]?)\s*$`,
+	String.raw`(?:\s*\((?:\[[^\]]*\]\(${REFERENCE_ITEM}\)|${REFERENCE_ITEM}(?:\s*,\s*${REFERENCE_ITEM})*)\)|\s*\[[^\]]*\]\(${REFERENCE_ITEM}\))\s*([.。]?)\s*$`,
 	"u",
 );
 
@@ -1403,6 +1443,7 @@ async function evaluateAnswer(
 	sharedRoot: string,
 	limits: Readonly<ResultEvidenceLimits>,
 	budget: ReadBudget,
+	sources: SourceReader | undefined,
 ): Promise<ItemOutcome> {
 	if (answer === undefined) return { state: "unmet", reason: "답변 제출이 없습니다." };
 	if (typeof answer !== "object" || answer === null) return { state: "unmet", reason: "답변 형식이 올바르지 않습니다." };
@@ -1415,10 +1456,49 @@ async function evaluateAnswer(
 	let truncatedSource = false;
 	for (const citation of answer.citations) {
 		if (typeof citation !== "object" || citation === null) continue;
-		const cited = safeRelativePath(citation.path, limits.pathChars);
-		if (cited === undefined) continue;
 		if (citation.line !== undefined && (!Number.isSafeInteger(citation.line) || citation.line < 1)) continue;
 		if (citation.quote !== undefined && (typeof citation.quote !== "string" || citation.quote === "" || citation.quote.length > limits.quoteChars)) continue;
+		const sourceId = parseSourceRef(citation.path);
+		if (sourceId !== undefined) {
+			// A sealed source is read from the run's own store, never the tree: only one this worker sealed, unchanged.
+			if (sources === undefined) continue;
+			const read = await sources(sourceId);
+			if (read.kind !== "source") continue;
+			if (read.meta.bytes > budget.remaining) return { state: "reviewable", reason: "읽기 바이트 한도를 넘어 답변 출처를 모두 확인하지 못했습니다.", digest };
+			budget.remaining -= read.meta.bytes;
+			const content = read.content;
+			let machine = machineSource(read.meta, result.origin);
+			let excerpt: string | undefined;
+			if (citation.line !== undefined) {
+				const line = content.split("\n")[citation.line - 1];
+				if (line === undefined) {
+					// Past the end of a cut seal the line was never kept: not confirmed, so only a reviewer may judge it.
+					if (!read.meta.truncated) continue;
+					truncatedSource = true;
+					machine = false;
+				} else {
+					if (citation.quote !== undefined && !line.includes(citation.quote)) continue;
+					excerpt = citation.quote ?? line;
+				}
+			} else if (citation.quote !== undefined) {
+				if (!content.includes(citation.quote)) continue;
+				excerpt = citation.quote;
+			}
+			if (read.meta.truncated) truncatedSource = true;
+			verified.push({
+				path: citation.path,
+				...(citation.line === undefined ? {} : { line: citation.line }),
+				content,
+				truncated: read.meta.truncated,
+				digest: read.meta.sha256,
+				...(excerpt === undefined ? {} : { excerpt }),
+				source: read.meta,
+				machine,
+			});
+			continue;
+		}
+		const cited = safeRelativePath(citation.path, limits.pathChars);
+		if (cited === undefined) continue;
 		const state = await readContained(sharedRoot, cited, limits, budget);
 		if (state.kind === "budget") return { state: "reviewable", reason: "읽기 바이트 한도를 넘어 답변 출처를 모두 확인하지 못했습니다.", digest };
 		if (state.kind !== "file") continue;
@@ -1442,14 +1522,22 @@ async function evaluateAnswer(
 			truncated: state.truncated,
 			digest: state.digest,
 			...(excerpt === undefined ? {} : { excerpt }),
+			machine: true,
 		});
 	}
 
-	const pathMatched = (citation: VerifiedCitation): boolean => result.path === undefined || citation.path === result.path;
+	// A declared `path` must be the cited file; a declared `origin` must be a cited web seal under it.
+	const pathMatched = (citation: VerifiedCitation): boolean =>
+		result.path !== undefined ? citation.path === result.path
+			: result.origin !== undefined ? originHolds(result.origin, citation.source)
+			: true;
 	const viewOf = (citation: VerifiedCitation): ResultCitationView => ({
 		path: citation.path,
 		...(citation.line === undefined ? {} : { line: citation.line }),
 		digest: citation.digest,
+		...(citation.source === undefined
+			? {}
+			: { source: { kind: citation.source.kind, capturedAt: citation.source.capturedAt, where: sourceWhere(citation.source), truncated: citation.source.truncated } }),
 	});
 	const contains = result.contains;
 	if (answer.partial === true) {
@@ -1478,9 +1566,26 @@ async function evaluateAnswer(
 	if (result.path !== undefined && !verified.some(citation => citation.path === result.path)) {
 		return { state: "unmet", reason: "요구 경로를 인용한 출처가 없습니다.", digest };
 	}
+	if (result.origin !== undefined && !verified.some(pathMatched)) {
+		return { state: "unmet", reason: "요구 주소(origin) 아래에서 봉인한 웹 출처를 인용하지 않았습니다.", digest };
+	}
+	// A cited line a cut seal does not hold: the citation stands only for a reviewer.
+	const unkept = (citation: VerifiedCitation): boolean => citation.line !== undefined && citation.excerpt === undefined;
+	// A match on a seal that may not accept by machine still stands for the reviewer, with this reason.
+	const external = (citation: VerifiedCitation): ItemOutcome => ({
+		state: "reviewable",
+		reason: unkept(citation)
+			? "인용한 줄이 잘린 출처의 봉인 범위 밖입니다. 리뷰어가 판정합니다."
+			: citation.source?.kind === "web"
+				? "웹 출처는 결과에 origin이 있고 그 아래 주소일 때만 기계로 인정합니다. 리뷰어가 봉인한 스냅샷으로 판정합니다."
+				: "검색 결과와 명령 출력은 기계로 인정하지 않습니다. 리뷰어가 봉인한 출처로 판정합니다.",
+		digest,
+		citation: viewOf(citation),
+	});
 	if (contains !== undefined) {
 		// The declared literal must be in the cited line/quote when one exists, not merely elsewhere in the file.
-		const anchor = verified.find(citation => pathMatched(citation) && (citation.excerpt ?? citation.content).includes(contains));
+		const found = verified.filter(citation => pathMatched(citation) && !unkept(citation) && (citation.excerpt ?? citation.content).includes(contains));
+		const anchor = found.find(citation => citation.machine) ?? found[0];
 		if (anchor === undefined) {
 			return truncatedSource
 				? { state: "reviewable", reason: "출처가 읽기 한도를 넘어 요구 내용을 확인하지 못했습니다.", digest, citation: citationView }
@@ -1488,15 +1593,19 @@ async function evaluateAnswer(
 		}
 		if (!scanned) return unscanned(viewOf(anchor));
 		const agreement = containsAgreement(answer.text, contains, anchor.excerpt);
-		if (agreement === "supported") return { state: "accepted", digest, citation: viewOf(anchor) };
+		if (agreement === "supported") return anchor.machine ? { state: "accepted", digest, citation: viewOf(anchor) } : external(anchor);
 		if (agreement === "contradicted") {
 			return { state: "unmet", reason: "답변의 값(수치·부호·타입)이 인용한 요구 내용과 다릅니다.", digest, citation: viewOf(anchor) };
 		}
 		return { state: "reviewable", reason: "출처는 요구 내용을 포함하지만 답변과의 일치를 기계적으로 확인하지 못했습니다. 자연어 판단이 필요합니다.", digest, citation: viewOf(anchor) };
 	}
 	if (!scanned) return unscanned(citationView);
-	const aligned = verified.find(citation => pathMatched(citation) && citation.excerpt !== undefined && answerAligns(answer.text, citation.excerpt));
+	const alignedAll = verified.filter(citation => pathMatched(citation) && citation.excerpt !== undefined && answerAligns(answer.text, citation.excerpt));
+	const aligned = alignedAll.find(citation => citation.machine);
 	if (aligned !== undefined) return { state: "accepted", digest, citation: viewOf(aligned) };
+	if (alignedAll[0] !== undefined) return external(alignedAll[0]);
+	const unconfirmed = verified.find(citation => pathMatched(citation) && unkept(citation));
+	if (unconfirmed !== undefined) return external(unconfirmed);
 	return {
 		state: "reviewable",
 		reason: "출처는 확인했지만 답변과 출처의 일치를 기계적으로 확인하지 못했습니다. 자연어 판단이 필요합니다.",
@@ -1531,6 +1640,8 @@ export async function verifyAnswerReceipt(input: {
 	receipt: AnswerReceipt;
 	/** The content version the caller's row holds; the receipt must be for exactly that submission. */
 	expectedVersion?: string | undefined;
+	/** The run's seals: a `source://` anchor is re-checked there (present, same bytes), never fetched again. */
+	sources?: SourceReader;
 	limits?: Partial<ResultEvidenceLimits>;
 }): Promise<AnswerReceiptCheck> {
 	const limits = resolveResultLimits(input.limits);
@@ -1541,7 +1652,8 @@ export async function verifyAnswerReceipt(input: {
 		return { ok: false, reason: "답변 출처의 저장된 다이제스트가 없습니다." };
 	}
 	if (typeof receipt.digest !== "string" || !DIGEST.test(receipt.digest)) return { ok: false, reason: "답변 내용의 저장된 다이제스트가 없습니다." };
-	const cited = safeRelativePath(citation.path, limits.pathChars);
+	const sealed = parseSourceRef(citation.path);
+	const cited = sealed !== undefined ? citation.path : safeRelativePath(citation.path, limits.pathChars);
 	if (cited === undefined) return { ok: false, reason: "답변 출처 경로가 안전한 상대 경로가 아닙니다." };
 	if (receipt.path !== undefined && receipt.path !== cited) return { ok: false, reason: "답변 출처가 요구 경로와 다릅니다." };
 	const version = contentVersionOf({
@@ -1556,6 +1668,7 @@ export async function verifyAnswerReceipt(input: {
 	if (input.expectedVersion !== undefined && input.expectedVersion !== version) {
 		return { ok: false, reason: "답변 근거가 현재 제출과 다릅니다." };
 	}
+	if (sealed !== undefined) return verifySealedAnchor(sealed, citation.digest, input.sources);
 	if (typeof input.root !== "string" || input.root === "") return { ok: false, reason: "작업 트리 경로가 비어 있습니다." };
 	let root: string;
 	try {
@@ -1568,6 +1681,20 @@ export async function verifyAnswerReceipt(input: {
 	if (state.kind === "absent") return { ok: false, reason: `답변 출처 ${cited} 파일이 삭제되었습니다.` };
 	if (state.kind !== "file") return { ok: false, reason: `답변 출처를 일반 파일로 읽을 수 없습니다(${unsafeDetail(state) ?? state.kind}).` };
 	if (state.digest !== citation.digest) return { ok: false, reason: `답변 출처 ${cited}의 내용이 답변 당시와 다릅니다.` };
+	return { ok: true };
+}
+
+/**
+ * A sealed anchor holds while this run's store still has the seal, its bytes still hash to what was judged, and its
+ * metadata names this run. The page or command behind it is not asked again.
+ */
+export async function verifySealedAnchor(id: string, digest: string, sources: SourceReader | undefined): Promise<AnswerReceiptCheck> {
+	const ref = `source://${id}`;
+	if (sources === undefined) return { ok: false, reason: `봉인한 출처(${ref})를 이 실행에서 읽을 수 없습니다.` };
+	const read = await sources(id);
+	if (read.kind === "absent") return { ok: false, reason: `봉인한 출처(${ref})가 지워졌습니다.` };
+	if (read.kind === "invalid") return { ok: false, reason: `봉인한 출처(${ref})를 확인하지 못했습니다: ${read.reason}.` };
+	if (read.meta.sha256 !== digest) return { ok: false, reason: `봉인한 출처(${ref})의 내용이 답변 당시와 다릅니다.` };
 	return { ok: true };
 }
 
@@ -1653,7 +1780,7 @@ export async function evaluateSettledResults(input: EvaluateResultsInput): Promi
 				outcome = applyArtifactCheck(await evaluateArtifact(result, preparedArtifact as PreparedArtifact, limits, budget), result, input.checks);
 			}
 		} else {
-			outcome = await evaluateAnswer(result, input.answer, sharedRoot, limits, budget);
+			outcome = await evaluateAnswer(result, input.answer, sharedRoot, limits, budget, input.sources);
 		}
 		const base: Omit<ResultEvidenceItem, "contentVersion"> = {
 			id: result.id,

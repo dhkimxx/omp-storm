@@ -183,7 +183,8 @@ function isPlanResult(value: unknown): value is Readonly<PlanLaneResult> {
 		value.criterion.length <= 2_000 &&
 		(value.path === undefined || typeof value.path === "string") &&
 		(value.contains === undefined || typeof value.contains === "string") &&
-		(value.check === undefined || typeof value.check === "string")
+		(value.check === undefined || typeof value.check === "string") &&
+		(value.origin === undefined || typeof value.origin === "string")
 	);
 }
 

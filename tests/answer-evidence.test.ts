@@ -32,6 +32,7 @@ import { evaluateSettledResults, observeExistingArtifact, verifyAnswerReceipt, t
 import { treeFingerprint } from "../src/runtime/rounds.ts";
 import { noteResumePointer } from "../src/runtime/resume.ts";
 import { readRun, writeRun } from "../src/runtime/run.ts";
+import { parseSourceRef, readSource, sealSource } from "../src/runtime/sources.ts";
 import type { TreeReading } from "../src/runtime/tree.ts";
 import type { AgentEntry, PlanLaneResult, RunPlan, RunResult } from "../src/types.ts";
 import { fakeSession, until, type FakeSession } from "./fake-session.ts";
@@ -446,7 +447,7 @@ describe("review of a saved shared artifact", () => {
 	test("a saved artifact is accepted only after an exact new reviewer verdict", async () => {
 		const { h, agents, runId } = await resume();
 		const receipt = receiptFor(h, runId, id);
-		expect(h.controller.takeReviewAttachment("review-call")).toContain(`SHA-256 ${digest}`);
+		expect(h.controller.takeReviewAttachment("review-call", "new")?.text).toContain(`SHA-256 ${digest}`);
 		agents.push(verdict(h, T0 + 15, true, [scopedEntry(id, receipt, "correct", NOTE)]));
 		await h.turn();
 		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === id))
@@ -467,7 +468,7 @@ describe("review of a saved shared artifact", () => {
 		await until(() => h.sent.length === before + 1);
 		expect(h.sent[before]?.split("\n")[0]).toContain('round="2/2"');
 		expect(h.sent[before]).toContain("Review is the next step");
-		expect(h.controller.takeReviewAttachment("rev-call")).toContain(id);
+		expect(h.controller.takeReviewAttachment("rev-call", "new")?.text).toContain(id);
 		await h.controller.finish("interrupted");
 	});
 
@@ -479,7 +480,7 @@ describe("review of a saved shared artifact", () => {
 		await answerAttempt(h, runId, "reference", spawnKey, "no-change", "", []);
 		expect(row(h, "new-report")?.state).toBe("unmet");
 		expect(row(h, id)?.state).toBe("reviewable");
-		expect(h.controller.takeReviewAttachment("review-call")).toContain(receipt);
+		expect(h.controller.takeReviewAttachment("review-call", "new")?.text).toContain(receipt);
 		await h.controller.finish("interrupted");
 	});
 
@@ -505,7 +506,7 @@ describe("review of a saved shared artifact", () => {
 		const previousReceipt = receiptFor(h, previousRunId, id);
 		const fresh = receiptFor(h, runId, id);
 		expect(fresh).not.toBe(previousReceipt);
-		expect(h.controller.takeReviewAttachment("review-call")).toContain(fresh);
+		expect(h.controller.takeReviewAttachment("review-call", "new")?.text).toContain(fresh);
 		agents.push(verdict(h, T0 + 15, true, [scopedEntry(id, previousReceipt, "correct", NOTE)]));
 		await h.turn();
 		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === id)?.state).toBe("reviewable");
@@ -535,7 +536,7 @@ describe("answer review bound to the current submission", () => {
 
 	test("the reviewer's packet quotes the exact answer with its receipt and anchor", async () => {
 		const { h, runId } = await submitted();
-		const packets = h.controller.takeReviewAttachment("review-call");
+		const packets = h.controller.takeReviewAttachment("review-call", "new")?.text;
 		expect(packets).toContain(ANSWER);
 		expect(packets).toContain(receiptFor(h, runId, "auth"));
 		expect(packets).toContain(`"citation": "${AUTH}:1"`);
@@ -651,7 +652,7 @@ describe("answer review bound to the current submission", () => {
 		// Not restored as reviewable or accepted: the earlier run's receipt cannot be rebound and no packet is offered.
 		expect(reopened?.state).toBe("pending");
 		expect(reopened?.reason).toContain("다시 제출");
-		expect(h.controller.takeReviewAttachment("review-call")).toBeUndefined();
+		expect(h.controller.takeReviewAttachment("review-call", "new")?.text).toBeUndefined();
 		// The old run's scoped verdict settles nothing in the new run.
 		agents.push(verdict(h, SUBMITTED + 5, true, [scopedEntry("auth", oldReceipt, "correct")]));
 		await h.turn();
@@ -663,7 +664,7 @@ describe("answer review bound to the current submission", () => {
 		expect(row(h, "auth")?.state).toBe("reviewable");
 		const receipt = receiptFor(h, runId, "auth");
 		expect(receipt).not.toBe(oldReceipt);
-		expect(h.controller.takeReviewAttachment("review-call")).toContain(receipt);
+		expect(h.controller.takeReviewAttachment("review-call", "new")?.text).toContain(receipt);
 		agents.push({ ...verdict(h, SUBMITTED + 9, true, [scopedEntry("auth", receipt, "correct")]), id: "Rev5" } as AgentEntry);
 		await h.turn();
 		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "auth")).toMatchObject({ state: "accepted", origin: "review" });
@@ -732,7 +733,7 @@ describe("answer review batches", () => {
 		const { h, agents, runId, ids, spawnKeys } = await reviewable([1], long);
 		const id = ids[0] as string;
 		const receipt = receiptFor(h, runId, id);
-		const batch = h.controller.takeReviewAttachment("review-call");
+		const batch = h.controller.takeReviewAttachment("review-call", "new")?.text;
 		expect(receiptsIn(batch)).toEqual([receipt]);
 		expect(batch).toContain(`agent://${spawnKeys[0]}`);
 		expect(batch).not.toContain("END");
@@ -747,7 +748,7 @@ describe("answer review batches", () => {
 		const { h, runId, ids } = await reviewable([9], answer);
 		const expected = ids.map(id => receiptFor(h, runId, id)).sort();
 		const batches: string[][] = [];
-		for (let batch = h.controller.takeReviewAttachment("review-call"); batch !== undefined; batch = h.controller.takeReviewAttachment("review-call")) {
+		for (let batch = h.controller.takeReviewAttachment("review-call", "new")?.text; batch !== undefined; batch = h.controller.takeReviewAttachment("review-call", "new")?.text) {
 			batches.push(receiptsIn(batch));
 			expect(batches.length).toBeLessThanOrEqual(ids.length);
 		}
@@ -764,14 +765,14 @@ describe("answer review batches", () => {
 		const message = h.sent.at(-1) ?? "";
 		expect(message).toContain(`${ids.length} reviewable submissions`);
 		expect(message).toContain(`${batches.length} review tasks`);
-		expect(receiptsIn(h.controller.takeReviewAttachment("review-call")).length).toBe(batches[0]?.length);
+		expect(receiptsIn(h.controller.takeReviewAttachment("review-call", "new")?.text).length).toBe(batches[0]?.length);
 		await h.controller.finish("interrupted");
 	});
 
 	test("a batch handed to a reviewer still running is not re-offered when the next round starts", async () => {
 		const answer = `Authentication is turned off. ${"Login is not required anywhere. ".repeat(160)}`;
 		const { h, agents, ids } = await reviewable([9], answer);
-		const first = receiptsIn(h.controller.takeReviewAttachment("review-call"));
+		const first = receiptsIn(h.controller.takeReviewAttachment("review-call", "new")?.text);
 		agents.push(agentEntry({ id: "RevBusy", name: h.config.roles.reviewer?.agent ?? "storm-reviewer", role: "reviewer", state: "running", requests: 1, lastActivityAt: SUBMITTED }));
 		const before = h.sent.length;
 		await h.turn();
@@ -779,7 +780,7 @@ describe("answer review batches", () => {
 		await until(() => h.sent.length > before);
 		expect(h.sent.at(-1)).toContain(`${ids.length - first.length} reviewable submissions`);
 		const rest: string[] = [];
-		for (let batch = h.controller.takeReviewAttachment("review-call"); batch !== undefined; batch = h.controller.takeReviewAttachment("review-call")) rest.push(...receiptsIn(batch));
+		for (let batch = h.controller.takeReviewAttachment("review-call", "new")?.text; batch !== undefined; batch = h.controller.takeReviewAttachment("review-call", "new")?.text) rest.push(...receiptsIn(batch));
 		expect(rest).toHaveLength(ids.length - first.length);
 		for (const receipt of first) expect(rest).not.toContain(receipt);
 		await h.controller.finish("interrupted");
@@ -810,6 +811,143 @@ describe("answer review batches", () => {
 		expect(row(h, foreign)?.state).toBe("reviewable");
 		for (const id of good) expect(row(h, id)).toMatchObject({ state: "accepted", origin: "review" });
 		expect(h.controller.active()?.runId).toBe(runId);
+		await h.controller.finish("interrupted");
+	});
+});
+
+describe("answers on sealed sources through the run", () => {
+	const SUBMITTED = T0 + 10;
+	const limitResult = (extra: Partial<PlanLaneResult> = {}): PlanLaneResult => ({ id: "limit", kind: "answer", criterion: "states the documented limit", ...extra });
+	const limitPlan = (result: PlanLaneResult): RunPlan =>
+		planFor([{ name: "read", kind: "explore", role: "explorer", goal: "Find the documented limit", results: [result] }], { explorer: 1 });
+
+	/** One answer citing a seal the producer itself wrote, settled through the controller. */
+	async function sealedAnswer(kind: "web" | "git", result: PlanLaneResult): Promise<{ h: FakeSession; agents: AgentEntry[]; runId: string; anchor: string }> {
+		const agents: AgentEntry[] = [];
+		const h = fakeSession({ root, agents, tree, now: () => SUBMITTED });
+		const runId = await h.start({ task: "t", rounds: 2 });
+		const plan = limitPlan(result);
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = await admit(h, plan, agents, "read");
+		const sealed = await sealSource({
+			sessionDir: h.sessionDir, runId, lane: "read", agentId: spawnKey, toolCallId: "call-1", kind,
+			body: "Guide\nlimit: 42\n", truncated: false,
+			origin: kind === "web" ? { url: "https://docs.example.com/guide", finalUrl: "https://docs.example.com/guide" } : { argv: ["show", "HEAD:guide.md"], exitCode: 0 },
+		});
+		if (sealed.kind !== "sealed") throw new Error("not sealed");
+		const ref = `source://${sealed.meta.id}`;
+		await answerAttempt(h, runId, "read", spawnKey, "a1", `limit: 42 (${ref}:2)`, [{ path: ref, line: 2 }]);
+		return { h, agents, runId, anchor: `${ref}:2` };
+	}
+
+	test("a web answer without an origin goes only to a new reviewer task, never a shell reviewer's follow-up", async () => {
+		const { h, agents, runId, anchor } = await sealedAnswer("web", limitResult());
+		expect(row(h, "limit")?.state).toBe("reviewable");
+		expect(h.controller.externalReviewsPending()).toBe(1);
+		expect(h.controller.takeReviewAttachment("follow-1", "has")).toBeUndefined();
+		const attached = h.controller.takeReviewAttachment("task-1", "new");
+		expect(attached?.external).toBe(true);
+		expect(attached?.text).toContain(`Cited source: ${anchor}, a web page snapshot`);
+		expect(attached?.text).toContain("Judge only against this sealed snapshot");
+		expect(attached?.text).toContain(path.join(h.sessionDir, "state", "sources", runId));
+		expect(attached?.text).not.toContain("Guide\nlimit: 42");
+		// The reviewer judges the seal; its scoped verdict re-checks the seal, not the page.
+		agents.push(verdict(h, SUBMITTED + 5, true, [scopedEntry("limit", receiptFor(h, runId, "limit"), "correct", anchor)]));
+		await h.turn();
+		expect((await readRun(h.sessionDir, runId))?.results?.find(item => item.id === "limit")).toMatchObject({ state: "accepted", origin: "review" });
+	});
+
+	test("a review round whose answers all cite outside text gives the tree review a reviewer task of its own", async () => {
+		const agents: AgentEntry[] = [];
+		const h = fakeSession({ root, agents, tree, now: () => SUBMITTED });
+		const runId = await h.start({ task: "t", rounds: 2 });
+		const target = "fix.txt";
+		const plan = planFor([
+			{ name: "read", kind: "explore", role: "explorer", goal: "Find the documented limit", results: [limitResult()] },
+			{ name: "write", kind: "code", role: "implementer", files: [target], results: [{ id: "fix", kind: "change", criterion: "fix.txt holds the fix", path: target }] },
+		], { explorer: 1, implementer: 1 });
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = await admit(h, plan, agents, "read");
+		const sealed = await sealSource({
+			sessionDir: h.sessionDir, runId, lane: "read", agentId: spawnKey, toolCallId: "call-1", kind: "web",
+			body: "Guide\nlimit: 42\n", truncated: false, origin: { url: "https://docs.example.com/guide", finalUrl: "https://docs.example.com/guide" },
+		});
+		if (sealed.kind !== "sealed") throw new Error("not sealed");
+		await answerAttempt(h, runId, "read", spawnKey, "a1", `The guide sets the limit at forty-two (source://${sealed.meta.id}:2)`, [{ path: `source://${sealed.meta.id}`, line: 2 }]);
+		// The director's own edit leaves the change reviewable on the tree: the round's tree review has a brief.
+		await writeFile(path.join(root, target), "fixed\n");
+		await h.controller.refreshDirectorTree(runId);
+		expect(row(h, "limit")?.state).toBe("reviewable");
+		expect(row(h, "fix")?.state).toBe("reviewable");
+		const before = h.sent.length;
+		await h.turn();
+		h.timers.fire();
+		await until(() => h.sent.length > before);
+		const message = h.sent[before] ?? "";
+		expect(message).toContain("[storm:review]");
+		expect(message).toContain("Send `storm-reviewer` 2 review tasks this round, one for the tree review and one per batch.");
+		// The first new task takes the tree brief and keeps its shell; the outside-text answer waits for the next one.
+		const first = h.controller.takeReviewAttachment("task-1", "new");
+		expect(first).toMatchObject({ external: false });
+		expect(first?.text).toContain("[storm:review]");
+		expect(first?.text).not.toContain("Cited source:");
+		const second = h.controller.takeReviewAttachment("task-2", "new");
+		expect(second?.external).toBe(true);
+		expect(second?.text).toContain("Cited source:");
+		expect(second?.text).not.toContain("[storm:review]");
+		await h.controller.finish("interrupted");
+	});
+
+	test("a git answer is local: a shell reviewer's follow-up takes it", async () => {
+		const { h } = await sealedAnswer("git", limitResult({ criterion: "states the limit in prose" }));
+		// A typed match on a git seal is accepted by machine; prose goes to the ordinary reviewer.
+		expect(row(h, "limit")?.state).toBe("accepted");
+		await h.controller.finish("interrupted");
+		const prose = await sealedAnswerProse();
+		expect(prose.h.controller.externalReviewsPending()).toBe(0);
+		const attached = prose.h.controller.takeReviewAttachment("follow-1", "has");
+		expect(attached).toMatchObject({ external: false });
+		expect(attached?.text).toContain("a git query output");
+		await prose.h.controller.finish("interrupted");
+	});
+
+	/** A git-sealed prose answer: reviewable, and local. */
+	async function sealedAnswerProse(): Promise<{ h: FakeSession }> {
+		const agents: AgentEntry[] = [];
+		const h = fakeSession({ root, agents, tree, now: () => SUBMITTED });
+		const runId = await h.start({ task: "t", rounds: 2 });
+		const plan = limitPlan(limitResult());
+		expect(await h.controller.setPlan(h.ctx, plan)).toEqual({ ok: true });
+		const spawnKey = await admit(h, plan, agents, "read");
+		const sealed = await sealSource({
+			sessionDir: h.sessionDir, runId, lane: "read", agentId: spawnKey, toolCallId: "call-1", kind: "git",
+			body: "Guide\nlimit: 42\n", truncated: false, origin: { argv: ["show"], exitCode: 0 },
+		});
+		if (sealed.kind !== "sealed") throw new Error("not sealed");
+		await answerAttempt(h, runId, "read", spawnKey, "a1", `The guide documents a limit of forty-two (source://${sealed.meta.id}:2)`, [{ path: `source://${sealed.meta.id}`, line: 2 }]);
+		expect(row(h, "limit")?.state).toBe("reviewable");
+		return { h };
+	}
+
+	test("a web answer under its origin is accepted by machine and carried into a continued run; a deleted seal reopens it", async () => {
+		const result = limitResult({ origin: "https://docs.example.com/guide" });
+		const { h, runId: oldRunId } = await sealedAnswer("web", result);
+		const accepted = row(h, "limit");
+		expect(accepted).toMatchObject({ state: "accepted", proof: { item: { citation: { source: { kind: "web", where: "https://docs.example.com/guide" } } } } });
+		const old = await h.controller.finish("interrupted");
+		await noteResumePointer(h.sessionDir, { repoId: h.repo.repoId, root: h.repo.root }, old!);
+		const runId = await h.start({ task: "carry on", resumeOf: oldRunId, rounds: 1 });
+		expect(row(h, "limit")).toMatchObject({ state: "accepted", restoredFrom: oldRunId });
+		const id = parseSourceRef(accepted?.proof?.item.citation?.path) as string;
+		// The seal now lives in the continued run's own store too, bytes unchanged.
+		expect(await readSource(h.sessionDir, runId, id)).toMatchObject({ kind: "source", meta: { runId, carriedFrom: oldRunId } });
+		const resumed = await h.controller.finish("interrupted");
+		await noteResumePointer(h.sessionDir, { repoId: h.repo.repoId, root: h.repo.root }, resumed!);
+		await rm(path.join(h.sessionDir, "state", "sources", runId), { recursive: true });
+		await h.start({ task: "again", resumeOf: runId, rounds: 1 });
+		const reopened = row(h, "limit");
+		expect(reopened?.state).not.toBe("accepted");
+		expect(reopened?.reason).toContain("지워졌습니다");
 		await h.controller.finish("interrupted");
 	});
 });

@@ -101,6 +101,35 @@ function sourceRef(result: RunResult): string | undefined {
 	return relativeRef(item?.path) ?? relativeRef(result.proof?.artifact?.path);
 }
 
+const SEALED_KIND_LABEL: Readonly<Record<string, string>> = { git: "git 조회", web: "웹 스냅샷", search: "검색 결과", shell: "명령 출력" };
+
+/** The fixed sentence a row standing on a seal carries: what was judged is the snapshot, not what is there now. */
+export const SEALED_SNAPSHOT_NOTE = "판정 근거는 봉인한 시각의 스냅샷이며 지금과 같다는 보장은 아닙니다.";
+
+/** `YYYY-MM-DD HH:MM` in local time, or undefined for a value that is no time. */
+function minuteText(value: string): string | undefined {
+	const at = new Date(value);
+	if (!Number.isFinite(at.getTime())) return undefined;
+	const two = (n: number): string => String(n).padStart(2, "0");
+	return `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())}`;
+}
+
+/**
+ * What a row's sealed anchor was, when the proof recorded one: kind, where it came from (as Storm cleaned or quoted
+ * it), when it was sealed and whether it was cut. Never the body.
+ */
+function sealedRef(result: RunResult): string | undefined {
+	const source = result.proof?.item?.citation?.source;
+	if (source === undefined || typeof source !== "object" || source === null) return undefined;
+	const kind = typeof source.kind === "string" ? SEALED_KIND_LABEL[source.kind] : undefined;
+	if (kind === undefined) return undefined;
+	const where = bounded(source.where, 120);
+	const at = typeof source.capturedAt === "string" ? minuteText(source.capturedAt) : undefined;
+	return [kind, where === "" ? undefined : where, at === undefined ? undefined : `${at} 봉인`, source.truncated === true ? "앞부분만 봉인" : "잘림 없음"]
+		.filter((part): part is string => part !== undefined)
+		.join(" · ");
+}
+
 /** One ledger row as the surfaces read it; the label is human-facing and the id remains the precise reference. */
 export interface ResultRow {
 	readonly id: string;
@@ -123,6 +152,8 @@ export interface ResultRow {
 	readonly attempt?: string;
 	/** Safe workspace-relative source reference, when the proof recorded one. */
 	readonly source?: string;
+	/** The sealed source behind `source` (`source://…`): kind, origin, seal time, cut or not. Never its body. */
+	readonly sealed?: string;
 	/** The accepted evidence is a retained artifact outside the target, never a tree change (row 1). */
 	readonly kept: boolean;
 	/** Safe digest-bound reference to the retained source: form, file name, digest prefix. Never an absolute path. */
@@ -211,6 +242,7 @@ function rowOf(run: Pick<RunRecord, "plan">, value: unknown, runningLanes: Reado
 			: undefined;
 	const attempt = typeof result.attemptId === "string" && ATTEMPT_REF.test(result.attemptId) ? result.attemptId : undefined;
 	const source = sourceRef(result);
+	const sealed = sealedRef(result);
 	// A row accepted as an artifact of an isolated lane is retained even when an old record lost its bound source; the
 	// kind comes from the stored contract, else the plan in force. Keyed lookups, so no per-row plan scan.
 	const lanePlan = result.lane === undefined ? undefined : planned.byLane.get(result.lane);
@@ -236,6 +268,7 @@ function rowOf(run: Pick<RunRecord, "plan">, value: unknown, runningLanes: Reado
 		...(unblock === undefined ? {} : { unblock }),
 		...(attempt === undefined ? {} : { attempt }),
 		...(source === undefined ? {} : { source }),
+		...(sealed === undefined ? {} : { sealed }),
 		kept,
 		...(capture === undefined ? {} : { capture }),
 	};
@@ -278,7 +311,8 @@ export function resultRowText(row: ResultRow, options: ResultRowTextOptions = {}
 	const capture = row.capture === undefined ? "" : ` · ${RETAINED_LABEL}: ${row.capture}`;
 	const unblock = row.state === "accepted" || row.unblock === undefined ? "" : ` · 해소: ${row.unblock}`;
 	const head = `${label}${reference}${lane}${options.includeState === false || row.excluded ? "" : ` ${row.stateLabel}`}${scope}${marker}${attempt}${source}${capture}`;
-	const detail = `${reason}${unblock}`;
+	const sealed = row.sealed === undefined ? "" : `근거: ${row.sealed}. ${SEALED_SNAPSHOT_NOTE}`;
+	const detail = [`${reason}${unblock}`, sealed].filter(part => part !== "").join(" · ");
 	return detail === "" ? head : `${head} — ${detail}`;
 }
 
@@ -445,6 +479,7 @@ export function resultProgress(run: ResultSnapshot): ResultProgress {
 				row.unblock,
 				row.attempt,
 				row.source,
+				row.sealed,
 				row.kept,
 				row.capture,
 				row.remedy,

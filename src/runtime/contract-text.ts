@@ -117,7 +117,7 @@ export const INTEGRATION_SELECTION_NOTE = "격리 후보는 디렉터가 live �
 export const ISOLATED_ARTIFACT_RULE = `artifact: 이 시도에 결속된 보존 산출물 안에서 path를 읽습니다. ${RETAINED_SOURCE_NOTE} 요구 문자열은 그 파일 내용에, 패치라면 추가된 줄에 있어야 합니다.`;
 const ARTIFACT_SHARED_RULE =
 	"artifact: 공유 작업 트리에서는 change와 같게 기준선과 비교해 판정하며 path가 있어야 합니다. path가 없으면 인정되지 않습니다.";
-const ANSWER_RULE = `answer: 답에 근거 위치를 path:line 형식으로 적으세요(예: ${CITATION_EXAMPLE}). Storm이 인용한 줄을 다시 읽고, 답 전체가 그 줄과 같거나 답이 값 하나(숫자, true/false, null, 따옴표 문자열, 키: 값)이고 그 줄의 값과 같을 때만 기계로 인정합니다. 서술형 답이나 기계로 확인하지 못하는 답은 리뷰어가 판정합니다. ${CITATION_ALIAS_FORMS} 형식도 같은 위치로 읽고, 범위는 첫 줄을 기준으로 읽습니다. 읽을 수 없는 위치만 인용하면 인정되지 않고, 결과에 path가 있으면 그 경로를 인용해야 합니다. 요구 내용이 있는 결과는 인용한 줄에 그 내용이 있어야 하며, 답의 숫자·true/false 값이 어긋나면 인정되지 않습니다.`;
+const ANSWER_RULE = `answer: 답에 근거 위치를 path:line 형식으로 적으세요(예: ${CITATION_EXAMPLE}). Storm이 인용한 줄을 다시 읽고, 답 전체가 그 줄과 같거나 답이 값 하나(숫자, true/false, null, 따옴표 문자열, 키: 값)이고 그 줄의 값과 같을 때만 기계로 인정합니다. 서술형 답이나 기계로 확인하지 못하는 답은 리뷰어가 판정합니다. ${CITATION_ALIAS_FORMS} 형식도 같은 위치로 읽고, 범위는 첫 줄을 기준으로 읽습니다. Storm이 봉인했다고 알린 출처(git 조회, 웹 읽기, 검색, 명령 출력)는 source://id:줄 로 인용합니다. git은 파일처럼, 웹은 결과에 origin이 있고 그 주소 아래일 때만 기계로 인정하고, 검색과 명령 출력은 리뷰어가 판정합니다. 읽을 수 없는 위치만 인용하면 인정되지 않고, 결과에 path가 있으면 그 경로를, origin이 있으면 그 주소 아래 웹 출처를 인용해야 합니다. 요구 내용이 있는 결과는 인용한 줄에 그 내용이 있어야 하며, 답의 숫자·true/false 값이 어긋나면 인정되지 않습니다.`;
 const CHECK_RULE =
 	"검사: 이름이 붙은 승인된 검사를 Storm이 직접 실행해 통과해야 합니다. 통과하지 못했거나 아직 실행되지 못했으면 인정되지 않습니다.";
 
@@ -177,7 +177,7 @@ export function escapeInvisible(text: string): string {
 }
 
 /** One field as a JSON string literal that cannot carry a newline, a control character or a raw bracket header in any bracket or width form. */
-function quote(value: string): string {
+export function quote(value: string): string {
 	return Array.from(JSON.stringify(value), char => {
 		const code = char.codePointAt(0) ?? 0;
 		return INVISIBLE_RANGES.some(([from, to]) => code >= from && code <= to) || BRACKET_PUNCTUATION.test(char) ? unicodeEscape(code) : char;
@@ -236,6 +236,7 @@ function resultLines(result: PlanLaneResult, options: LaneContractOptions, caps:
 	const judge = resultJudge(result, { isolated: options.isolated, laneHasFiles });
 	const head = [`- id: ${quote(result.id)}`, `종류: ${result.kind}`];
 	if (path !== undefined) head.push(`경로: ${pathValue(path, caps)}`);
+	if (result.origin !== undefined) head.push(`출처 주소: ${shown(result.origin, 256, caps.pathBytes).text}`);
 	if (result.check !== undefined) head.push(`검사: ${shown(result.check, caps.nameChars, 160).text}`);
 	if (judge !== "cited") head.push(`판정: ${JUDGE_TEXT[judge]}`);
 	const lines = [head.join(", ")];
