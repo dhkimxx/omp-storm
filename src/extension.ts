@@ -407,6 +407,10 @@ interface AgentAuthority {
 const agentAuthorities = new Map<string, AgentAuthority>();
 /** New reviewer items (`runId\0handle`) that carry answers standing on outside text: admitted without a shell. */
 const shelllessReviewers = new Set<string>();
+/** Whether a planned lane's worker seals what it reads from outside the tree: only a lane that declares an answer. */
+function sealsFor(plan: RunPlan | undefined, laneName: string): boolean {
+	return plan?.lanes.some(lane => lane.name === laneName && (lane.results ?? []).some(result => result.kind === "answer")) === true;
+}
 /** Why a reviewer item carrying outside-text answers did not start: the run that handed them out is no longer open. */
 const EXTERNAL_REVIEWER_ORPHANED =
 	"외부 출처 답을 실은 리뷰어 task인데 그 답을 넘긴 실행이 이미 닫혀, 셸 없는 읽기 자리로 시작할 수 없어 시작하지 않았습니다(기록 규칙).";
@@ -5712,6 +5716,9 @@ export default function storm(pi: ExtensionAPI, options: StormOptions = {}): voi
 			if (resolved.kind !== "authorized") return undefined;
 			const { lane, runId } = resolved.authority;
 			if (lane === undefined || runId !== ledger.runId) return undefined;
+			// Only an answer can cite a seal: a lane that declares none (an implementer's builds and tests) seals nothing,
+			// so its commands neither fill the run's seal bound nor add a notice to every result.
+			if (!sealsFor(ledger.plan, lane)) return undefined;
 			const notice = await captureSource(
 				{ toolName: event.toolName, toolCallId: event.toolCallId, input: event.input, content: event.content, details: event.details, isError: event.isError },
 				{ sessionDir: ledger.sessionDir, runId: ledger.runId, lane, agentId: ctx.agent.id },

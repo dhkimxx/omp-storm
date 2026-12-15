@@ -4350,6 +4350,36 @@ describe("sealed sources", () => {
 		await omp.emit("session_shutdown", {}, main);
 	}, 15_000);
 
+	test("a lane that declares no answer seals nothing: an implementer's commands carry no notice", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const child = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		await omp.command("fix the file", main);
+		expect(await omp.tool({
+			action: "plan",
+			plan: {
+				lanes: [{ name: "build", kind: "code", role: "implementer", files: ["a.txt"], goal: "Write a.txt", results: [{ id: "a", kind: "change", criterion: "a.txt holds the fix", path: "a.txt" }] }],
+				workers: { implementer: 1 },
+			},
+		}, main)).toBe("ok");
+		const placed = await omp.emit("tool_call", { toolName: "task", toolCallId: "call_build", input: { agent: "storm-implementer", name: "build", task: "Write a.txt" } }, main);
+		expect(verdict(placed)).toBe("pass");
+		const handle = placedName(placed, "build");
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-implementer", handle), main))).toMatch(/^route:/);
+		const worker = child.ctx(sub(handle, "storm-implementer"));
+		await child.emit("before_agent_start", { systemPrompt: [] }, worker);
+		for (const [index, result] of [
+			{ toolName: "bash", input: { command: "npm test" }, content: [{ type: "text", text: "ok\n" }], details: {} },
+			{ toolName: "read", input: { path: "https://docs.example.com/guide" }, content: [{ type: "text", text: "Guide\n" }], details: { kind: "url", url: "https://docs.example.com/guide", finalUrl: "https://docs.example.com/guide", contentType: "text/html", method: "GET", truncated: false, notes: [] } },
+		].entries()) {
+			expect(await child.emit("tool_result", { ...result, toolCallId: `r_${index}`, isError: false }, worker)).toBeUndefined();
+		}
+		const sessionDir = (await loadProjectState(project.env)).sessionDir;
+		expect(existsSync(path.join(sessionDir, "state", "sources"))).toBe(false);
+		await omp.emit("session_shutdown", {}, main);
+	}, 15_000);
+
 	test("a reviewer that read outside text gets no shell back when the next run writes to it", async () => {
 		await approve(TEAM);
 		const omp = fakeOmp(project);
