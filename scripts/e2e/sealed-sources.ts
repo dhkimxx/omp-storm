@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Sealed sources (0.42.0), real host: a disposable git checkout, an isolated HOME/profile, the pinned omp 19.2.1, the
+ * Sealed sources (0.41.0), real host: a disposable git checkout, an isolated HOME/profile, the pinned omp 19.2.1, the
  * local fake LLM and a local page server. No paid model calls, no outside network.
  *
  * A planned worker reads a web page with omp's own `read`. Storm seals what the worker was shown in the session store
