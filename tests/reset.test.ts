@@ -7,6 +7,7 @@ import { lastTeamPath } from "../src/approval/last-team.ts";
 import { approveAndSave, type FlowEnv, resetFlow } from "../src/flows.ts";
 import { appendRunIndex, readRunIndex } from "../src/runtime/run-index.ts";
 import { writeRun } from "../src/runtime/run.ts";
+import { sealSource } from "../src/runtime/sources.ts";
 import { loadProjectState, type ProjectState } from "../src/state.ts";
 import { runRecord } from "./fixtures.ts";
 import { exec, gitRepo, makeProject, pick, scriptedUi, TEAM, type TestProject, withSession } from "./support.ts";
@@ -270,6 +271,21 @@ describe("/storm reset", () => {
 		expect(f.notes.at(-1)).toContain("지난번 팀 추천을 지웠습니다");
 		expect(f.notes.at(-1)).not.toContain("팀 설정과 기록");
 		expect(f.notes.at(-1)).not.toContain("세션의 Storm 데이터");
+	});
+
+	test("sealed sources are named in the list and go with the session's store", async () => {
+		const state = await seed();
+		const sealed = await sealSource({
+			sessionDir: state.sessionDir, runId: "run-20261120-090000-aaaa", lane: "look", agentId: "Look", toolCallId: "c1",
+			kind: "web", body: "limit: 42\n", truncated: false, origin: { url: "https://docs.example.com/guide", finalUrl: "https://docs.example.com/guide" },
+		});
+		expect(sealed.kind).toBe("sealed");
+		const f = scriptedUi([RESET]);
+		expect(await resetFlow(env, f.ui)).toBe(true);
+		const markdown = f.selects[0]?.markdown ?? "";
+		expect(markdown).toContain("봉인한 출처");
+		expect(markdown).not.toContain("그 밖의 이 세션 Storm 작업 파일");
+		expect(existsSync(path.join(state.sessionDir, "state", "sources"))).toBe(false);
 	});
 
 	test("the session's own list names only what exists", async () => {

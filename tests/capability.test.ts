@@ -9,6 +9,7 @@ import {
 	lanePolicy,
 	parseToolsFrontmatter,
 	pathsOverlap,
+	readLaneAllows,
 	readOnlyTool,
 	scopesOverlap,
 	shellReader,
@@ -347,5 +348,54 @@ describe("R3: a persisted policy may not be wider than the authority the placeme
 
 	test("a blocked policy is never covered", () => {
 		expect(authorityCovers({ kind: "unknown" }, { kind: "blocked", reason: "blocked" })).toBe(false);
+	});
+});
+
+describe("isolated read lanes", () => {
+	const explore = lane({ name: "survey", kind: "explore", role: "explorer" });
+	const review = lane({ name: "check", kind: "review", role: "reviewer" });
+
+	test("a read lane in its own checkout is private and keeps the read rule, whatever its definition may otherwise do", () => {
+		for (const tools of [
+			["read", "grep", "storm_git", "bash"],
+			// The shipped quick definition: its write tools are refused at the boundary, so it may run as a reader.
+			["read", "find", "grep", "glob", "storm_git", "web_search", "write", "edit", "bash", "todo", "wait"],
+			["read", "bash", "eval"],
+		]) {
+			for (const auto of [false, true]) {
+				expect(lanePolicy({ lane: explore, tools, isolated: true, auto })).toEqual({ kind: "private", reason: "격리 체크아웃의 읽기 레인", read: true });
+			}
+		}
+		expect(lanePolicy({ lane: review, tools: ["read", "bash"], isolated: true, auto: false })).toMatchObject({ kind: "private", read: true });
+	});
+
+	test("a tool the boundary cannot judge blocks the isolated read lane instead of running it blind", () => {
+		for (const tools of [["read", "bash", "lsp"], ["read", "mcp_x"], undefined]) {
+			const policy = lanePolicy({ lane: explore, tools, isolated: true, auto: false });
+			expect(policy.kind).toBe("blocked");
+			expect(policy.reason).toContain("'survey'");
+		}
+		expect(lanePolicy({ lane: explore, tools: undefined, isolated: true, auto: false }).reason).toContain("도구 목록 없음");
+	});
+
+	test("a writer, a change obligation or an unplanned isolated task keeps the plain private checkout", () => {
+		const change = lane({ kind: "explore", role: "explorer", files: ["a.md"], results: [{ id: "c", kind: "change", criterion: "x", path: "a.md" }] });
+		for (const policy of [
+			lanePolicy({ lane: lane({ files: ["a.ts"] }), tools: ["read", "edit", "bash"], isolated: true, auto: false }),
+			lanePolicy({ lane: change, tools: ["read", "bash"], isolated: true, auto: false }),
+			lanePolicy({ lane: undefined, tools: ["read", "bash"], isolated: true, auto: false }),
+		]) {
+			expect(policy).toEqual({ kind: "private", reason: "격리 체크아웃의 사적 산출물" });
+		}
+	});
+
+	test("the boundary lets an isolated read lane read and run commands, and nothing that edits, evaluates or is unknown", () => {
+		const policy = lanePolicy({ lane: explore, tools: ["read", "bash", "write", "eval"], isolated: true, auto: false });
+		for (const tool of ["read", "grep", "storm_git", "web_search", "bash"]) expect(readLaneAllows(policy, tool)).toBe(true);
+		for (const tool of ["write", "edit", "eval", "lsp", "mcp_x", "ast_edit"]) expect(readLaneAllows(policy, tool)).toBe(false);
+		// The plain private checkout and a writer keep every tool; a shell-less read lane keeps the shell refused.
+		expect(readLaneAllows({ kind: "private", reason: "x" }, "edit")).toBe(true);
+		expect(readLaneAllows({ kind: "read", reason: "x" }, "bash")).toBe(false);
+		expect(readLaneAllows({ kind: "read", reason: "x", shell: true }, "bash")).toBe(true);
 	});
 });

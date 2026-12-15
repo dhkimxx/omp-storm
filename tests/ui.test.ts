@@ -1090,6 +1090,33 @@ describe("accepting on a small terminal", () => {
 		expect(host.overlays).toBe(0);
 	});
 
+	test("on 40 rows the first card of a git repository still fits with the start check and its web search line", async () => {
+		await gitRepo(project.root);
+		const dialog = await setupDialog({
+			...env,
+			tui: true,
+			preflightHost: () => ({
+				modes: () => undefined,
+				isolation: async () => ({ enabled: true, apply: false }),
+				maxConcurrency: () => 4,
+				workerThreads: () => 4,
+				credentials: async selectors => ({ ok: new Set(selectors.map(s => s.toLowerCase())), slow: new Set() }),
+				integration: false,
+				webSearch: () => ({ read: true, role: "openrouter/perplexity/sonar-pro" }),
+			}),
+		});
+		expect(dialog.context.markdown).toContain("시작 전 점검");
+		// On this card the web line is a part of the folded settings line, not a row of its own.
+		const folded = dialog.context.markdown.split("\n").find(line => line.startsWith("- 그 밖의 설정(기본값)"));
+		expect(folded).toContain("웹 검색 omp web 역할(openrouter/perplexity/sonar-pro) · 팀 승인 밖, 비용은 합계에 셈");
+		expect(dialog.context.markdown).not.toContain("- 웹 검색:");
+		const host = fakeHost({ mode: "tui", hasUI: true, rows: 40, answers: [APPROVE] });
+		expect(await createUiPort(host.pi, host.ctx).select(dialog.title, dialog.options, dialog.context)).toBe(APPROVE);
+		expect(host.selects).toHaveLength(1);
+		expect(host.selects[0]?.options[0]).toBe(APPROVE);
+		expect(host.overlays).toBe(0);
+	});
+
 	test("on 40 rows the first card of a TUI session on a git repository fits too, its scope line first", async () => {
 		await gitRepo(project.root);
 		const dialog = await setupDialog({ ...env, tui: true });

@@ -111,7 +111,8 @@ describe("what is not said", () => {
 	test("each refusal stays short enough to read on every refusal", () => {
 		const unmet = block("result", view({ results: [answer({ reason: "검증 가능한 출처를 인용하지 않았습니다." })] }));
 		const reviewable = block("result", view({ results: [answer({ state: "reviewable" })] }));
-		expect(unmet.length).toBeLessThan(300);
+		// Re-measured when the sealed-source form (source://id:줄) joined path:line as a second citation form.
+		expect(unmet.length).toBeLessThan(310);
 		expect(reviewable.length).toBeLessThan(260);
 	});
 });

@@ -320,7 +320,7 @@ function conflict(known: readonly RequirementIdentity[], plan: RunPlan): string 
 			const identity = resultContractIdentity(result);
 			const before = byId.get(result.id);
 			if (before !== undefined && before !== identity) {
-				return `결과 id '${result.id}'의 계약(kind·criterion·path·contains·check)이 이전과 다릅니다. 같은 id로 기존 요구를 바꾸거나 약화할 수 없습니다. 담당 레인을 옮기는 것은 같지만, 실제 범위 변경은 새 id로 내고 사용자가 새 실행에서 승인해야 합니다.`;
+				return `결과 id '${result.id}'의 계약(kind·criterion·path·contains·check·origin)이 이전과 다릅니다. 같은 id로 기존 요구를 바꾸거나 약화할 수 없습니다. 담당 레인을 옮기는 것은 같지만, 실제 범위 변경은 새 id로 내고 사용자가 새 실행에서 승인해야 합니다.`;
 			}
 		}
 	}

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
 	buildRoundMessage,
+	EXTERNAL_REVIEW_ROUTE,
 	END_STATUS,
 	endLabel,
 	type CoverageCheck,
@@ -1004,6 +1005,25 @@ describe("S3 directed result feedback", () => {
 		expect(batched(4, 2, 2)).not.toContain("at most");
 		// Without waiting answers the scoped single-answer instruction stands.
 		expect(buildRoundMessage({ runId: "run-3", round: 2, gate, reviewer: "storm-reviewer", answerReviews: { answers: 0, batches: 0, slots: 2 } })).toContain(receipt);
+	});
+
+	test("an answer on outside text is sent to a new reviewer task, which runs without a shell", () => {
+		const receipt = "0123456789abcdef0123456789abcdef";
+		const gate = gateOf([openRow({ state: "reviewable", kind: "answer", attempt: "job:Submit0:Submit0", review: { receipt, citation: "source://s0123456789:2", external: true } })], { reviewer: true });
+		const message = messageOf(gate, "storm-reviewer");
+		expect(message).toContain("start a new task for `storm-reviewer`");
+		expect(message).toContain(EXTERNAL_REVIEW_ROUTE);
+		expect(message).toContain('"citation": "source://s0123456789:2"');
+		const batched = buildRoundMessage({ runId: "run-3", round: 2, gate, reviewer: "storm-reviewer", answerReviews: { answers: 3, batches: 2, slots: 2, external: 1 } });
+		expect(batched).toContain("1 of them cites outside text.");
+		expect(batched).toContain(EXTERNAL_REVIEW_ROUTE);
+		// With every batch outside, the tree review takes a reviewer task of its own, counted with the batches.
+		const tree = buildRoundMessage({ runId: "run-3", round: 2, gate, reviewer: "storm-reviewer", answerReviews: { answers: 1, batches: 1, slots: 1, external: 1, treeTask: true } });
+		expect(tree).toContain("Send `storm-reviewer` 2 review tasks this round, one for the tree review and one per batch.");
+		expect(tree).toContain("Run at most 1 at once");
+		// A local seal (git) keeps the ordinary instruction.
+		const local = gateOf([openRow({ state: "reviewable", kind: "answer", attempt: "job:Submit0:Submit0", review: { receipt, citation: "source://s0123456789:2" } })], { reviewer: true });
+		expect(messageOf(local, "storm-reviewer")).not.toContain(EXTERNAL_REVIEW_ROUTE);
 	});
 
 	test("a reviewable answer without a scoped review receipt goes back to its producer, not to a reviewer", () => {

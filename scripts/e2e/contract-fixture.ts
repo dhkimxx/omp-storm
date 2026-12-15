@@ -19,6 +19,8 @@ export interface LaneResult {
 	path?: string;
 	contains?: string;
 	check?: string;
+	/** An answer's http(s) address prefix: only a sealed page under it is accepted by machine. */
+	origin?: string;
 }
 
 /** A prerequisite lane and the state its consumer needs. */

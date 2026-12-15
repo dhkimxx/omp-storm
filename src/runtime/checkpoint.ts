@@ -97,6 +97,7 @@ function contractText(contract: PlanLaneResult): string {
 		path: field(contract.path),
 		contains: field(contract.contains),
 		check: field(contract.check),
+		origin: field(contract.origin),
 	});
 }
 

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent";
 import type { ZodLikeSchema } from "@oh-my-pi/omptype/zod";
 import { isRecord, MAX_CHECK_NAME_LENGTH } from "../config/schema.ts";
-import { effectiveAgentTools, lanePolicy, shellReader, shellReaderWhy } from "../policy/capability.ts";
+import { effectiveAgentTools, lanePolicy, reviewLane, shellReader, shellReaderWhy } from "../policy/capability.ts";
 import {
 	LANE_NEEDS,
 	MAX_LANES,
@@ -90,7 +90,7 @@ const PLUGIN_AGENTS_DIR = fileURLToPath(new URL("../../agents/", import.meta.url
 
 const DESCRIPTION = `OMP Storm: plan, delegate, close approved work.
 - run {task}: queue the request, then end the turn.
-- plan {plan}: opens this turn's run. Lanes declare results; dependsOn waits for proof. A replan keeps name, kind, role, job, files and goal; progress is status only.
+- plan {plan}: opens this turn's run. Lanes declare results; dependsOn waits for proof. A replan keeps name, kind, role, job, files and goal; progress is status only. A replan may add lanes: explore first, add work lanes once known.
 - execute {lanes}: approved job lanes, not AI workers; exit and an exact stdout marker prove execution only.
 - status: team, approval, runs, approved jobs and this run's plan with each result's state.
 - continue: reopen a closed unfinished run once the user asked to go on; an open run continues with any user message.
@@ -157,6 +157,11 @@ function stormParams(z: Zod): StormToolSchema {
 												.string()
 												.optional()
 												.describe("approved check name"),
+											origin: z
+												.string()
+												.max(MAX_RESULT_PATH)
+												.optional()
+												.describe("answer: http(s) prefix of the sealed web page to cite"),
 										})
 										.strict(),
 								)
@@ -430,7 +435,7 @@ function writerOrderLine(config: StormConfig, plan: RunPlan, shadows: readonly S
 		seen.add(from);
 		return (after.get(from) ?? []).some(next => next === to || ordered(next, to, seen));
 	};
-	const writers: { name: string; exclusive: boolean; why: string }[] = [];
+	const writers: { name: string; exclusive: boolean; why: string; reader?: true }[] = [];
 	for (const lane of plan.lanes) {
 		if (lane.job !== undefined) continue;
 		const agent = config.roles[lane.role]?.agent ?? ROLES.find(role => role.id === lane.role)?.agent;
@@ -443,7 +448,7 @@ function writerOrderLine(config: StormConfig, plan: RunPlan, shadows: readonly S
 		});
 		if (policy.kind === "unknown") writers.push({ name: lane.name, exclusive: true, why: policy.reason });
 		// A read lane that may run commands (a review lane or any other) is ordered like an exclusive writer, so the plan says it runs alone.
-		else if (shellReader(policy)) writers.push({ name: lane.name, exclusive: true, why: shellReaderWhy(lane) });
+		else if (shellReader(policy)) writers.push({ name: lane.name, exclusive: true, why: shellReaderWhy(lane), ...(reviewLane(lane) ? {} : { reader: true as const }) });
 		else if (policy.kind === "paths") writers.push({ name: lane.name, exclusive: false, why: "" });
 	}
 	const serial = writers.filter(a =>
@@ -454,8 +459,17 @@ function writerOrderLine(config: StormConfig, plan: RunPlan, shadows: readonly S
 	const names = serial.map(writer => writer.name);
 	const shown = names.length > 4 ? `${names.slice(0, 4).join(", ")} 외 ${names.length - 4}개` : names.join(", ");
 	const whys = [...new Set(exclusive.map(writer => writer.why))].join("; ");
-	return `- 쓰기 순서: ${shown} 레인은 파일 목록과 무관하게 한 번에 하나씩 시작합니다(${whys}). 호출마다 쓰기 레인은 하나만 담고, 읽기 전용 레인은 함께 보내도 됩니다.`;
+	// A non-review read lane with a shell can run beside the others in its own checkout; the final review cannot be isolated.
+	const apart = exclusive.some(writer => writer.reader === true) ? ` ${SHELL_READER_ISOLATION_HINT}` : "";
+	return `- 쓰기 순서: ${shown} 레인은 파일 목록과 무관하게 한 번에 하나씩 시작합니다(${whys}). 호출마다 쓰기 레인은 하나만 담고, 읽기 전용 레인은 함께 보내도 됩니다.${apart}`;
 }
+
+/**
+ * How a read lane that runs commands gets out of the write order: its own checkout. It keeps its read rule there (read
+ * tools and the shell only) and needs omp isolation on with its merge off; the isolation line says when it is not.
+ */
+export const SHELL_READER_ISOLATION_HINT =
+	"셸이 있는 읽기 레인은 isolationReason을 붙이면 자기 격리 체크아웃에서 다른 레인과 함께 돕니다(읽기와 셸만 허용, omp 격리 켬·자동 적용 끔 필요).";
 
 /** Isolated lanes cannot start while omp isolation is off; only a proven `false` is reported, never an unknown. */
 function isolationOffLine(plan: RunPlan, enabled: boolean | undefined): string | undefined {

@@ -50,7 +50,10 @@ export type CheckStatus = "passed" | "failed" | "timed-out" | "cancelled" | "spa
 
 /** A bounded tail of one stream, with the real size so a caller can tell a short log from a cut one. */
 export interface CheckOutput {
-	/** Last at most `outputLimitBytes` of the stream, decoded as UTF-8; possibly starting inside a character. */
+	/**
+	 * Last at most `outputLimitBytes` of the stream, decoded as UTF-8; possibly starting inside a character. A process run
+	 * with `keep: "head"` keeps the first bytes here instead, possibly ending inside a character.
+	 */
 	tail: string;
 	totalBytes: number;
 	truncated: boolean;
@@ -231,6 +234,45 @@ class BoundedTail {
 	}
 }
 
+/** A bounded head of a byte stream: counts everything, retains only the start (a query's output reads from its top). */
+class BoundedHead {
+	private readonly chunks: Buffer[] = [];
+	private kept = 0;
+	total = 0;
+
+	constructor(private readonly limit: number) {}
+
+	add(chunk: Buffer): void {
+		this.total += chunk.length;
+		const room = this.limit - this.kept;
+		if (room <= 0) return;
+		const part = chunk.length <= room ? chunk : chunk.subarray(0, room);
+		this.chunks.push(Buffer.from(part));
+		this.kept += part.length;
+	}
+
+	result(): CheckOutput {
+		const kept = Buffer.concat(this.chunks, this.kept);
+		const truncated = this.total > this.kept;
+		return {
+			tail: this.kept === 0 ? "" : (truncated ? wholeUtf8Prefix(kept) : kept).toString("utf8"),
+			totalBytes: this.total,
+			truncated,
+		};
+	}
+}
+
+/** `bytes` without a UTF-8 sequence the cut left incomplete at its end, so a cut head never ends in a broken character. */
+export function wholeUtf8Prefix(bytes: Buffer): Buffer {
+	for (let back = 1; back <= Math.min(4, bytes.length); back++) {
+		const byte = bytes[bytes.length - back]!;
+		if ((byte & 0xc0) === 0x80) continue;
+		const need = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+		return need > back ? bytes.subarray(0, bytes.length - back) : bytes;
+	}
+	return bytes;
+}
+
 /** The child's own process group on POSIX: children a check starts die with it. */
 function signalChild(child: ChildProcess, signal: NodeJS.Signals): void {
 	const pid = child.pid;
@@ -303,6 +345,10 @@ export interface BoundedProcessInput {
 	signal?: AbortSignal;
 	/** Teardown and group-probe waits; the product's when absent (see `timings.ts`). */
 	timings?: StormTimings;
+	/** Which part of each stream is kept: the end (a check's log) by default, or the start (a query's answer). */
+	keep?: "head" | "tail";
+	/** Variables added to the inherited environment. */
+	env?: Readonly<Record<string, string>>;
 }
 
 export interface BoundedProcessResult {
@@ -340,8 +386,8 @@ export interface BoundedProcessResult {
 export function runBoundedProcess(input: BoundedProcessInput): Promise<BoundedProcessResult> {
 	const { argv, cwd, timeoutMs, outputLimitBytes, signal } = input;
 	const timings = input.timings ?? DEFAULT_TIMINGS;
-	const stdout = new BoundedTail(outputLimitBytes);
-	const stderr = new BoundedTail(outputLimitBytes);
+	const stdout = input.keep === "head" ? new BoundedHead(outputLimitBytes) : new BoundedTail(outputLimitBytes);
+	const stderr = input.keep === "head" ? new BoundedHead(outputLimitBytes) : new BoundedTail(outputLimitBytes);
 	const startedAt = new Date().toISOString();
 	const began = performance.now();
 	const { promise, resolve } = Promise.withResolvers<BoundedProcessResult>();
@@ -368,6 +414,7 @@ export function runBoundedProcess(input: BoundedProcessInput): Promise<BoundedPr
 	try {
 		child = spawn(executable, argv.slice(1), {
 			cwd,
+			...(input.env === undefined ? {} : { env: { ...process.env, ...input.env } }),
 			shell: false,
 			stdio: ["ignore", "pipe", "pipe"],
 			detached: process.platform !== "win32",

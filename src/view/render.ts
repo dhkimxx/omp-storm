@@ -358,7 +358,7 @@ function foldsAsDefault(field: string, config: StormConfig): boolean {
  * own line, then every default-valued setting with its value on one line. Nothing the config hash covers is left
  * out, so the summary can stand beside the approval selector on its own; it is only shorter.
  */
-export function renderTeamSummary(next: StormConfig, info?: InfoLine[]): string {
+export function renderTeamSummary(next: StormConfig, info?: InfoLine[], outside: readonly string[] = []): string {
 	const rows = diffRows(undefined, next, info !== undefined);
 	const out: string[] = [];
 	const folded = new Set<string>();
@@ -376,9 +376,10 @@ export function renderTeamSummary(next: StormConfig, info?: InfoLine[]): string 
 	for (const spec of ROLES) {
 		if (next.roles[spec.id] === undefined && !next.disabledRoles?.includes(spec.id)) out.push(`- ${spec.title} 모델: 없음(가까운 역할의 모델을 씁니다)`);
 	}
-	if (folded.size) {
+	// `outside`: facts beside the team that the hash does not cover (where web_search goes), folded into the same line.
+	if (folded.size || outside.length) {
 		const index = out.length;
-		const text = `- ${SUMMARY_DEFAULTS}: ${foldedText(folded, next).join(" · ")}`;
+		const text = folded.size ? `- ${SUMMARY_DEFAULTS}: ${[...foldedText(folded, next), ...outside].join(" · ")}` : `- ${outside.join(" · ")}`;
 		out.push(text);
 		info?.push({ index, spans: [{ text, tone: "muted" }] });
 	}
@@ -839,6 +840,8 @@ export function renderStatus(
 		}
 		const planless = planlessPlacementNote(outcome);
 		if (planless !== undefined) styled([{ text: planless, tone: "muted" }]);
+		const searches = webSearchLine(run.spend);
+		if (searches !== undefined) styled([{ text: `- ${searches}`, tone: "muted" }]);
 		if (run.plan) {
 			for (const line of isolationLaneLines(run.plan, run)) styled([{ text: line }], undefined, "status.warning");
 			const note = isolationNote(run.plan);
@@ -1200,6 +1203,20 @@ const END_REASON: Record<NonNullable<TrialView["endReason"]>, string> = {
 	budget: "예산 소진",
 };
 
+/**
+ * Where the run's `web_search` calls went, most used first: the provider and model omp reported. The line says these are
+ * the user's omp `web` role, not the team's approved models; undefined when the run made no search.
+ */
+export function webSearchLine(spend: RunSpendNote | undefined): string | undefined {
+	const counts = spend?.webSearches;
+	if (counts === undefined) return undefined;
+	const entries = Object.entries(counts).filter(([, n]) => Number.isSafeInteger(n) && n > 0).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+	if (entries.length === 0) return undefined;
+	const shown = entries.slice(0, 4).map(([label, n]) => `${visible(label === "unknown" ? "제공자 미확인" : label === "other" ? "그 밖" : label)} ${n}회`);
+	const more = entries.length > 4 ? ` 외 ${entries.length - 4}개` : "";
+	return `웹 검색: ${shown.join(", ")}${more} (omp web 역할, 팀 승인 밖)`;
+}
+
 /** A total Storm could not read whole says so: the figure is a floor, never presented as complete. */
 export const SPEND_FLOOR_NOTE = "(하한)";
 
@@ -1361,6 +1378,8 @@ function lastRunLines(run: RunRecord, details: boolean, now = 0): string[] {
 	if (unknownCapture !== undefined) out.push(unknownCapture);
 	const planless = planlessPlacementNote(facts);
 	if (planless !== undefined) out.push(planless);
+	const searches = details ? webSearchLine(run.spend) : undefined;
+	if (searches !== undefined) out.push(`- ${searches}`);
 	const goal = details ? goalLine(run, now) : undefined;
 	if (goal !== undefined) out.push(goal);
 	out.push(`- 스폰: ${spawns}`);

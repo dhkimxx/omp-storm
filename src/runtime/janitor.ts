@@ -15,6 +15,7 @@ import { assertSessionPathSafe } from "../session-scope.ts";
 import type { AgentEntry, CleanupResult, RunRecord, StorageDetailLine, StormConfig } from "../types.ts";
 import { readRun, runIds, stateDir, writeRun } from "./run.ts";
 import { pruneTrialStates } from "./state-files.ts";
+import { SOURCE_LIMITS, sourceUsage } from "./sources.ts";
 
 /** Runs whose subagent records stay for result checks and analysis, newest first. */
 export const KEEP_RECENT_RUNS = 3;
@@ -418,6 +419,8 @@ export interface StorageGaps {
 export interface StorageView {
 	/** This native session's Storm store: config, approvals for its target, runs, index and counters. */
 	stormBytes: number;
+	/** Of `stormBytes`, the sealed sources workers' answers may cite; absent when there are none. */
+	sources?: { sources: number; bytes: number };
 	/** Distinct physical child record files under the scanned session roots. */
 	total: StorageFiles;
 	/** Disjoint classification of `total`; a protected owner wins over a cleanup candidate. */
@@ -600,7 +603,12 @@ export async function readStorage(
 	sessionsRoot: string,
 	options: StorageReadOptions = {},
 ): Promise<StorageView> {
-	const [local, trusted, last] = await Promise.all([treeBytes(sessionDir), readTrustedRuns(sessionDir), lastCleanupRecord(sessionDir)]);
+	const [local, trusted, last, sealed] = await Promise.all([
+		treeBytes(sessionDir),
+		readTrustedRuns(sessionDir),
+		lastCleanupRecord(sessionDir),
+		sourceUsage(sessionDir).catch(() => ({ sources: 0, bytes: 0 })),
+	]);
 	const cleanup = options.cleanup === true;
 	const me = options.process ?? processKey();
 	const alive = options.alive ?? processAlive;
@@ -802,6 +810,7 @@ export async function readStorage(
 
 	const view: StorageView = {
 		stormBytes: local,
+		...(sealed.sources > 0 ? { sources: sealed } : {}),
 		total,
 		groups,
 		unclassifiedReasons,
@@ -867,7 +876,7 @@ function cleanupText(view: StorageView): string {
 
 /** One concise line for the hub: Storm data, the child records seen, and the last cleanup. */
 export function formatStorage(view: StorageView, cleanupOn: boolean): string {
-	const storm = `Storm 데이터 ${bytesText(view.stormBytes)}`;
+	const storm = `Storm 데이터 ${bytesText(view.stormBytes)}${view.sources === undefined ? "" : `(봉인한 출처 ${view.sources.sources}건 ${bytesText(view.sources.bytes)} 포함)`}`;
 	const last = cleanupText(view);
 	if (view.gaps.scanned === 0 && !view.gaps.project) return `저장: ${storm} · omp 기록 측정 불가(${gapText(view.gaps) ?? "세션 폴더 없음"}) · ${last}`;
 	const total = countFiles(view.total);
@@ -897,6 +906,9 @@ export function storageDetailLines(view: StorageView, cleanupOn: boolean): Stora
 		out.push(warning ? { text, warning: true } : { text });
 	};
 	add(`Storm 세션 데이터: ${bytesText(view.stormBytes)} (이 세션의 저장소)`);
+	if (view.sources !== undefined) {
+		add(`봉인한 출처: ${view.sources.sources}건 ${bytesText(view.sources.bytes)} — 열린 실행과 최근 ${SOURCE_LIMITS.keepRuns}개 실행만 남김, 세션 합계 ${bytesText(SOURCE_LIMITS.sessionBytes)} 넘으면 오래된 실행부터 지움`);
+	}
 	if (view.gaps.scanned === 0 && !view.gaps.project) {
 		add(`omp 자식 기록: 측정 불가(${gapText(view.gaps) ?? "측정할 세션 폴더 없음"})`, true);
 		add(cleanupText(view));

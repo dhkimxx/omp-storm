@@ -77,6 +77,7 @@ const RESULT_KEYS: Readonly<Record<string, true>> = {
 	path: true,
 	contains: true,
 	check: true,
+	origin: true,
 };
 /** A lane names a bounded set of prerequisites; one edge per prerequisite lane. */
 export const MAX_LANE_DEPENDENCIES = 48;
@@ -180,6 +181,46 @@ function resultContains(value: unknown, path: string, errors: string[]): string 
 		return undefined;
 	}
 	return value;
+}
+
+/**
+ * An answer's `origin`: an absolute `http(s)://` address with a host and no credentials, at most `MAX_RESULT_PATH`
+ * characters, returned in its parsed form (lower-case host, default port dropped) so a sealed address compares to it
+ * the same way whatever the spelling. Undefined for anything else.
+ */
+export function normalizeResultOrigin(value: unknown): string | undefined {
+	if (typeof value !== "string" || value === "" || value.length > MAX_RESULT_PATH || value.trim() !== value || UNSAFE_LINE.test(value)) return undefined;
+	let url: URL;
+	try {
+		url = new URL(value);
+	} catch {
+		return undefined;
+	}
+	if ((url.protocol !== "https:" && url.protocol !== "http:") || url.hostname === "" || url.username !== "" || url.password !== "") return undefined;
+	const href = url.href;
+	return href.length > MAX_RESULT_PATH ? undefined : href;
+}
+
+/**
+ * Whether `address` lies under `origin`: the same address, or one that continues it at a path, query or fragment
+ * boundary (`https://a.example/docs` covers `https://a.example/docs/x`, not `https://a.example/docs-old`). Both are
+ * compared in their parsed form; an address that does not parse is not covered.
+ */
+export function originCovers(origin: string, address: string | undefined): boolean {
+	if (address === undefined) return false;
+	let href: string;
+	try {
+		href = new URL(address).href;
+	} catch {
+		return false;
+	}
+	if (href === origin) return true;
+	if (!href.startsWith(origin)) return false;
+	if (!origin.endsWith("/") && !["/", "?", "#"].includes(href[origin.length] ?? "")) return false;
+	// An encoded slash, backslash or dot in the path below the origin is one a server may decode into a step out of
+	// it (`/docs/..%2fadmin`): such an address is not counted as under the origin.
+	const rest = href.slice(origin.length).split(/[?#]/u)[0] ?? "";
+	return !/%(?:2f|5c|2e)/iu.test(rest);
 }
 
 /**
@@ -314,6 +355,18 @@ function readLaneResults(
 		if (raw.contains !== undefined) {
 			const contains = resultContains(raw.contains, `${at}.contains`, errors);
 			if (contains !== undefined) result.contains = contains;
+		}
+		if (raw.origin !== undefined) {
+			const origin = normalizeResultOrigin(raw.origin);
+			if (resultKind !== "answer") {
+				errors.push(`${at}.origin: answer 결과에만 붙일 수 있습니다`);
+			} else if (raw.path !== undefined) {
+				errors.push(`${at}.origin: path와 함께 둘 수 없습니다. 작업 트리 파일이면 path, 웹 문서면 origin 하나만 적으세요`);
+			} else if (origin === undefined) {
+				errors.push(`${at}.origin: 호스트가 있는 http:// 또는 https:// 주소 접두사(계정 정보 없음, ${MAX_RESULT_PATH}자 이하)여야 합니다`);
+			} else {
+				result.origin = origin;
+			}
 		}
 		if (raw.check !== undefined) {
 			if (resultKind === "answer") {

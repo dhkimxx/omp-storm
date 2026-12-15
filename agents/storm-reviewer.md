@@ -1,7 +1,7 @@
 ---
 name: storm-reviewer
 description: "OMP Storm reviewer: independently verifies a change without modifying files"
-tools: read, find, grep, glob, ast_grep, bash
+tools: read, find, grep, glob, storm_git, ast_grep, bash
 structured: true
 output:
   properties:

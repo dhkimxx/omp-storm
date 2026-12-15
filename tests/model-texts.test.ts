@@ -17,13 +17,16 @@ const agentText = (name: string): string => readFileSync(new URL(`../agents/${na
 const body = (text: string): string => text.slice(text.indexOf("\n---", 3) + 4);
 
 describe("agent definitions", () => {
-	test("the tool lists: only the reviewer's changed, and it gained a shell and nothing that writes", () => {
-		expect(parseToolsFrontmatter(agentText("storm-reviewer"))).toEqual(["read", "find", "grep", "glob", "ast_grep", "bash"]);
+	test("the tool lists: the reviewer has a shell and nothing that writes; every definition reads git through storm_git", () => {
+		expect(parseToolsFrontmatter(agentText("storm-reviewer"))).toEqual(["read", "find", "grep", "glob", "storm_git", "ast_grep", "bash"]);
 		for (const name of ["storm-explorer", "storm-architect"]) {
-			expect(parseToolsFrontmatter(agentText(name))).toEqual(["read", "find", "grep", "glob", "ast_grep", "web_search"]);
+			expect(parseToolsFrontmatter(agentText(name))).toEqual(["read", "find", "grep", "glob", "storm_git", "ast_grep", "web_search"]);
 		}
 		expect(parseToolsFrontmatter(agentText("storm-implementer"))).toContain("bash");
 		expect(parseToolsFrontmatter(agentText("storm-quick"))).not.toContain("eval");
+		for (const name of ["storm-explorer", "storm-architect", "storm-reviewer", "storm-quick", "storm-implementer"]) {
+			expect(parseToolsFrontmatter(agentText(name))).toContain("storm_git");
+		}
 	});
 
 	test("the reviewer keeps the verdict contract Storm binds", () => {

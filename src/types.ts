@@ -1210,6 +1210,8 @@ export interface RunSpendNote {
 	paidUnresolved?: number;
 	/** The native paid-attempt proof faulted; the total is a floor and no further provider send is admitted. */
 	paidFaulted?: true;
+	/** `web_search` calls by the provider/model omp reported (`unknown` when it reported none): the user's omp `web` role, not a team model. */
+	webSearches?: Record<string, number>;
 }
 
 /** Facts that cannot be faithfully rebuilt from today's session settings. */
@@ -1358,6 +1360,11 @@ export interface PlanLaneResult {
 	contains?: string | undefined;
 	/** Name of a check in the approved config's `requiredChecks`; never a command line or an unreviewed check. */
 	check?: string | undefined;
+	/**
+	 * `answer` only: an `http(s)://` address prefix. The answer must cite a sealed web source whose requested and final
+	 * addresses both lie under it; only then can a sealed page be accepted by machine. Never together with `path`.
+	 */
+	origin?: string | undefined;
 }
 
 /** What a dependent lane waits for from its prerequisite: its required result, the integrated tree, or a submission to review. */

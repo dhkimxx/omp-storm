@@ -48,7 +48,7 @@ import { agentRows, renderAgentReport } from "./report/agents.ts";
 import { modelStopApproved, modelStopLabel, newestModelStop, stillRefused, type ModelStop } from "./report/model-stop.ts";
 import { renderModelCheck } from "./report/models.ts";
 import { gatherPreflight, type PreflightHost } from "./report/preflight.ts";
-import { preflightApprovalText } from "./report/preflight-text.ts";
+import { preflightApprovalText, preflightWebSearch } from "./report/preflight-text.ts";
 import { clearLastTeam, lastTeamPath, loadLastTeam } from "./approval/last-team.ts";
 import { unapprovedShadows } from "./approval/shadow.ts";
 import { teamSelectors } from "./policy/model-check.ts";
@@ -250,8 +250,12 @@ async function decideOwned(
 		return undefined;
 	}
 	try {
-		const preflight = await preflightContext(env, state, proposal.config);
-		return await decideProposal(decideHost(env, ui), state, proposal, { ...opts, ...(preflight ? { preflight } : {}) });
+		const start = await preflightContext(env, state, proposal.config);
+		return await decideProposal(decideHost(env, ui), state, proposal, {
+			...opts,
+			...(start.preflight ? { preflight: start.preflight } : {}),
+			...(start.webSearch ? { webSearch: start.webSearch } : {}),
+		});
 	} catch (error) {
 		if (!(error instanceof StaleOwnerError)) throw error;
 		ui.notify(STALE_ACTION, "warning");
@@ -261,15 +265,18 @@ async function decideOwned(
 
 /**
  * The preflight part of an approval dialog for `config`: the summary and what would still refuse a start once it is
- * approved. Empty where the host cannot say; a failed read is no reason to withhold the dialog.
+ * approved, and where `web_search` goes. Empty where the host cannot say; a failed read is no reason to withhold the
+ * dialog.
  */
-async function preflightContext(env: FlowEnv, state: ProjectState, config: StormConfig): Promise<string> {
+async function preflightContext(env: FlowEnv, state: ProjectState, config: StormConfig): Promise<{ preflight?: string; webSearch?: string }> {
 	const host = env.preflightHost?.();
-	if (host === undefined) return "";
+	if (host === undefined) return {};
 	try {
-		return preflightApprovalText(await gatherPreflight(state, host, { proposed: config }));
+		const report = await gatherPreflight(state, host, { proposed: config });
+		const webSearch = preflightWebSearch(report);
+		return { preflight: preflightApprovalText(report), ...(webSearch !== undefined ? { webSearch } : {}) };
 	} catch {
-		return "";
+		return {};
 	}
 }
 
@@ -1394,7 +1401,7 @@ async function unapprovedFlow(env: FlowEnv, ui: UiPort, state: OkState): Promise
 		context: [...(firstApproval.first && !shown ? [autoDisclosure(firstApproval.auto)] : []), targetScopeLine(state.repo.root)].join("\n\n"),
 		warnings: [...warnings, ...modelWarnings(config, ctx)],
 		shadows: state.shadows,
-		preflight: await preflightContext(env, state, config),
+		...(await preflightContext(env, state, config)),
 		...(carry ? { carry: carry.scope, ...(carry.first ? { carryFirst: carry.first } : {}) } : {}),
 	}, info);
 	const choice = await ui.select("이 팀 설정을 승인할까요?", [APPROVE, ...(rollbacks.length ? [MENU.rollback] : []), MENU.setup, CANCEL], {
@@ -1825,7 +1832,7 @@ async function sessionApprovals(sessionDir: string): Promise<{ records: number; 
 
 /** Entries of the session store and its state dir that reset lists by name; anything else is "그 밖의 작업 파일". */
 const SESSION_LISTED: readonly string[] = ["config.json", "auto-delegation.json", "approvals", "state"];
-const STATE_LISTED: readonly string[] = ["runs", "runs.jsonl", "trials.json", "quota-marks.json", "resume.json"];
+const STATE_LISTED: readonly string[] = ["runs", "runs.jsonl", "trials.json", "quota-marks.json", "resume.json", "sources"];
 
 /** The small state markers present in this session, by what the user knows them as. */
 async function sessionMarkers(sessionDir: string): Promise<{ markers: string[]; other: boolean }> {
@@ -1835,6 +1842,7 @@ async function sessionMarkers(sessionDir: string): Promise<{ markers: string[]; 
 		...(inState.includes("trials.json") ? ["시험 사용 카운터"] : []),
 		...(inState.includes("quota-marks.json") ? ["쿼터 소진 표시"] : []),
 		...(inState.includes("resume.json") ? ["이어 가기 표시"] : []),
+		...(inState.includes("sources") ? ["봉인한 출처"] : []),
 	];
 	const other = top.some(name => !SESSION_LISTED.includes(name)) || inState.some(name => !STATE_LISTED.includes(name));
 	return { markers, other };

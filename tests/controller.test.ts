@@ -5993,10 +5993,10 @@ describe("review rounds and the user's most recent request", () => {
 		await until(() => h.sent.length === 3);
 		expect(h.sent[2]).toContain("[storm:review]");
 		// The task rides on exactly one reviewer call, and a failed call returns it to the next one.
-		expect(h.controller.takeReviewAttachment("rev-a")).toContain("[storm:review]");
-		expect(h.controller.takeReviewAttachment("rev-b")).toBeUndefined();
+		expect(h.controller.takeReviewAttachment("rev-a", "new")?.text).toContain("[storm:review]");
+		expect(h.controller.takeReviewAttachment("rev-b", "new")?.text).toBeUndefined();
 		h.controller.reviewAttachmentFailed("rev-a");
-		expect(h.controller.takeReviewAttachment("rev-b")).toContain("[storm:review]");
+		expect(h.controller.takeReviewAttachment("rev-b", "new")?.text).toContain("[storm:review]");
 		// The second ask after the reviewer was never spawned reaches the cap: the run waits for the user, never ending itself.
 		await h.turn();
 		await until(() => h.controller.waiting()?.cause === "stalled");

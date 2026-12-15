@@ -24,12 +24,15 @@ import {
 	MAX_RESULT_CRITERION,
 	MAX_RESULT_ID,
 	MAX_RESULT_PATH,
+	normalizeResultOrigin,
+	originCovers,
 	RESULT_ID_RE,
 	validatePlan,
 } from "../plan/validate.ts";
 import type { LaneKind, LaneNeed, LaneResultKind, PlanLaneResult, RunPlan, RunResult, StormConfig } from "../types.ts";
 import {
 	type ArtifactEvidenceSource,
+	type CitedSource,
 	ISOLATED_CHANGE_REASON,
 	type ResultEvidenceItem,
 	type ResultEvidenceLimits,
@@ -40,6 +43,7 @@ import {
 } from "./result-evidence.ts";
 import { ATTEMPT_ID_MAX_CHARS } from "./attempt-report.ts";
 import { locateResult, projectAcceptedResult } from "./result-location.ts";
+import { parseSourceRef, SOURCE_KINDS, SOURCE_WHERE_MAX, type SourceKind, type SourceReader } from "./sources.ts";
 
 /** The bounded proof one row keeps: the S1 item and, for an isolated artifact, its host-bound source. */
 export interface ResultProof {
@@ -105,6 +109,16 @@ function safeRelative(value: unknown, maxChars = MAX_RESULT_PATH): string | unde
 function isWithin(root: string, candidate: string): boolean {
 	const relative = path.relative(root, candidate);
 	return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/** The shown summary of a cited seal, re-read field by field; anything else is no summary. */
+function citedSource(value: unknown): CitedSource | undefined {
+	if (!isRecord(value)) return undefined;
+	if (typeof value.kind !== "string" || !(SOURCE_KINDS as readonly string[]).includes(value.kind)) return undefined;
+	if (typeof value.capturedAt !== "string" || value.capturedAt.length > 40 || !Number.isFinite(Date.parse(value.capturedAt))) return undefined;
+	if (typeof value.where !== "string" || value.where.length > SOURCE_WHERE_MAX || UNSAFE_LINE.test(value.where)) return undefined;
+	if (typeof value.truncated !== "boolean") return undefined;
+	return { kind: value.kind as SourceKind, capturedAt: value.capturedAt, where: value.where, truncated: value.truncated };
 }
 
 /**
@@ -194,7 +208,9 @@ function normalizeItem(value: unknown, bounds: Readonly<ResultEvidenceLimits>): 
 	let citation: ResultEvidenceItem["citation"];
 	if (value.citation !== undefined) {
 		if (!isRecord(value.citation)) return undefined;
-		const cited = safeRelative(value.citation.path, bounds.pathChars);
+		const cited = parseSourceRef(value.citation.path) !== undefined
+			? value.citation.path as string
+			: safeRelative(value.citation.path, bounds.pathChars);
 		if (cited === undefined) return undefined;
 		let line: number | undefined;
 		if (value.citation.line !== undefined) {
@@ -203,7 +219,14 @@ function normalizeItem(value: unknown, bounds: Readonly<ResultEvidenceLimits>): 
 		}
 		const citedDigest = value.citation.digest === undefined ? undefined : digestValue(value.citation.digest);
 		if (value.citation.digest !== undefined && citedDigest === undefined) return undefined;
-		citation = { path: cited, ...(line === undefined ? {} : { line }), ...(citedDigest === undefined ? {} : { digest: citedDigest }) };
+		const source = value.citation.source === undefined ? undefined : citedSource(value.citation.source);
+		if (value.citation.source !== undefined && (source === undefined || parseSourceRef(cited) === undefined)) return undefined;
+		citation = {
+			path: cited,
+			...(line === undefined ? {} : { line }),
+			...(citedDigest === undefined ? {} : { digest: citedDigest }),
+			...(source === undefined ? {} : { source }),
+		};
 	}
 
 	return {
@@ -300,6 +323,8 @@ export interface CheckpointProofInput {
 	isolated?: boolean;
 	/** Re-prove a change or adopted artifact only for a fresh review. */
 	forReview?: true;
+	/** The seals of the run the row was accepted in: a sealed answer anchor is re-checked there, never fetched again. */
+	sources?: SourceReader;
 }
 
 export type CheckpointProofCheck = { ok: true } | { ok: false; reason: string };
@@ -317,6 +342,9 @@ function contractProblem(value: unknown): string | undefined {
 		return "저장된 결과 계약의 contains 값이 올바르지 않습니다.";
 	}
 	if (value.check !== undefined && (typeof value.check !== "string" || value.check === "")) return "저장된 결과 계약의 검사 이름이 올바르지 않습니다.";
+	if (value.origin !== undefined && (value.kind !== "answer" || value.path !== undefined || normalizeResultOrigin(value.origin) !== value.origin)) {
+		return "저장된 결과 계약의 origin 값이 올바르지 않습니다.";
+	}
 	return undefined;
 }
 
@@ -346,6 +374,7 @@ export function normalizeCheckpointContract(value: unknown): PlanLaneResult | un
 		...(resultPath === undefined ? {} : { path: resultPath }),
 		...(contains === undefined ? {} : { contains }),
 		...(check === undefined ? {} : { check }),
+		...(typeof value.origin === "string" ? { origin: value.origin } : {}),
 	};
 }
 
@@ -434,7 +463,7 @@ export async function revalidateCheckpointProof(input: CheckpointProofInput): Pr
 	});
 	if (!projection.ok) return fail("수용된 결과의 근거가 현재 계약과 다릅니다.");
 
-	if (result.kind === "answer") return revalidateAnswer(item, result, input.root);
+	if (result.kind === "answer") return revalidateAnswer(item, result, input.root, input.sources);
 
 	if (artifact !== undefined) {
 		const retained = await retainedArtifact(artifact, input.artifactsDir, input.root);
@@ -470,10 +499,25 @@ async function revalidateAnswer(
 	item: ResultEvidenceItem,
 	result: PlanLaneResult,
 	root: string,
+	sources: SourceReader | undefined,
 ): Promise<CheckpointProofCheck> {
 	const citation = item.citation;
 	if (citation === undefined || citation.digest === undefined) return fail("답변 출처의 저장된 다이제스트가 없습니다.");
 	if (result.path !== undefined && citation.path !== result.path) return fail("답변 출처가 요구 경로와 다릅니다.");
+	const sealed = parseSourceRef(citation.path);
+	if (result.origin !== undefined && sealed === undefined) return fail("답변 출처가 요구 주소의 웹 출처가 아닙니다.");
+	if (sealed !== undefined) {
+		if (sources === undefined) return fail("봉인한 답변 출처를 읽을 실행 저장소가 없습니다.");
+		const read = await sources(sealed);
+		if (read.kind === "absent") return fail(`봉인한 답변 출처(${citation.path})가 지워졌습니다.`);
+		if (read.kind === "invalid") return fail(`봉인한 답변 출처(${citation.path})를 확인하지 못했습니다: ${read.reason}.`);
+		if (read.meta.sha256 !== citation.digest) return fail("봉인한 답변 출처의 내용이 수용 당시와 다릅니다.");
+		if (result.origin !== undefined &&
+			!(read.meta.kind === "web" && originCovers(result.origin, read.meta.origin.url) && originCovers(result.origin, read.meta.origin.finalUrl))) {
+			return fail("봉인한 답변 출처가 요구 주소(origin) 아래의 웹 페이지가 아닙니다.");
+		}
+		return { ok: true };
+	}
 	if (citation.path.split("/").length > MAX_CITATION_DEPTH) return fail("답변 출처 경로가 너무 깊습니다.");
 	if (typeof root !== "string" || root === "") return fail("작업 트리 경로가 없습니다.");
 	const read = await captureSharedBaseline({
@@ -585,7 +629,7 @@ function laneCopy(raw: unknown): Record<string, unknown> | undefined {
 		const results: Record<string, unknown>[] = [];
 		for (const rawResult of raw.results) {
 			if (!isRecord(rawResult)) return undefined;
-			const { id, kind, criterion, path: resultPath, contains, check } = rawResult;
+			const { id, kind, criterion, path: resultPath, contains, check, origin } = rawResult;
 			if (typeof id !== "string" || id.length > MAX_RESULT_ID || !RESULT_ID_RE.test(id)) return undefined;
 			if (typeof kind !== "string" || !(KINDS as readonly string[]).includes(kind)) return undefined;
 			if (typeof criterion !== "string" || criterion.length > MAX_RESULT_CRITERION) return undefined;
@@ -601,6 +645,11 @@ function laneCopy(raw: unknown): Record<string, unknown> | undefined {
 			if (check !== undefined) {
 				if (typeof check !== "string" || check === "" || check.length > MAX_LANE_TEXT) return undefined;
 				result.check = check;
+			}
+			// The plan validator below re-checks it against the result's kind and path.
+			if (origin !== undefined) {
+				if (typeof origin !== "string" || origin.length > MAX_RESULT_PATH) return undefined;
+				result.origin = origin;
 			}
 			results.push(result);
 		}

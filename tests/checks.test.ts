@@ -10,8 +10,11 @@ import {
 	MAX_CHECK_TIMEOUT_MS,
 	type CheckReport,
 	type RequiredChecksInput,
+	runBoundedProcess,
 	runRequiredChecks,
+	wholeUtf8Prefix,
 } from "../src/runtime/checks.ts";
+import { TEST_TIMINGS } from "./timings.ts";
 import { renderConfigDiff, renderStatus } from "../src/view/render.ts";
 import type { ApprovalRecord, ConfigLoad, RequiredCheck, StatusView, StormConfig } from "../src/types.ts";
 import { approvalRecord } from "./fixtures.ts";
@@ -286,5 +289,39 @@ describe("public approval summary", () => {
 		const view: StatusView = { config, approval: approved(config.hash), shadows: [] };
 		const text = renderStatus(view, Date.now());
 		expect(text).toContain('- 필수 검사: unit: ["bun","test"] · types: ["bunx","tsc","--noEmit"]');
+	});
+});
+
+describe("a bounded process that keeps the head", () => {
+	const run = (cwd: string, source: string, over: { keep?: "head" | "tail"; env?: Record<string, string> } = {}) =>
+		runBoundedProcess({ argv: [process.execPath, "-e", source], cwd, timeoutMs: 10_000, outputLimitBytes: 64, timings: TEST_TIMINGS, ...over });
+
+	test("the head keeps the first bytes, the tail the last, and both count every byte", async () => {
+		const cwd = await tempRoot();
+		const source = "process.stdout.write(Array.from({length:40},(_,i)=>'line'+i).join('\\n'))";
+		const head = await run(cwd, source, { keep: "head" });
+		expect(head.stdout.tail.startsWith("line0\nline1\n")).toBe(true);
+		expect(head.stdout.tail).not.toContain("line39");
+		expect(head.stdout.truncated).toBe(true);
+		const tail = await run(cwd, source);
+		expect(tail.stdout.tail.endsWith("line39")).toBe(true);
+		expect(head.stdout.totalBytes).toBe(tail.stdout.totalBytes);
+	});
+
+	test("a cut head never ends inside a character", async () => {
+		const cwd = await tempRoot();
+		const head = await run(cwd, "process.stdout.write('a'+'한'.repeat(40))", { keep: "head" });
+		expect(head.stdout.truncated).toBe(true);
+		expect(head.stdout.tail).not.toContain("\uFFFD");
+		expect(head.stdout.tail).toBe(`a${"한".repeat(21)}`);
+		expect(wholeUtf8Prefix(Buffer.from("ab", "utf8")).toString()).toBe("ab");
+		expect(wholeUtf8Prefix(Buffer.from([0x61, 0xed, 0x95])).toString()).toBe("a");
+		expect(wholeUtf8Prefix(Buffer.from([0xf0, 0x9f, 0x98])).length).toBe(0);
+	});
+
+	test("extra environment reaches the process over the inherited one", async () => {
+		const cwd = await tempRoot();
+		const result = await run(cwd, "process.stdout.write(String(process.env.STORM_PROBE)+':'+String(process.env.PATH!==undefined))", { env: { STORM_PROBE: "on" } });
+		expect(result.stdout.tail).toBe("on:true");
 	});
 });

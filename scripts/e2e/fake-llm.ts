@@ -48,6 +48,10 @@
  *   E2E-CHILD-YIELD-ERROR <text>
  *                           yield that failure reason instead of data
  *   E2E-CHILD-CLAIM <text>  final assistant text (the whole result without a schema; ignored by a yielding run)
+ *   E2E-CHILD-SEAL-CITE <needle>
+ *                           replace `@seal` in the claim with `source://<id>:<line>`: the id from Storm's newest
+ *                           `[storm:출처]` notice in this child's context, the line the first one of the newest tool
+ *                           result that holds the needle (the sealed text is the text the child was shown)
  *   E2E-CHILD-BIG <chars>    final assistant text with that many varied characters, for spill/limit probes
  *   E2E-CHILD-PAD <chars>   that many characters of digit-free prose before the final claim, so the claim sits past
  *                           the host's inline preview of a long answer
@@ -396,9 +400,12 @@ function lastCapture(text: string, pattern: RegExp): string | undefined {
  * `results: [{ "id": "…", "receipt": "…", "citation": "…", …` and the round instruction's `results: [{"id": "…", …`.
  */
 const SCOPE_TEMPLATE = /"id":\s*"([A-Za-z0-9._:-]{1,64})",\s*"receipt":\s*"([0-9a-f]{32})",\s*"citation":\s*"([^"\n]{1,300})"/gu;
-/** The packet `answerReviewPacket` writes (src/runtime/answer-review.ts), up to its closing template. */
+/**
+ * The packet `answerReviewPacket` writes (src/runtime/answer-review.ts), up to its closing template. The fence's boundary
+ * is random per packet, so the closing marker is matched by a back-reference to the opening one.
+ */
 const PACKET =
-	/Answer review for result `([^`\n]{1,64})` \(receipt ([0-9a-f]{32})\)\.\n[^\n]*\nCited source: ([^\n]{1,300})\. Read it yourself[^\n]*\nAnswer as submitted:\n<<<\n([\s\S]*?)\n>>>\nIn your final yield add results: \[[^\n]*\]\./gu;
+	/Answer review for result `([^`\n]{1,64})` \(receipt ([0-9a-f]{32})\)\.\n[^\n]*\nCited source: ([^\n]{1,300})\. Read it yourself[^\n]*\nAnswer as submitted:\n[^\n]*\n<<<(answer-[0-9a-f]{12,32})\n([\s\S]*?)\n\4>>>\nIn your final yield add results: \[[^\n]*\]\./gu;
 
 /** Every scoped template in `text`, oldest first. */
 function scopesIn(text: string): ReviewScope[] {
@@ -411,7 +418,7 @@ function packetsIn(text: string): Array<ReviewPacket & { block: string }> {
 		id: match[1] ?? "",
 		receipt: match[2] ?? "",
 		citation: match[3] ?? "",
-		answer: match[4] ?? "",
+		answer: match[5] ?? "",
 		block: match[0],
 	}));
 }
@@ -788,6 +795,17 @@ function scriptedSteps(messages: Message[], tools: Tool[] | undefined): Decision
 	return gatedStep((steps as Step[])[later.filter(hasCalls).length], later, tools);
 }
 
+/** `@seal` in a claim as the newest sealed source and the line of `needle` in the newest result that shows it; unchanged when either is missing. */
+function citeSeal(messages: Message[], needle: string, claim: string): string {
+	let id: string | undefined;
+	for (const message of messages) {
+		for (const match of textOf(message.content).matchAll(/\[storm:출처\] source:\/\/(s[0-9a-f]{10})/gu)) id = match[1];
+	}
+	const shown = messages.filter(message => message.role === "tool").map(message => textOf(message.content)).findLast(body => body.includes(needle));
+	const line = shown === undefined ? -1 : shown.split("\n").findIndex(row => row.includes(needle));
+	return id === undefined || line < 0 ? claim : claim.replaceAll("@seal", `source://${id}:${line + 1}`);
+}
+
 /** A child does what its assignment tells it — reads, then a write — and yields; a follow-up message makes it yield again. */
 function childDecision(request: ChatRequest): Decision {
 	const messages = request.messages;
@@ -821,7 +839,9 @@ function childDecision(request: ChatRequest): Decision {
 	const correct = lastCapture(text, /E2E-CHILD-VERDICT[ \t]+(correct)\b/) === "correct" || answerVerdict === "correct" || allVerdict === "correct";
 	const report = lastPayload(text, "E2E-CHILD-YIELD");
 	const yieldError = lastCapture(text, /E2E-CHILD-YIELD-ERROR[ \t]+([^\n]+)/);
-	const claim = lastCapture(text, /E2E-CHILD-CLAIM[ \t]+([^\n]+)/);
+	const sealNeedle = lastCapture(text, /E2E-CHILD-SEAL-CITE[ \t]+(\S+)/);
+	const rawClaim = lastCapture(text, /E2E-CHILD-CLAIM[ \t]+([^\n]+)/);
+	const claim = rawClaim === undefined || sealNeedle === undefined ? rawClaim : citeSeal(messages, sealNeedle, rawClaim);
 	const big = Number(lastCapture(text, /E2E-CHILD-BIG[ \t]+(\d+)/) ?? 0);
 	const pad = Number(lastCapture(text, /E2E-CHILD-PAD[ \t]+(\d+)/) ?? 0);
 	const calls = callNames(messages);

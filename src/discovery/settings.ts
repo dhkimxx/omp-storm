@@ -160,6 +160,40 @@ export async function readExplicitSettings(exec: Exec, ompBin: string): Promise<
 	}
 }
 
+/**
+ * Where omp sends a `web_search`, as far as its settings say: whether the tool is on (`web_search.enabled`) and the
+ * configured `web` model role. The role is the user's omp setting, not a team model: Storm discloses it and counts the
+ * cost, and approves nothing about it. Absent `role` means omp's default order; `read: false` means unreadable.
+ */
+export interface WebSearchRoute {
+	read: boolean;
+	enabled?: boolean;
+	role?: string;
+}
+
+/**
+ * The live `web_search` route of `settings`. `read` is about the role alone: a bare host, a host without the getter or a
+ * failed read is `read: false`, never a guessed default order. The switch is read on its own and kept when it was read.
+ */
+export function webSearchRoute(settings: Settings | undefined): WebSearchRoute {
+	if (settings === undefined) return { read: false };
+	let switched: { enabled?: boolean } = {};
+	try {
+		const enabled = lookup("web_search.enabled")?.get(settings);
+		if (typeof enabled === "boolean") switched = { enabled };
+	} catch {
+		// The switch is optional: an unread one says nothing.
+	}
+	try {
+		const getter = (settings as { getModelRole?: unknown }).getModelRole;
+		if (typeof getter !== "function") return { read: false, ...switched };
+		const role: unknown = getter.call(settings, "web");
+		return { read: true, ...switched, ...(typeof role === "string" && role.trim() !== "" ? { role: role.trim() } : {}) };
+	} catch {
+		return { read: false, ...switched };
+	}
+}
+
 /** The settings instance the current extension scope sees (the active session's), or undefined in a bare host. */
 export function scopedSettings(): Settings | undefined {
 	try {

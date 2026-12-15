@@ -221,7 +221,7 @@ export interface CoverageResult {
 	 * For a reviewable answer: the review receipt Storm issued for this exact submission and the anchor citation the
 	 * reviewer must judge it against. The round message names both; neither is proof by itself.
 	 */
-	review?: { receipt: string; citation: string };
+	review?: { receipt: string; citation: string; external?: true };
 	/**
 	 * Short content or dependency witness used only to decide whether another round made real progress (for example
 	 * the accepted content version, or the producer result version a consumer observed). Never proof, never rendered.
@@ -310,7 +310,7 @@ export type Gate =
 			/** The runtime's bounded reason for the open requirement. */
 			resultReason?: string;
 			/** A reviewable answer's scoped review receipt and anchor citation. */
-			resultReview?: { receipt: string; citation: string };
+			resultReview?: { receipt: string; citation: string; external?: true };
 	  };
 
 /** The gate's unverified shape, the only one a round message is built from. */
@@ -492,7 +492,9 @@ function withResults(gate: Gate, coverage: CoverageInput | undefined): Gate {
 		...(open.unblock === undefined ? {} : { resultUnblock: open.unblock }),
 		resultProgress: resultWitness(open, remedy),
 		...(open.reason === undefined ? {} : { resultReason: open.reason.slice(0, 200) }),
-		...(open.review === undefined ? {} : { resultReview: { receipt: open.review.receipt, citation: open.review.citation } }),
+		...(open.review === undefined ? {} : {
+			resultReview: { receipt: open.review.receipt, citation: open.review.citation, ...(open.review.external === true ? { external: true as const } : {}) },
+		}),
 	};
 }
 
@@ -864,15 +866,19 @@ function detail(value: unknown, max = DETAIL_MAX): string | undefined {
 const REVIEW_RECEIPT = /^[0-9a-f]{32}$/u;
 
 /** A result's scoped receipt and anchor when both are safe to name. */
-function answerReview(gate: Unverified): { receipt: string; citation: string } | undefined {
+function answerReview(gate: Unverified): { receipt: string; citation: string; external: boolean } | undefined {
 	if ((gate.resultKind !== "answer" && gate.resultKind !== "artifact") || gate.resultReview === undefined || gate.result === undefined) return undefined;
 	const { receipt, citation } = gate.resultReview;
 	if (typeof receipt !== "string" || !REVIEW_RECEIPT.test(receipt)) return undefined;
 	const anchor = detail(citation, 120);
 	// The anchor is repeated verbatim by the reviewer; a redacted or cut spelling could never match.
 	if (anchor === undefined || anchor !== citation || detail(gate.result, 48) !== gate.result) return undefined;
-	return { receipt, citation };
+	return { receipt, citation, external: gate.resultReview.external === true };
 }
+
+/** Said wherever an answer on outside text waits: which reviewer turn Storm attaches it to. */
+export const EXTERNAL_REVIEW_ROUTE =
+	"Storm attaches an answer that cites a sealed web page, search result or command output only to a new reviewer task, which then runs without a shell; a follow-up to a running reviewer does not carry it.";
 
 /** The short, safe parts of an open requirement a round may name; an attempt is a token, never a path. */
 function resultTarget(gate: Unverified): { id?: string; lane?: string; attempt?: string } {
@@ -923,6 +929,9 @@ function resultInstruction(gate: Unverified, reviewer?: string): string {
 			if (scoped !== undefined) {
 				const reviewer = who === undefined ? "an approved reviewer" : `\`${who}\``;
 				if (gate.resultKind === "artifact") return `Next: have ${reviewer} review the existing ${label} at \`${scoped.citation}\` and scope its final results verdict to receipt \`${scoped.receipt}\`. Do not rerun or change the artifact.`;
+				if (scoped.external) {
+					return `Next: start a new task for ${reviewer} to review the answer ${label} with its sealed source \`${scoped.citation}\` (receipt \`${scoped.receipt}\`). ${EXTERNAL_REVIEW_ROUTE} Its final yield must add \`results: [{"id": "${target.id ?? ""}", "receipt": "${scoped.receipt}", "citation": "${scoped.citation}", "verdict": "correct" | "incorrect"}]\`. A tree or change verdict does not settle an answer.`;
+				}
 				return `Next: send ${reviewer} the answer ${label} exactly as its producer returned it and its cited source \`${scoped.citation}\` (receipt \`${scoped.receipt}\`); its final yield must add \`results: [{"id": "${target.id ?? ""}", "receipt": "${scoped.receipt}", "citation": "${scoped.citation}", "verdict": "correct" | "incorrect"}]\`. A tree or change verdict does not settle an answer.`;
 			}
 			if (gate.resultKind === "answer") {
@@ -982,6 +991,10 @@ export interface AnswerReviewLoad {
 	answers: number;
 	batches: number;
 	slots: number;
+	/** Of `answers`, those that cite a sealed web page, search result or command output. */
+	external?: number;
+	/** The round's tree review needs a reviewer task of its own: every batch cites outside text, and that reviewer keeps its shell. */
+	treeTask?: true;
 }
 
 /**
@@ -991,12 +1004,17 @@ export interface AnswerReviewLoad {
 function answerBatchInstruction(load: AnswerReviewLoad, reviewer: string | undefined): string {
 	const who = reviewer === undefined ? "the approved reviewer" : `\`${detail(reviewer, 40) ?? reviewer}\``;
 	const submissions = `${load.answers} reviewable submission${load.answers === 1 ? "" : "s"}`;
-	const tasks = `${load.batches} review task${load.batches === 1 ? "" : "s"}`;
+	const count = load.batches + (load.treeTask === true ? 1 : 0);
+	const tasks = `${count} review task${count === 1 ? "" : "s"}`;
 	const queue =
-		load.batches > load.slots
+		count > load.slots
 			? ` Run at most ${load.slots} at once; send each remaining one as a new task or a follow-up once a reviewer finishes.`
 			: "";
-	return `Next: Storm holds ${submissions} waiting for review in ${load.batches} batch${load.batches === 1 ? "" : "es"}. Send ${who} ${tasks} this round, one per batch.${queue} Storm appends the next unsent batch (evidence, receipts and anchors) to each ${who} task or follow-up; write a plain review task; pasted receipts are not needed. A tree or change verdict does not settle a scoped submission.`;
+	const outside = load.external !== undefined && load.external > 0
+		? ` ${load.external} of them cite${load.external === 1 ? "s" : ""} outside text. ${EXTERNAL_REVIEW_ROUTE}`
+		: "";
+	const perTask = load.treeTask === true ? "one for the tree review and one per batch" : "one per batch";
+	return `Next: Storm holds ${submissions} waiting for review in ${load.batches} batch${load.batches === 1 ? "" : "es"}. Send ${who} ${tasks} this round, ${perTask}.${queue} Storm appends the next unsent batch (evidence, receipts and anchors) to each ${who} task or follow-up; write a plain review task; pasted receipts are not needed.${outside} A tree or change verdict does not settle a scoped submission.`;
 }
 
 /** Whether the gate's scoped review action is replaced by the batch instruction. */

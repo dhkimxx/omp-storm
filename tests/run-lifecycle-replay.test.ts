@@ -164,8 +164,8 @@ describe("run lifecycle replay", () => {
 		await until(() => h.sent.length === 2);
 		expect(h.sent[1]).toStartWith(`<storm-run id="${runId}" round="2">`);
 		expect(h.sent[1]).toContain("[storm:review]");
-		expect(h.controller.takeReviewAttachment("review-call")).toContain("[storm:review]");
-		expect(h.controller.takeReviewAttachment("review-call-2")).toBeUndefined();
+		expect(h.controller.takeReviewAttachment("review-call", "new")?.text).toContain("[storm:review]");
+		expect(h.controller.takeReviewAttachment("review-call-2", "new")?.text).toBeUndefined();
 		agents.push(verdict(T0 + 2, true, treeFingerprint(tree)));
 		h.controller.onAgentStart();
 		await h.controller.onAgentEnd({}, h.ctx);

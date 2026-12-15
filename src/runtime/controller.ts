@@ -151,8 +151,9 @@ import {
 	type TurnDecision,
 	type TurnWaitCause,
 } from "./rounds.ts";
-import { answerReviewAnchor, answerReviewPacket, answerReviewReceipt, answerReviewVerdict, type AnswerReviewSubject } from "./answer-review.ts";
+import { answerReviewAnchor, answerReviewPacket, answerReviewReceipt, answerReviewVerdict, type AnswerReviewSubject, type SealedAnchor } from "./answer-review.ts";
 import { captureSharedBaseline, evaluateSettledResults, ISOLATED_CHANGE_REASON, observeExistingArtifact, resultContractIdentity, verifyAnswerReceipt, type AnswerCitation, type ApprovedCheckEvidence, type ArtifactEvidenceSource, type ResultBaseline, type ResultEvidenceItem } from "./result-evidence.ts";
+import { carrySource, parseSourceRef, sourceFile, sourceReader } from "./sources.ts";
 import { locateResult, projectAcceptedResult } from "./result-location.ts";
 import type {
 	AdmissionKey, AdmissionSubject, ConsumedInput, FrozenIntegrationAdmission, IntegrationCandidateId, IntegrationCheck,
@@ -877,6 +878,23 @@ const ANSWER_BATCH_HEAD = "[storm:answer-review] Storm's scoped result review in
 interface AnswerPacket {
 	receipt: string;
 	packet: string;
+	/**
+	 * The answer stands on a sealed web page, search result or command output: only a reviewer without a shell judges
+	 * it, so text from outside cannot steer a command (record rule).
+	 */
+	external: boolean;
+}
+
+/**
+ * Where a review attachment goes: `has` a running reviewer with a shell, `none` one admitted without, `new` a new
+ * reviewer task, whose admission follows what it carries.
+ */
+export type ReviewerShell = "has" | "none" | "new";
+
+/** What one reviewer task or follow-up carries; `external` when it holds a packet only a reviewer without a shell may take. */
+export interface ReviewAttachment {
+	text: string;
+	external: boolean;
 }
 
 /**
@@ -947,6 +965,7 @@ function persistedResultContract(result: PlanLaneResult): PlanLaneResult {
 		...(result.path === undefined ? {} : { path: result.path }),
 		...(result.contains === undefined ? {} : { contains: result.contains }),
 		...(result.check === undefined ? {} : { check: result.check }),
+		...(result.origin === undefined ? {} : { origin: result.origin }),
 	};
 }
 /** A requirement whose lane left the plan is still owed: only an explicit scope change or acceptance clears it. */
@@ -2563,7 +2582,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			}
 		}
 		if (restoredSubmission) {
-			const source = await revalidateCheckpointProof({ row, result, root: own.root, forReview: true });
+			const source = await revalidateCheckpointProof({ row, result, root: own.root, forReview: true, sources: this.#runSources(own) });
 			if (!source.ok) return source;
 			if (row.state === "reviewable") return { ok: true, integrated: true };
 		}
@@ -2572,7 +2591,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			// review-accepted answer is usable only while that anchor still reads the same; a deleted or edited source
 			// is no longer proof for a consumer or for the final label.
 			if (row.restoredFrom !== undefined && row.proof !== undefined && row.origin !== "review") {
-				const source = await revalidateCheckpointProof({ row, result, root: own.root, isolated: false });
+				const source = await revalidateCheckpointProof({ row, result, root: own.root, isolated: false, sources: this.#runSources(own) });
 				if (!source.ok) return source;
 			}
 			const problem = await this.#answerReceiptProblem(own, row);
@@ -3474,8 +3493,10 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				if (!answerReview && identical && (old.state === "accepted" || (forReview && old.state === "reviewable")) && consumed !== false &&
 					typeof old.attemptId === "string" && ATTEMPT_REF.test(old.attemptId) &&
 					typeof old.contentVersion === "string" && PROOF_DIGEST.test(old.contentVersion)) {
-					const valid = job === undefined
+					let valid: { ok: boolean; reason?: string } = job === undefined
 						? await revalidateCheckpointProof({ row: old, result, root: own.root,
+							// The earlier run's store as written (another process may have issued it); what passes is carried and issued anew.
+							sources: sourceReader(own.sessionDir, previous.runId, undefined, { anyWriter: true }),
 							...(artifactsDir === undefined ? {} : { artifactsDir }),
 							...(forReview ? { forReview: true as const } : {}),
 							isolated: lane.isolationReason !== undefined || own.config.isolation === "isolated" })
@@ -3483,6 +3504,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 							pastJob.jobSha256 === jobHash && pastJob.lane === lane.name &&
 							pastJob.attemptId === old.attemptId && pastJob.stdoutSha256 === old.contentVersion,
 							reason: "이전 실행을 승인된 명령 및 관측 결과와 대조할 수 없습니다." };
+					// A sealed anchor lives in the previous run's store: it comes along, bytes unchanged, or the row reopens.
+					const sealed = job === undefined ? parseSourceRef(old.proof?.item?.citation?.path) : undefined;
+					if (valid.ok && sealed !== undefined && !(await carrySource(own.sessionDir, previous.runId, own.record.runId, sealed))) {
+						valid = { ok: false, reason: "봉인한 답변 출처를 이어 가는 실행으로 옮기지 못했습니다." };
+					}
 					if (valid.ok) {
 						row.state = forReview ? "reviewable" : "accepted";
 						if (forReview) row.reason = "현재 내용은 확인했습니다. 새 리뷰가 필요합니다.";
@@ -3738,7 +3764,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				if (own.answerHandout?.has(adopted.receipt) === true) continue;
 				const { item, receipt } = adopted;
 				const scope = JSON.stringify({ id: row.id, receipt, citation: item.path });
-				packets.push({ receipt, packet: [
+				packets.push({ receipt, external: false, packet: [
 					`Preserved artifact review for result ${JSON.stringify(row.id)} (receipt ${receipt}).`,
 					`Criterion: ${item.criterion}`,
 					`Read the declared artifact at ${JSON.stringify(item.path)} (SHA-256 ${item.digest}). It is existing evidence, not a new experiment or edit. Judge whether its contents satisfy the criterion; do not treat the hash or existence as proof of it.`,
@@ -3750,7 +3776,15 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			const subject = this.#answerReviewSubject(own, row);
 			if (subject === undefined || own.answerHandout?.has(subject.receipt) === true) continue;
 			const criterion = (this.#plannedResult(own, row.id) ?? row.contract)?.criterion ?? row.id;
-			const input = { resultId: row.id, criterion, answer: subject.answer, receipt: subject.receipt, citation: subject.citation };
+			const sealed = this.#sealedAnchor(own, row, subject.citation.path);
+			const input = {
+				resultId: row.id,
+				criterion,
+				answer: subject.answer,
+				receipt: subject.receipt,
+				citation: subject.citation,
+				...(sealed === undefined ? {} : { sealed }),
+			};
 			// A host part always names the handle: the reviewer judges the whole output, never the part alone.
 			const whole = subject.partial === true && subject.output !== undefined
 				? answerReviewPacket({ ...input, output: subject.output, partial: true })
@@ -3758,15 +3792,39 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			const packet = whole.length <= ANSWER_BATCH_CHARS || subject.output === undefined
 				? whole
 				: answerReviewPacket({ ...input, output: subject.output, quoteChars: ANSWER_EXCERPT_CHARS, ...(subject.partial === true ? { partial: true } : {}) });
-			packets.push({ receipt: subject.receipt, packet });
+			packets.push({ receipt: subject.receipt, packet, external: sealed !== undefined && sealed.kind !== "git" });
 		}
 		return packets;
 	}
 
+	/** The anchor is a sealed web page, search result or command output (or a seal the record no longer describes). */
+	#externalAnchor(own: OwnRun, row: RunResult, cited: string): boolean {
+		const sealed = this.#sealedAnchor(own, row, cited);
+		return sealed !== undefined && sealed.kind !== "git";
+	}
+
+	/** The seal an answer's anchor names, as its packet shows it; a summary the record lost reads as an unknown (external) kind. */
+	#sealedAnchor(own: OwnRun, row: RunResult, cited: string): SealedAnchor | undefined {
+		const id = parseSourceRef(cited);
+		if (id === undefined) return undefined;
+		const shown = own.answerSubjects?.get(row.id)?.item.citation?.source;
+		return {
+			kind: shown?.kind ?? "unknown",
+			file: sourceFile(own.sessionDir, own.record.runId, id),
+			...(shown === undefined ? {} : { capturedAt: shown.capturedAt, where: shown.where, truncated: shown.truncated }),
+		};
+	}
+
 	/** How many scoped submissions still wait for review and how many reviewer turns they need. */
-	#answerReviewLoad(own: OwnRun): { answers: number; batches: number } {
+	#answerReviewLoad(own: OwnRun, brief = false): { answers: number; batches: number; external?: number; treeTask?: true } {
 		const packets = this.#pendingAnswerPackets(own);
-		return { answers: packets.length, batches: answerBatches(packets).length };
+		const external = packets.filter(packet => packet.external);
+		if (external.length === 0) return { answers: packets.length, batches: answerBatches(packets).length };
+		// Outside-text answers ride on their own reviewer tasks: they never share a turn with a reviewer that has a shell.
+		const localBatches = answerBatches(packets.filter(packet => !packet.external)).length;
+		const load = { answers: packets.length, batches: localBatches + answerBatches(external).length, external: external.length };
+		// The tree review brief keeps its reviewer's shell: with no local batch to ride with, it takes a task of its own.
+		return brief && localBatches === 0 ? { ...load, treeTask: true as const } : load;
 	}
 
 	/**
@@ -3775,14 +3833,18 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 * follow-up (per-task context, never a system prompt), is Storm's input rather than a verdict, and proves nothing:
 	 * only the reviewer's final yield entry for a receipt, re-checked against the cited bytes, settles that answer.
 	 */
-	#takeAnswerReviewBatch(): string | undefined {
+	#takeAnswerReviewBatch(external: boolean): ReviewAttachment | undefined {
 		const own = this.#own;
 		if (own === undefined) return undefined;
-		const batch = answerBatches(this.#pendingAnswerPackets(own))[0];
+		// A batch is all outside-text answers or none: a task that may carry them takes them first, and alone, so a
+		// local answer never rides to a reviewer without a shell and the round's batch count holds.
+		const pending = this.#pendingAnswerPackets(own);
+		const outside = external ? pending.filter(packet => packet.external) : [];
+		const batch = answerBatches(outside.length > 0 ? outside : pending.filter(packet => !packet.external))[0];
 		if (batch === undefined) return undefined;
 		const handed = (own.answerHandout ??= new Set<string>());
 		for (const packet of batch) handed.add(packet.receipt);
-		return [ANSWER_BATCH_HEAD, ...batch.map(packet => packet.packet)].join("\n\n");
+		return { text: [ANSWER_BATCH_HEAD, ...batch.map(packet => packet.packet)].join("\n\n"), external: batch.some(packet => packet.external) };
 	}
 
 	/**
@@ -3790,18 +3852,22 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 	 * bound to `callId` so a failed call returns it) and then the next answer review batch not yet handed out. A round
 	 * that left no tree task hands only the batch. Nothing here is a verdict.
 	 */
-	takeReviewAttachment(callId: string): string | undefined {
+	takeReviewAttachment(callId: string, shell: ReviewerShell): ReviewAttachment | undefined {
 		const own = this.#own;
 		if (own === undefined) return undefined;
 		const task = own.reviewTask;
 		let brief: string | undefined;
-		if (task !== undefined && task.handed === undefined) {
+		// A reviewer without a shell cannot run the round's checks: the tree review waits for a reviewer that can, and a
+		// new task that takes it keeps its shell.
+		if (task !== undefined && task.handed === undefined && shell !== "none") {
 			task.handed = callId;
 			brief = task.text;
 		}
-		const batch = this.#takeAnswerReviewBatch();
+		// External answers ride only where no shell follows them: a reviewer admitted without one, or a new task with no
+		// tree review, which is then admitted without one (`external` on the result).
+		const batch = this.#takeAnswerReviewBatch(shell === "none" || (shell === "new" && brief === undefined));
 		if (brief === undefined) return batch;
-		return batch === undefined ? brief : `${brief}\n\n${batch}`;
+		return { text: batch === undefined ? brief : `${brief}\n\n${batch.text}`, external: false };
 	}
 
 	/** A call that carried the review task never started: the same round's next reviewer call carries it again. */
@@ -3957,8 +4023,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 		if (jobProblem !== false) return jobProblem;
 		const receipt = this.#answerReceipt(own, row);
 		if (receipt === undefined) return "답변이 근거로 삼은 출처 기록이 없어 현재 근거로 다시 확인할 수 없습니다.";
-		const check = await verifyAnswerReceipt({ root: own.root, receipt, expectedVersion: row.contentVersion });
+		const check = await verifyAnswerReceipt({ root: own.root, receipt, expectedVersion: row.contentVersion, sources: this.#runSources(own) });
 		return check.ok ? undefined : check.reason;
+	}
+
+	/** This run's sealed sources, read-only; with `agentId`, only the ones that worker sealed. */
+	#runSources(own: OwnRun, agentId?: string): ReturnType<typeof sourceReader> {
+		return sourceReader(own.sessionDir, own.record.runId, agentId);
 	}
 
 	/**
@@ -4478,7 +4549,11 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				...(checks === undefined ? {} : { checks }),
 				...(settled.artifact === undefined ? {} : { artifact: settled.artifact }),
 				...(wantsAnswer
-					? { answer: { text: settled.reportText ?? "", citations: [...settled.citations], ...(settled.reportPartial === true ? { partial: true } : {}) } }
+					? {
+						answer: { text: settled.reportText ?? "", citations: [...settled.citations], ...(settled.reportPartial === true ? { partial: true } : {}) },
+						// Only the seals this worker wrote in this run: another worker's or another run's is no citation.
+						sources: this.#runSources(own, settled.spawnKey),
+					}
 					: {}),
 			});
 		// What the producers satisfy now is read after the evidence, so no await separates it from the fences below.
@@ -4988,7 +5063,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				}
 			} else {
 				const item = own.answerSubjects?.get(row.id)?.item;
-				if (item === undefined || !(await verifyAnswerReceipt({ root: own.root, receipt: item, expectedVersion: subject.contentVersion })).ok) continue;
+				if (item === undefined || !(await verifyAnswerReceipt({ root: own.root, receipt: item, expectedVersion: subject.contentVersion, sources: this.#runSources(own) })).ok) continue;
 			}
 			if (this.#own !== own) return changed;
 			// Neither a replaced result, a changed plan nor changed prerequisites may borrow this verdict.
@@ -6513,7 +6588,13 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				...(row.state === "reviewable" && (orphan || (answerReview === undefined && result !== undefined && result.kind !== "change" && result.kind !== "answer"))
 					? { judgeable: false }
 					: {}),
-				...(answerReview === undefined ? {} : { review: { receipt: answerReview.receipt, citation: answerReviewAnchor(answerReview.citation) } }),
+				...(answerReview === undefined ? {} : {
+					review: {
+						receipt: answerReview.receipt,
+						citation: answerReviewAnchor(answerReview.citation),
+						...(this.#externalAnchor(own, row, answerReview.citation.path) ? { external: true as const } : {}),
+					},
+				}),
 				...(own.setAside?.has(row.id) === true ? { setAside: true as const } : {}),
 				...(evidence === undefined || evidence === "" ? {} : { evidence }),
 			});
@@ -7232,7 +7313,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 			agents.some(agent => agent.role === "reviewer" && agent.state === "running") ||
 			reservedWorkers(own.record.runId).some(slot => slot.role === "reviewer");
 		if (!reviewing) delete own.answerHandout;
-		const load = this.#answerReviewLoad(own);
+		const load = this.#answerReviewLoad(own, reviewBrief !== undefined);
 		const treeObserved = own.treeObserved;
 		delete own.treeObserved;
 		// A review round drives one reviewer task and carries the brief Storm attaches to it; scoped answer batches
@@ -7679,7 +7760,7 @@ export class RunController implements IntegrationAttemptPort, IntegrationControl
 				return { ok: false, reason: "선행 결과가 바뀌어 이전 근거를 다시 확인해야 합니다." };
 			}
 			if (planned.kind === "change") {
-				const current = await revalidateCheckpointProof({ row, result: planned, root: own.root, forReview: true });
+				const current = await revalidateCheckpointProof({ row, result: planned, root: own.root, forReview: true, sources: this.#runSources(own) });
 				return current.ok ? { ok: true, integrated: true } : current;
 			}
 			if (this.#rowIsolated(own, row)) return { ok: true, integrated: false };
