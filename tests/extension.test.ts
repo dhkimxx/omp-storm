@@ -4384,12 +4384,16 @@ describe("sealed sources", () => {
 		const { runId, task, child, worker } = await toReview(omp, fakeOmp(project), main);
 		expect(task).toContain("Cited source:");
 		// The run ends and another opens before the host starts the item: nothing would narrow it in the new run.
-		await omp.command("stop", main);
 		await child.emit("agent_end", {}, worker);
-		const sessionDir = (await loadProjectState(project.env)).sessionDir;
-		await until(async () => activeLedgerRun(sessionDir) === undefined);
+		await omp.emit("session_switch", { reason: "resume" }, main);
 		await omp.command("another task", main);
-		await until(async () => { const open = activeLedgerRun(sessionDir)?.runId; return open !== undefined && open !== runId; });
+		expect(await omp.tool({
+			action: "plan",
+			plan: { lanes: [{ name: "again", kind: "review", role: "reviewer", goal: "Judge the tree" }], workers: { reviewer: 1 } },
+		}, main)).toBe("ok");
+		const next = activeLedgerRun((await loadProjectState(project.env)).sessionDir)?.runId;
+		expect(next).toBeDefined();
+		expect(next).not.toBe(runId);
 		const refused = await omp.emit("before_subagent_spawn", spawnOf("storm-reviewer", "check"), main) as { reason?: string } | undefined;
 		expect(verdict(refused)).toBe("lane-capability");
 		expect(refused?.reason).toContain("이미 닫혀");
